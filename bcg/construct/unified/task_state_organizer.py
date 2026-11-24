@@ -5,12 +5,15 @@ stage inspects the deterministic candidate pool already anchored to real
 ``[Bn]`` belief IDs and ``ROOT`` (the original user request), then emits a
 strictly validated JSON overlay:
   * deliverable checklist mapped to supporting ``[Bn]`` IDs (`covered` /
-    `partial` / `missing`),
-  * durable ``keep_finding_ids`` (pruning superseded process/source chatter),
+    `partial` / `missing` / `blocked`),
+  * conservative ``drop_finding_ids`` (pruning only superseded duplicates or
+    disproved process chatter while preserving concrete URLs, source IDs, and
+    quantitative findings by default),
   * semantically unresolved ``keep_gap_ids`` vs ``retired_gap_ids``,
   * ``completed_subtask_ids``,
   * optional tactical ``strategy_note`` on repeated tool blocks/loops, and
-  * anti-premature-stop ``ready_to_write`` + ``readiness_reason``.
+  * stagnation circuit breaker + ``ready_to_write`` + ``readiness_reason`` so
+    tasks with unobtainable external series stop burning search quota.
 
 Every output ID is verified against the candidate snapshot; invalid IDs are
 dropped and malformed responses fall back cleanly without failing the turn.
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 
 from . import llm
@@ -47,8 +51,8 @@ from .task_state import (
 
 DEFAULT_ORGANIZER_CONFIG: dict[str, Any] = {
     "enabled": False,
-    "min_turns": 3,
-    "interval_turns": 3,
+    "min_turns": 4,
+    "interval_turns": 4,
     "max_output_tokens": 1200,
     "reasoning_effort": None,
 }
@@ -56,6 +60,11 @@ DEFAULT_ORGANIZER_CONFIG: dict[str, Any] = {
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _BREF_RE = re.compile(r"\[B(\d+)\]")
+# Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
+_CONCRETE_LEAD_RE = re.compile(
+    r"https?://|\bS\d{1,3}(?:\.txt)?\b|\.(?:csv|xlsx?|tsv|zip|parquet)\b|fredgraph|raw\.githubusercontent",
+    re.I,
+)
 
 
 def normalize_organizer_config(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -148,11 +157,10 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         jaccard_threshold=0.62,
         extra_stop=_INVENTORY_WORDS,
     )
-    # Cap prompt size while keeping all intermediate conclusions + newest findings.
-    if len(dedup_findings) > 32:
+    if len(dedup_findings) > 34:
         conclusions = [i for i in dedup_findings if nodes[i]["task_role"] == "intermediate_conclusion"]
         evidences = [i for i in dedup_findings if nodes[i]["task_role"] != "intermediate_conclusion"]
-        keep_set = set(conclusions[-16:]) | set(evidences[-(32 - min(16, len(conclusions))):])
+        keep_set = set(conclusions[-16:]) | set(evidences[-(34 - min(16, len(conclusions))):])
         dedup_findings = sorted(keep_set)
 
     candidate_findings = [
@@ -161,6 +169,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
             "turn": _turn(nodes[i]),
             "role": nodes[i]["task_role"],
             "text": _display(nodes[i]),
+            "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
         }
         for i in dedup_findings
     ]
@@ -253,12 +262,12 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         for aid, tname, outcome, target, _, _, extra_count in reversed(clusters)
     ]
 
-    # Recent tool actions (last 8) so the organizer can spot repetitive search loops.
-    recent_actions: list[str] = []
-    tool_actions = [
+    all_tool_actions = [
         (i, n) for i, n in sorted(nodes.items()) if n.get("extraction_method") == "rule_tool_call"
-    ][-8:]
-    for aid, action in tool_actions:
+    ]
+    tool_counts = dict(Counter(str(n.get("tool_name") or "tool") for _, n in all_tool_actions))
+    recent_actions: list[str] = []
+    for aid, action in all_tool_actions[-8:]:
         tname = str(action.get("tool_name") or "tool")
         target = str(
             action.get("query") or action.get("url") or _call_target(str(action.get("belief") or ""))
@@ -274,6 +283,8 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         "candidate_gaps": candidate_gaps,
         "failed_attempts": failed_attempts,
         "raw_attempt_ids": [a[0] for a in raw_attempts],
+        "tool_counts": tool_counts,
+        "total_tool_calls": len(all_tool_actions),
         "recent_actions": recent_actions,
     }
 
@@ -286,11 +297,11 @@ def should_organize_task_state(
     candidates: dict[str, Any],
     last_organized_node_id: int,
 ) -> tuple[bool, str]:
-    """Decide whether to spend one organizer LLM call on this step boundary."""
+    """Strict periodic step cadence so multi-turn fetch/code plans are not disrupted mid-flight."""
     if not cfg.get("enabled"):
         return False, "disabled"
-    min_turns = int(cfg.get("min_turns", 3))
-    interval = int(cfg.get("interval_turns", 3))
+    min_turns = int(cfg.get("min_turns", 4))
+    interval = int(cfg.get("interval_turns", 4))
     if assistant_turns < min_turns:
         return False, "before_min_turns"
     max_node_id = int(candidates.get("max_node_id", -1))
@@ -302,15 +313,6 @@ def should_organize_task_state(
         return True, "initial"
     if assistant_turns - last_organized_assistant_turn >= interval:
         return True, "interval"
-    new_failures = sum(1 for aid in candidates.get("raw_attempt_ids", ()) if aid > last_organized_node_id)
-    if new_failures >= 2:
-        return True, "new_failures"
-    new_items = sum(
-        1 for item in (*candidates.get("candidate_findings", ()), *candidates.get("candidate_gaps", ()))
-        if item["id"] > last_organized_node_id
-    )
-    if new_items >= 6:
-        return True, "backlog"
     return False, "cooldown"
 
 
@@ -331,24 +333,34 @@ def build_organizer_prompt(
     assistant_turns: int,
 ) -> str:
     prev_deliverables = []
+    prev_stagnant = 0
     if isinstance(previous_organized, dict):
+        prev_stagnant = int(previous_organized.get("stagnant_cycles", 0))
         for d in previous_organized.get("deliverables") or ():
             if isinstance(d, dict) and d.get("item"):
                 prev_deliverables.append(
                     {"item": d["item"], "status": d.get("status"), "evidence_ids": d.get("evidence_ids", [])}
                 )
 
+    tool_counts = candidates.get("tool_counts") or {}
+    budget_summary = (
+        f"assistant_turns={assistant_turns}, total_tool_calls={candidates.get('total_tool_calls', 0)}, "
+        f"by_tool={json.dumps(tool_counts, ensure_ascii=False)}, prior_stagnant_cycles={prev_stagnant}"
+    )
+
     sections: list[str] = [
         "You organize the injected `<task_state>` working memory for a long-horizon Deep Research agent.",
-        "Your goal is to maximize research efficiency and report completeness: help the agent see EXACTLY which required deliverables from ROOT are already backed by findings, prune obsolete process/scaffolding notes and resolved/duplicate gaps, break repetitive search loops, and signal when evidence is sufficient to write the final report.",
+        "Your goal is to improve research efficiency WITHOUT losing concrete leads: help the agent see which ROOT deliverables are already satisfied, retire duplicate/resolved gaps, preserve actionable URLs/source IDs/data leads, and stop futile search loops when external datasets are genuinely unobtainable.",
         "",
         "## ORIGINAL USER REQUEST (ROOT)",
         _bounded_root(original_task),
+        "",
+        f"## EXECUTION PROGRESS METRICS\n{budget_summary}",
     ]
     if prev_deliverables:
         sections.extend([
             "",
-            "## PREVIOUS DELIVERABLE CHECKLIST (keep decomposition stable unless a ROOT requirement was missed)",
+            "## PREVIOUS DELIVERABLE CHECKLIST (keep decomposition stable)",
             json.dumps(prev_deliverables, ensure_ascii=False),
         ])
     if candidates["constraints"]:
@@ -368,7 +380,7 @@ def build_organizer_prompt(
         ])
     sections.extend([
         "",
-        f"## CANDIDATE FINDINGS (assistant turns completed: {assistant_turns})",
+        "## CANDIDATE FINDINGS",
         *(
             [
                 f"- [B{f['id']}] (turn={f['turn']}, {f['role']}) {f['text']}"
@@ -399,23 +411,25 @@ def build_organizer_prompt(
         "",
         "## INSTRUCTIONS & STRICT GROUNDING RULES",
         "Return ONLY one valid JSON object with these exact keys:",
-        "1. `deliverables`: array of 3 to 7 checkable deliverables/sections/tables required by ROOT, written in the SAME language as ROOT.",
-        "   Each element: `{\"item\": \"...\", \"status\": \"covered\"|\"partial\"|\"missing\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
-        "   - Mark `\"covered\"` ONLY when Candidate Findings ALREADY contain the actual numbers, facts, definitions, or computed results required for that deliverable (must cite real integer IDs in `evidence_ids`). Mere plans or candidate URLs are NOT `\"covered\"`.",
-        "   - Mark `\"partial\"` when some required subjects/metrics are in `evidence_ids` but specific parts are still missing (name ONLY what is missing in `missing_detail`, <= 90 chars).",
-        "   - Mark `\"missing\"` when no substantive result is obtained yet (`evidence_ids`: [], concise `missing_detail` <= 90 chars).",
-        "2. `keep_finding_ids`: array of integer IDs from CANDIDATE FINDINGS to retain in `<task_state>`.",
-        "   - KEEP durable domain facts, quantitative results, verified definitions, confirmed dataset locations/formats, and analytical conclusions.",
-        "   - DROP obsolete candidate-source speculation (e.g. 'X or Y might have data') once actual data was obtained or tested, process chatter, and older partial statements superseded by a more complete `[Bn]`.",
-        "   - Include every finding ID cited in `deliverables[*].evidence_ids`.",
+        "1. `deliverables`: array of 3 to 7 checkable deliverables required by ROOT, in the SAME language as ROOT.",
+        "   Each element: `{\"item\": \"...\", \"status\": \"covered\"|\"partial\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
+        "   - Mark `\"covered\"` as soon as Candidate Findings contain substantive facts/definitions/figures answering that deliverable (`evidence_ids` non-empty). Do NOT nitpick minor wording/acronym trivia on definitional items once core definitions are found — marking solved definitions `partial` wastes search quota!",
+        "   - Mark `\"partial\"` when part of the required scope/calculations is present (`evidence_ids`) and obtainable work remains (`missing_detail` <= 90 chars).",
+        "   - Mark `\"missing\"` when not yet attempted or still obtainable via untried sources/code (`missing_detail` <= 90 chars).",
+        "   - Mark `\"blocked\"` when an external raw dataset/series has ALREADY been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible/truncated in the sandbox (`missing_detail` explains what is unavailable so the agent stops burning search quota and documents the limitation cleanly).",
+        "2. `drop_finding_ids`: array of integer IDs from CANDIDATE FINDINGS to REMOVE (conservative blacklist).",
+        "   - By default KEEP findings! ONLY put an ID in `drop_finding_ids` if it is (a) an older partial/duplicate statement superseded by a more complete `[Bm]` in Candidate Findings, or (b) generic process narration with zero domain facts.",
+        "   - NEVER drop a finding that names specific URLs, cached source IDs (`S5`, `S12`, `S15`), downloadable CSV/GitHub/API paths, file formats, or quantitative numbers unless a newer `[Bm]` already contains that exact information.",
         "3. `keep_gap_ids` and `retired_gap_ids`: partition CANDIDATE OPEN GAPS.",
-        "   - Put any gap already answered/superseded by Candidate Findings (including cross-language or reworded matches) into `retired_gap_ids`.",
-        "   - If multiple gaps express the same missing work, keep ONLY the single clearest, most specific ID in `keep_gap_ids` and put the duplicates in `retired_gap_ids`.",
-        "4. `completed_subtask_ids`: array of integer `belief_id`s from ACTIVE SUBTASKS whose objective is already substantively fulfilled by Candidate Findings (use [] if none).",
-        "5. `strategy_note`: string (<= 180 chars, same language as ROOT). Leave `\"\"` if progress is healthy. Populate ONLY when the agent is repeating blocked/failed sources, re-searching already-covered deliverables, or stuck on a data/code obstacle — state concisely what to stop repeating and what concrete pivot to take.",
+        "   - Retire any gap already answered by Candidate Findings (including cross-language matches) OR belonging to a `blocked` unobtainable dataset.",
+        "   - Collapse duplicate gaps expressing the same missing work to the single clearest ID in `keep_gap_ids`.",
+        "4. `completed_subtask_ids`: integer `belief_id`s from ACTIVE SUBTASKS already fulfilled by Candidate Findings.",
+        "5. `strategy_note`: string (<= 180 chars, same language as ROOT). Leave `\"\"` if progress is healthy.",
+        "   - If raw CSV/series download is needed, suggest concrete direct file endpoints (e.g. `fred.stlouisfed.org/graph/fredgraph.csv?id=...`, `cdn.cboe.com/api/global/us_indices/daily_prices/...`, GitHub raw CSV, or writing Python on cached `S*` files) rather than repeating broad web_search queries.",
+        "   - If datasets are `blocked` after extensive searches, explicitly tell the agent to STOP searching and write the structured final report using available literature/cached evidence.",
         "6. `ready_to_write`: boolean, and `readiness_reason`: string (<= 140 chars, same language as ROOT).",
-        "   - `ready_to_write` is `true` ONLY when every core deliverable in `deliverables` is `\"covered\"` (including any required calculations/comparisons), OR after >= 10 turns all obtainable deliverables are `\"covered\"` and remaining `\"partial\"` gaps face confirmed unobtainable sources.",
-        "   - When `false`, `readiness_reason` names the highest-priority unresolved deliverable/calculation so the agent focuses strictly on finishing it instead of re-checking covered items.",
+        "   - Set `ready_to_write: true` when every deliverable is `\"covered\"` OR every non-covered deliverable is `\"blocked\"` after sufficient multi-channel attempts.",
+        "   - Otherwise `false`, and `readiness_reason` names the single most productive next action (e.g. direct CSV fetch / Python calculation, NOT re-searching covered definitions).",
         "Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.",
     ])
     return "\n".join(sections)
@@ -463,13 +477,15 @@ def parse_and_validate_organized_state(
     *,
     assistant_turns: int,
     trigger_reason: str,
+    previous_organized: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Validate every ID and enforce grounding + anti-premature-stop invariants."""
+    """Validate every ID and enforce grounding + anti-premature-stop + stagnation invariants."""
     parsed = _extract_json_dict(raw_text)
     if parsed is None:
         return None
 
-    allowed_findings = {f["id"] for f in candidates.get("candidate_findings", ())}
+    finding_by_id = {f["id"]: f for f in candidates.get("candidate_findings", ())}
+    allowed_findings = set(finding_by_id)
     allowed_gaps = {g["id"] for g in candidates.get("candidate_gaps", ())}
     allowed_subtasks = {t["belief_id"] for t in candidates.get("active_subtasks", ())}
     allowed_all = set(candidates.get("all_node_ids", ()))
@@ -496,10 +512,12 @@ def parse_and_validate_organized_state(
                 if type(i) is int and i in allowed_evidence
             })
             status = str(entry.get("status") or "missing").strip().lower()
-            if status not in {"covered", "partial", "missing"}:
+            if status not in {"covered", "partial", "missing", "blocked"}:
                 status = "missing"
-            # Grounding invariant: a deliverable cannot be covered/partial without real [Bn] evidence.
+            # Grounding invariant: covered/partial require real [Bn] evidence; blocked requires >= 10 turns.
             if status in {"covered", "partial"} and not eids:
+                status = "missing"
+            if status == "blocked" and assistant_turns < 10 and len(candidates.get("failed_attempts", ())) < 2:
                 status = "missing"
             missing_detail = (
                 "" if status == "covered"
@@ -513,14 +531,30 @@ def parse_and_validate_organized_state(
                 **({"missing_detail": missing_detail} if missing_detail else {}),
             })
 
-    raw_keep_findings = parsed.get("keep_finding_ids")
-    keep_findings = {
-        i for i in (raw_keep_findings if isinstance(raw_keep_findings, list) else [])
-        if type(i) is int and i in allowed_findings
-    } | cited_findings
-    # Safety floor: never wipe out all non-empty findings if the model returned an empty list.
-    if allowed_findings and not keep_findings and not isinstance(raw_keep_findings, list):
+    # Protect concrete URL/source-ID/CSV leads from accidental pruning unless superseded by newer leads.
+    protected_leads = {
+        fid for fid, f in finding_by_id.items() if f.get("has_concrete_lead")
+    }
+    has_drop = isinstance(parsed.get("drop_finding_ids"), list)
+    has_keep = isinstance(parsed.get("keep_finding_ids"), list)
+    if has_drop:
+        dropped = {
+            i for i in parsed["drop_finding_ids"]
+            if type(i) is int and i in allowed_findings
+        } - protected_leads
+        keep_findings = (allowed_findings - dropped) | cited_findings
+    elif has_keep:
+        keep_findings = (
+            {
+                i for i in parsed["keep_finding_ids"]
+                if type(i) is int and i in allowed_findings
+            }
+            | cited_findings
+            | protected_leads
+        )
+    else:
         return None
+
     if allowed_findings and not keep_findings and not clean_deliverables:
         return None
 
@@ -550,16 +584,43 @@ def parse_and_validate_organized_state(
         if type(i) is int and i in allowed_subtasks
     }
 
+    # Stagnation tracking & deterministic circuit breaker against endless futile search loops.
+    covered_count = sum(1 for d in clean_deliverables if d["status"] == "covered")
+    stagnant_cycles = 0
+    if isinstance(previous_organized, dict):
+        prev_covered = sum(
+            1 for d in (previous_organized.get("deliverables") or ())
+            if isinstance(d, dict) and d.get("status") == "covered"
+        )
+        prev_as_of = int(previous_organized.get("as_of_node_id", -1))
+        new_kept_findings = sum(1 for fid in keep_findings if fid > prev_as_of)
+        if covered_count <= prev_covered and new_kept_findings == 0:
+            stagnant_cycles = int(previous_organized.get("stagnant_cycles", 0)) + 1
+
     strategy_note = _sanitize_note(parsed.get("strategy_note"), allowed_all, 220)
     readiness_reason = _sanitize_note(parsed.get("readiness_reason"), allowed_all, 180)
     ready_to_write = bool(parsed.get("ready_to_write") is True)
-    # Anti-premature-stop invariant: never signal ready_to_write if deliverables are missing
-    # or before partial-only edge cases have had sufficient turns.
-    if (
-        not clean_deliverables
-        or any(d["status"] == "missing" for d in clean_deliverables)
-        or not any(d["status"] == "covered" for d in clean_deliverables)
-        or (any(d["status"] == "partial" for d in clean_deliverables) and assistant_turns < 8)
+
+    total_tools = int(candidates.get("total_tool_calls", 0))
+    searches_used = int((candidates.get("tool_counts") or {}).get("web_search", 0))
+    if stagnant_cycles >= 2 and assistant_turns >= 14 and (total_tools >= 20 or searches_used >= 18):
+        for d in clean_deliverables:
+            if d["status"] == "missing":
+                d["status"] = "blocked"
+        ready_to_write = True
+        if not readiness_reason or "stop" not in readiness_reason.lower():
+            readiness_reason = (
+                "Multiple cycles yielded no new obtainable data; stop repetitive searching and "
+                "write the complete structured report now from verified findings, noting data limits."
+            )
+
+    # Anti-premature-stop invariant: never signal ready_to_write if actionable missing deliverables remain.
+    if not clean_deliverables or any(d["status"] == "missing" for d in clean_deliverables):
+        ready_to_write = False
+    elif all(d["status"] == "blocked" for d in clean_deliverables):
+        ready_to_write = assistant_turns >= 14 and (stagnant_cycles >= 2 or searches_used >= 20)
+    elif not any(d["status"] == "covered" for d in clean_deliverables) or (
+        any(d["status"] == "partial" for d in clean_deliverables) and assistant_turns < 10
     ):
         ready_to_write = False
 
@@ -568,6 +629,7 @@ def parse_and_validate_organized_state(
         "as_of_node_id": int(candidates.get("max_node_id", -1)),
         "assistant_turns": assistant_turns,
         "trigger": trigger_reason,
+        "stagnant_cycles": stagnant_cycles,
         "deliverables": clean_deliverables,
         "keep_finding_ids": sorted(keep_findings),
         "keep_gap_ids": sorted(keep_gaps),
@@ -621,4 +683,5 @@ def organize_task_state(
         pool,
         assistant_turns=assistant_turns,
         trigger_reason=trigger_reason,
+        previous_organized=previous_organized,
     )

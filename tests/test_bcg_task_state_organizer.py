@@ -191,11 +191,15 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
         cfg, assistant_turns=3, last_organized_assistant_turn=2,
         candidates={**cands, "max_node_id": 15}, last_organized_node_id=12
     ) == (False, "cooldown")
-    # Failure burst overrides cooldown immediately.
+    # Cooldown is strictly respected so multi-step fetch/code plans are not disrupted mid-flight.
     assert should_organize_task_state(
         cfg, assistant_turns=3, last_organized_assistant_turn=2,
         candidates={**cands, "max_node_id": 16, "raw_attempt_ids": [14, 15]}, last_organized_node_id=12
-    ) == (True, "new_failures")
+    ) == (False, "cooldown")
+    assert should_organize_task_state(
+        cfg, assistant_turns=4, last_organized_assistant_turn=2,
+        candidates={**cands, "max_node_id": 16, "raw_attempt_ids": [14, 15]}, last_organized_node_id=12
+    ) == (True, "interval")
 
     # End-to-end session push_many check: organizer runs at step boundary (not mid-batch or on finalize)
     # and records its usage under t*.task_state_organizer.
@@ -280,3 +284,91 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
     # Finalizing must NOT trigger an extra wasted organizer call.
     sess.push({"problem_id": "org_test", "role": "assistant", "content": turn_texts[3], "is_trajectory_end": True})
     assert len(organizer_prompts) == 1
+
+
+def test_conservative_drop_preserves_concrete_leads_and_stagnation_circuit_breaker() -> None:
+    snap = _sample_snapshot()
+    # Add a concrete CSV/source-index lead node that must never be accidentally pruned.
+    snap["nodes"].append(
+        _node(
+            21,
+            "evidence",
+            "Cached S15.txt provides GitHub vix-daily.csv and https://fred.stlouisfed.org/graph/fredgraph.csv?id=OVXCLS.",
+            turn_id=4,
+        )
+    )
+    snap["task_state"] = build_task_state(snap)
+    candidates = collect_organizer_candidates(snap)
+    candidates["total_tool_calls"] = 28
+    candidates["tool_counts"] = {"web_search": 22, "web_fetch": 6}
+
+    # 1) Even if LLM puts B21 in drop_finding_ids, concrete URL/S15.txt lead protection retains it,
+    #    while superseded speculation B10 is dropped.
+    org1 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
+                 "missing_detail": "Unavailable raw series"},
+            ],
+            "drop_finding_ids": [10, 21],
+            "keep_gap_ids": [24],
+            "retired_gap_ids": [22, 25],
+            "strategy_note": "",
+            "ready_to_write": False,
+            "readiness_reason": "Try direct CSV.",
+        }),
+        candidates,
+        assistant_turns=12,
+        trigger_reason="interval",
+    )
+    assert org1 is not None
+    assert 10 not in org1["keep_finding_ids"]
+    assert 21 in org1["keep_finding_ids"]
+    assert org1["stagnant_cycles"] == 0
+
+    # 2) Two consecutive stagnant cycles at turn >= 14 with heavy tool usage trip the circuit breaker:
+    #    "missing" flips to "blocked" and ready_to_write becomes True to stop burning search quota.
+    org2 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
+                 "missing_detail": "No full daily series"},
+            ],
+            "drop_finding_ids": [10],
+            "keep_gap_ids": [24],
+            "retired_gap_ids": [22, 25],
+        }),
+        candidates,
+        assistant_turns=16,
+        trigger_reason="interval",
+        previous_organized=org1,
+    )
+    assert org2 is not None and org2["stagnant_cycles"] == 1 and org2["ready_to_write"] is False
+
+    org3 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
+                 "missing_detail": "No full daily series"},
+            ],
+            "drop_finding_ids": [10],
+            "keep_gap_ids": [24],
+            "retired_gap_ids": [22, 25],
+        }),
+        candidates,
+        assistant_turns=20,
+        trigger_reason="interval",
+        previous_organized=org2,
+    )
+    assert org3 is not None
+    assert org3["stagnant_cycles"] == 2
+    assert org3["deliverables"][1]["status"] == "blocked"
+    assert org3["ready_to_write"] is True
+
+    snap["task_state"]["organized"] = org3
+    rendered, _, _, _ = render_task_state(snap, None)
+    assert "[blocked] 13-index daily series" in rendered
+    assert "stop further repetitive searching" in rendered

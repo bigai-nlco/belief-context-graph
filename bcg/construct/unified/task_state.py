@@ -899,11 +899,13 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
             eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
             deliv_refs.update(eids)
             ref_suffix = f" [{', '.join(f'B{eid}' for eid in eids)}]" if eids else ""
-            missing_suffix = (
-                f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
-                if d_status != "covered" and entry.get("missing_detail")
-                else ""
-            )
+            if d_status == "blocked":
+                detail_text = escape(str(entry.get("missing_detail") or "unavailable in environment"), quote=False)
+                missing_suffix = f" — unavailable ({detail_text}; stop re-searching, note limitation in report)"
+            elif d_status != "covered" and entry.get("missing_detail"):
+                missing_suffix = f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
+            else:
+                missing_suffix = ""
             deliv_lines.append(
                 f"  - [{escape(str(d_status), quote=False)}] "
                 f"{escape(str(entry['item']), quote=False)}{ref_suffix}{missing_suffix}"
@@ -912,12 +914,21 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
             # Cite [Bn] pointers for provenance without hiding their full finding text in Section 2.
             add(0, 1, 10**6, deliv_lines, deliv_refs, mark_shown=False)
         reason = str(organized.get("readiness_reason") or "").strip()
+        has_blocked = any(
+            isinstance(d, dict) and d.get("status") == "blocked"
+            for d in organized.get("deliverables", ())
+        )
         if organized.get("ready_to_write"):
             detail = f" ({escape(reason, quote=False)})" if reason else ""
-            add(0, 1, 10**6 + 1, [
-                "- Readiness: Core deliverables above have supporting findings — avoid redundant "
+            msg = (
+                "- Readiness: Obtainable deliverables are covered and remaining items are blocked by "
+                "unavailable external data — stop further repetitive searching and write the best "
+                f"possible structured report now using verified findings while documenting data limits.{detail}"
+                if has_blocked
+                else "- Readiness: Core deliverables above have supporting findings — avoid redundant "
                 f"re-searching and synthesize the complete final report unless a specific gap remains.{detail}"
-            ], set(), mark_shown=False)
+            )
+            add(0, 1, 10**6 + 1, [msg], set(), mark_shown=False)
         elif reason:
             add(0, 1, 10**6 + 1, [f"- Priority focus: {escape(reason, quote=False)}"], set(), mark_shown=False)
     if tasks:

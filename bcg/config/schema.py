@@ -186,8 +186,8 @@ class ChunkingSettings(_ForbidExtra):
 
 class TaskStateOrganizerSettings(_ForbidExtra):
     enabled: StrictBool = False
-    min_turns: int = Field(default=3, ge=1)
-    interval_turns: int = Field(default=3, ge=1)
+    min_turns: int = Field(default=4, ge=1)
+    interval_turns: int = Field(default=4, ge=1)
     max_output_tokens: int = Field(default=1200, ge=256)
     reasoning_effort: ReasoningEffort | None = None
 
