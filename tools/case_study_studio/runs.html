@@ -77,44 +77,45 @@
   <dialog id="launch-dialog" class="studio-dialog launch-dialog">
     <form id="launch-form">
       <div class="dialog-header"><h2>启动测试</h2><button type="button" class="icon-button" data-close="launch-dialog" aria-label="关闭"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-      <div class="launch-grid launch-name-fields">
-        <label class="field"><span>测试名称</span><input name="title" required maxlength="100" autocomplete="off"></label>
-        <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile"></select></label>
-        <label class="field"><span>BCG 模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
-        <label class="field launch-context-mode"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg">BCG</option><option value="bcg_compaction" disabled>BCG Compaction</option><option value="default" disabled>Default</option><option value="clm" disabled>CLM</option></select></label>
-        <label class="field" id="launch-classification-field" hidden><span>建图分类方案</span><select name="graph_classification" id="launch-classification" disabled><option value="graph_model">原始 BCG（BCG 模型分类）</option><option value="decision_model">Decision Model 分类</option></select></label>
-        <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">纯规则投影（不调 TSG 模型）</option><option value="on">TSG 模型周期编排（每 4 轮）</option></select></label>
-        <label class="field" id="launch-tsg-field"><span>TSG 模型</span><select name="tsg_profile" id="launch-tsg-profile" disabled></select></label>
-        <label class="field" id="launch-compaction-field" hidden><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy" disabled><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（不淘汰）</option></select></label>
-        <label class="field" id="launch-compaction-count-field" hidden><span>保留轮数</span><input name="compaction_turns" id="launch-compaction-turns" type="number" required min="1" max="300" value="5" disabled></label>
+      <div class="launch-dialog-body">
+        <div class="launch-grid launch-name-fields">
+          <label class="field"><span>测试名称</span><input name="title" required maxlength="100" autocomplete="off"></label>
+          <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile"></select></label>
+          <label class="field"><span>BCG 模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
+          <label class="field launch-context-mode"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg_compaction" selected>BCG Compaction</option><option value="bcg">BCG</option><option value="default" disabled>Default</option><option value="clm" disabled>CLM</option></select></label>
+          <label class="field" id="launch-compaction-field"><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy"><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（不淘汰）</option></select></label>
+          <label class="field" id="launch-compaction-count-field"><span>保留轮数</span><input name="compaction_turns" id="launch-compaction-turns" type="number" required min="1" max="300" value="5"></label>
+          <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">纯规则投影（不调 TSG 模型）</option><option value="on">TSG 模型周期编排（每 4 轮）</option></select></label>
+          <label class="field" id="launch-tsg-field"><span>TSG 模型</span><select name="tsg_profile" id="launch-tsg-profile" disabled></select></label>
+        </div>
+        <label class="field task-state-setting" id="launch-compaction-filter-field"><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter"> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
+        <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
+        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块，不放入已完成的原始交互。<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
+        <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
+          <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
+          <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
+          <input type="hidden" name="drb2">
+          <div class="selected-tasks" id="selected-tasks" role="group" tabindex="0" aria-label="已选题号" aria-describedby="task-selection-help"></div>
+          <div class="task-marquee-actions"><span id="task-marked-count" role="status" aria-live="polite">框选 0 题</span><button type="button" class="button subtle" id="task-unmark" disabled>取消框选</button><button type="button" class="button" id="task-remove-marked" disabled>移除选中</button></div>
+          <div class="task-add-row"><label class="task-id-field" for="task-id-input"><span>批量添加</span><input id="task-id-input" type="text" maxlength="2000" autocomplete="off" placeholder="题号或范围，例如 2,5,30 或 20-25" aria-describedby="task-picker-error"></label><button type="button" class="button" id="task-add">添加</button></div>
+          <p class="form-error task-picker-error" id="task-picker-error" role="alert"></p>
+          <details class="task-library">
+            <summary>从题库选择 <span id="task-catalog-count"></span></summary>
+            <p id="task-catalog-note"></p>
+            <div class="task-catalog-tools"><input type="search" id="task-catalog-search" maxlength="200" aria-label="搜索题号或题目关键词" placeholder="搜索题号或题目关键词"><button type="button" class="button subtle" id="task-select-filtered">选中筛选结果</button></div>
+            <div class="task-catalog-grid" id="task-catalog-grid" role="group" aria-label="题库题号"></div>
+          </details>
+        </section>
+        <div class="launch-grid">
+          <label class="field"><span>任务并发</span><input name="workers" type="number" required min="1" max="1" value="1"></label>
+          <label class="field"><span>单题时间上限（秒）</span><input name="timeout" type="number" required min="60" max="14400" value="3600"></label>
+          <label class="field"><span>单题最大轮数</span><input name="max_turns" type="number" required min="1" max="300" value="200"></label>
+          <label class="field"><span>搜索次数上限（0 不限制）</span><input name="search_calls" type="number" required min="0" max="2000" value="50"></label>
+          <label class="field"><span>网页抓取上限（0 不限制）</span><input name="fetch_calls" type="number" required min="0" max="2000" value="50"></label>
+        </div>
+        <p id="launch-error" class="form-error" role="alert"></p>
+        <button class="button primary" type="submit">确认启动测试</button>
       </div>
-      <label class="field task-state-setting" id="launch-compaction-filter-field" hidden><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter" disabled> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
-      <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
-      <div class="graph-setting" id="launch-context-info">单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>BCG 模型：GPT-6-Luna / none · LiteLLM · 报告生成后自动进行 LLM Judge 评分</div>
-      <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
-        <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
-        <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
-        <input type="hidden" name="drb2">
-        <div class="selected-tasks" id="selected-tasks" role="group" tabindex="0" aria-label="已选题号" aria-describedby="task-selection-help"></div>
-        <div class="task-marquee-actions"><span id="task-marked-count" role="status" aria-live="polite">框选 0 题</span><button type="button" class="button subtle" id="task-unmark" disabled>取消框选</button><button type="button" class="button" id="task-remove-marked" disabled>移除选中</button></div>
-        <div class="task-add-row"><label class="task-id-field" for="task-id-input"><span>批量添加</span><input id="task-id-input" type="text" maxlength="2000" autocomplete="off" placeholder="题号或范围，例如 2,5,30 或 20-25" aria-describedby="task-picker-error"></label><button type="button" class="button" id="task-add">添加</button></div>
-        <p class="form-error task-picker-error" id="task-picker-error" role="alert"></p>
-        <details class="task-library">
-          <summary>从题库选择 <span id="task-catalog-count"></span></summary>
-          <p id="task-catalog-note"></p>
-          <div class="task-catalog-tools"><input type="search" id="task-catalog-search" maxlength="200" aria-label="搜索题号或题目关键词" placeholder="搜索题号或题目关键词"><button type="button" class="button subtle" id="task-select-filtered">选中筛选结果</button></div>
-          <div class="task-catalog-grid" id="task-catalog-grid" role="group" aria-label="题库题号"></div>
-        </details>
-      </section>
-      <div class="launch-grid">
-        <label class="field"><span>任务并发</span><input name="workers" type="number" required min="1" max="1" value="1"></label>
-        <label class="field"><span>单题时间上限（秒）</span><input name="timeout" type="number" required min="60" max="14400" value="3600"></label>
-        <label class="field"><span>单题最大轮数</span><input name="max_turns" type="number" required min="1" max="300" value="200"></label>
-        <label class="field"><span>搜索次数上限（0 不限制）</span><input name="search_calls" type="number" required min="0" max="2000" value="50"></label>
-        <label class="field"><span>网页抓取上限（0 不限制）</span><input name="fetch_calls" type="number" required min="0" max="2000" value="50"></label>
-      </div>
-      <p id="launch-error" class="form-error" role="alert"></p>
-      <button class="button primary" type="submit">确认启动测试</button>
     </form>
   </dialog>
   <dialog id="cancel-dialog" class="studio-dialog"><form id="cancel-form"><div class="dialog-header"><h2>停止这次测试</h2><button type="button" class="icon-button" data-close="cancel-dialog" aria-label="关闭"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p>保留已有结果和轨迹。只停止本次任务与专用建图服务，不关闭共用的 vLLM。</p><p id="cancel-error" class="form-error" role="alert"></p><button class="button primary" type="submit">确认停止</button></form></dialog>

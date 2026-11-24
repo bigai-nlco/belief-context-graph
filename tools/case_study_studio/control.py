@@ -188,6 +188,7 @@ class Control:
             for key, value in self.profiles().items()
             if safe_child(self.root, value["source"]).is_file()],
             "default_tasks": DEFAULT_IDS, "context_modes": ["bcg", "bcg_no_retrieval", "bcg_compaction", "default", "clm"],
+            "default_context_mode": "bcg_compaction",
             "default_compaction_turns": 5,
             "compaction_retention_modes": ["recent", "all"],
             "compaction_task_state_filter_supported": True,

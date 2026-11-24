@@ -21,6 +21,7 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
     control = build_fixture(tmp_path)
     user = control.register("tsg-tester")["user"]
     settings = control.settings()
+    assert settings["default_context_mode"] == "bcg_compaction"
     assert settings["task_state_organizer_supported"] is True
     assert settings["default_tsg_profile"] == "gpt6-luna"
     assert [p["id"] for p in settings["tsg_profiles"]] == ["gpt6-luna", "qwen35-9b"]

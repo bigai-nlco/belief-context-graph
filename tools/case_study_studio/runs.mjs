@@ -298,16 +298,11 @@ function updateLaunchModels(){
   $('#launch-compaction-filter-field').hidden=!compaction;
   $('#launch-compaction-task-state-filter').disabled=!compaction;
   $('#launch-graph-profile').disabled=!usesGraph||!graph;
-  const canClassify=usesGraph&&!compaction&&settings?.graph_classifications?.includes('decision_model');
-  $('#launch-classification-field').hidden=!canClassify;
-  $('#launch-classification').disabled=!canClassify;
-  const isDecision=canClassify&&$('#launch-classification').value==='decision_model';
-  const canUseTSG=usesGraph&&!isDecision&&settings?.task_state_organizer_supported!==false;
+  const canUseTSG=usesGraph&&settings?.task_state_organizer_supported!==false;
   $('#launch-tsg-mode-field').hidden=!usesGraph;
   $('#launch-tsg-field').hidden=!usesGraph;
   if(!canUseTSG&&$('#launch-tsg-mode').value==='on')$('#launch-tsg-mode').value='off';
   $('#launch-tsg-mode').disabled=!canUseTSG;
-  $('#launch-tsg-mode').title=isDecision?'Decision Model 对照组不启用 TSG 模型编排':'';
   const tsgOn=canUseTSG&&$('#launch-tsg-mode').value==='on';
   $('#launch-tsg-profile').disabled=!tsgOn||!tsg;
   $('#launch-tsg-profile').title=tsgOn?(tsg?.label||''):'将「Task State 编排方案」切换为「TSG 模型周期编排」后可选';
@@ -319,7 +314,7 @@ function updateLaunchModels(){
     workers.max=max;workers.value=Math.min(Number(workers.value),max);
   }
   const tsgInfo=tsgOn?` · TSG 模型：${escape(tsg?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}（每 4 轮对齐交付物、核销缺口与受阻熔断）`:'';
-  const graphInfo=`BCG 模型：${escape(graph?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}${isDecision?' · GPT-6-Luna Decisions 单独分类；正文和证据仍由 BCG 模型抽取':''}${tsgInfo}`;
+  const graphInfo=`BCG 模型：${escape(graph?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}${tsgInfo}`;
   $('#launch-task-state').disabled=true;
   $('#launch-task-state').checked=mode==='bcg'||compaction;
   if($('#launch-task-state-note'))$('#launch-task-state-note').textContent=tsgOn
@@ -330,10 +325,10 @@ function updateLaunchModels(){
     :mode==='clm'
     ?'单 Agent CLM · 固定保留 System 和初始用户任务<br>模型通过 Bash 编辑历史 Context 文件，自行整理任务状态和证据；有效输入预算 26,624 tokens，不建图<br>逐轮保存编辑前后 Context 与模型 I/O；报告生成后自动进行同一套 LLM Judge 评分'
     :compaction
-    ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块，不放入已完成的原始交互。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮完整保留，空轮跳过。':retainAll?'历史持续累积，仍受 Agent 模型上下文上限约束。':''}<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>${graphInfo} · 原始 BCG 分类（不调用 Decision Model） · 报告生成后进行 LLM Judge 评分`
+    ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块，不放入已完成的原始交互。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮完整保留，空轮跳过。':retainAll?'历史持续累积，仍受 Agent 模型上下文上限约束。':''}<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>${graphInfo} · 报告生成后进行 LLM Judge 评分`
     :`单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>${graphInfo} · 报告生成后自动进行 LLM Judge 评分`;
 }
-for(const selector of ['#launch-profile','#launch-graph-profile','#launch-mode','#launch-classification','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
+for(const selector of ['#launch-profile','#launch-graph-profile','#launch-mode','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
 $('#launch-compaction-turns').addEventListener('input',updateLaunchModels);
 $('#launch-form').addEventListener('submit',async event=>{
   event.preventDefault();const button=event.submitter;button.disabled=true;$('#launch-error').textContent='';
@@ -343,14 +338,15 @@ $('#launch-form').addEventListener('submit',async event=>{
     const ids=taskPicker.value();
     const tasks={drb2:ids};
     const body={title:form.get('title'),profile:form.get('profile'),mode:form.get('mode'),tasks,task_state:['bcg','bcg_compaction'].includes(form.get('mode'))||form.has('task_state')};
-    if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&form.get('graph_profile'))body.graph_profile=form.get('graph_profile');
-    if(body.graph_profile&&form.has('graph_classification'))body.graph_classification=form.get('graph_classification');
+    if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&form.get('graph_profile')){
+      body.graph_profile=form.get('graph_profile');
+      body.graph_classification='graph_model';
+    }
     if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&$('#launch-tsg-mode').value==='on'&&!$('#launch-tsg-mode').disabled){
       body.task_state_organizer=true;
       body.tsg_profile=$('#launch-tsg-profile').value||form.get('tsg_profile');
     }
     if(body.mode==='bcg_compaction'){
-      body.graph_classification='graph_model';
       body.compaction_turns=form.get('compaction_policy')==='all'?'all':Number(form.get('compaction_turns'));
       body.compaction_task_state_filter=$('#launch-compaction-task-state-filter').checked;
     }
@@ -403,6 +399,8 @@ try{
     option.disabled=!settings.context_modes?.includes(option.value)||(option.value==='clm'&&!settings.clm?.available);
     if(option.value==='clm')option.title=settings.clm?.reason||'模型编辑文件，自行管理上下文';
   }
+  const preferredMode=settings.default_context_mode||'bcg_compaction';
+  if(![...$('#launch-mode').options].find(o=>o.value===preferredMode)?.disabled)$('#launch-mode').value=preferredMode;
   $('#launch-mode').dispatchEvent(new Event('change'));
   taskPicker=mountTaskPicker($('#launch-task-picker'),{
     defaults:settings.default_tasks.drb2,limit:settings.max_tasks,catalog:settings.task_catalog?.drb2,
