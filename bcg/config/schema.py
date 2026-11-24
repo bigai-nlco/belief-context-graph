@@ -190,6 +190,11 @@ class TaskStateOrganizerSettings(_ForbidExtra):
     interval_turns: int = Field(default=4, ge=1)
     max_output_tokens: int = Field(default=1200, ge=256)
     reasoning_effort: ReasoningEffort | None = None
+    model: str | None = None
+    base_url: str | None = None
+    api_key_env: str | None = None
+    max_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = None
 
 
 class TaskStateSettings(_ForbidExtra):

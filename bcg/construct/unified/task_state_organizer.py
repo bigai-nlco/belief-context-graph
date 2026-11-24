@@ -83,7 +83,55 @@ def normalize_organizer_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         cfg["max_output_tokens"] = max(256, int(raw["max_output_tokens"]))
     if raw.get("reasoning_effort") is not None:
         cfg["reasoning_effort"] = llm.resolve_reasoning_effort("", str(raw["reasoning_effort"]))
+    for key in ("model", "base_url", "api_key_env"):
+        if isinstance(raw.get(key), str) and raw[key].strip():
+            cfg[key] = raw[key].strip()
+    if raw.get("max_tokens") is not None:
+        cfg["max_tokens"] = max(1, int(raw["max_tokens"]))
+    if raw.get("temperature") is not None:
+        cfg["temperature"] = float(raw["temperature"])
     return cfg
+
+
+def resolve_organizer_endpoint(
+    organizer_cfg: dict[str, Any],
+    *,
+    fallback_client: Any,
+    fallback_model: str,
+    fallback_max_tokens: int | None,
+    cached_client: Any = None,
+) -> tuple[Any, str, int | None, Any]:
+    """Return `(client, model, max_tokens, client_to_cache)` for the TSG organizer."""
+    custom_url = organizer_cfg.get("base_url")
+    custom_model = organizer_cfg.get("model")
+    if not custom_url or not custom_model:
+        return (
+            fallback_client,
+            custom_model or fallback_model,
+            organizer_cfg.get("max_tokens", fallback_max_tokens),
+            cached_client,
+        )
+    if cached_client is None and fallback_client is not None:
+        route_cfg: dict[str, Any] = {
+            "base_url": custom_url,
+            "model": custom_model,
+        }
+        if organizer_cfg.get("api_key_env"):
+            route_cfg["api_key_env"] = organizer_cfg["api_key_env"]
+        if organizer_cfg.get("temperature") is not None:
+            route_cfg["temperature"] = organizer_cfg["temperature"]
+        llm._resolve_config_api_key(
+            route_cfg,
+            default_env="OPENAI_API_KEY",
+            config_path="pipeline.task_state.organizer",
+        )
+        cached_client = llm.make_client(route_cfg)
+    return (
+        cached_client if cached_client is not None else fallback_client,
+        custom_model,
+        organizer_cfg.get("max_tokens", fallback_max_tokens),
+        cached_client,
+    )
 
 
 def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:

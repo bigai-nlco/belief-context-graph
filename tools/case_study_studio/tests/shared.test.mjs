@@ -155,15 +155,17 @@ test('run mode search filters exact context modes, compaction variants, models a
     {id:5,number:'RUN-0005',title:'全图无检索消融',mode:'bcg_no_retrieval',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
     {id:6,number:'RUN-0006',title:'原始上下文基线',mode:'default',agent:'Qwen3.5-9B',graph:null},
     {id:7,number:'RUN-0007',title:'CLM 自编辑实验',mode:'clm',agent:'Qwen3.5-9B',graph:null},
+    {id:8,number:'RUN-0008',title:'TSG 编排实验',mode:'bcg_compaction',compaction_turns:5,task_state:true,task_state_organizer:true,agent:'Qwen3.5-9B',graph:'gpt-6-luna',tsg:'Qwen3.5-9B'},
   ];
   const snapshot=structuredClone(fixtures);
   assert.equal(compactionModeLabel(5,false),'最近 5 轮');
   assert.equal(compactionModeLabel('all',true),'全部轮次（不淘汰） · Task State 筛选');
   assert.equal(runModeSummaryLabel(fixtures[3]),'BCG Compaction · 全部轮次（不淘汰） · Task State 筛选');
-  assert.deepEqual(filterRunsByMode(fixtures).map(r=>r.id),[1,2,3,4,5,6,7]);
+  assert.deepEqual(filterRunsByMode(fixtures).map(r=>r.id),[1,2,3,4,5,6,7,8]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg']}).map(r=>r.id),[1,2],'exact BCG excludes compaction and no-retrieval');
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction']}).map(r=>r.id),[3,4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction']}).map(r=>r.id),[3,4,8]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction_filter']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer']}).map(r=>r.id),[8]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['decision_model']}).map(r=>r.id),[2]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_no_retrieval']}).map(r=>r.id),[5]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['default']}).map(r=>r.id),[6]);

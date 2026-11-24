@@ -121,7 +121,7 @@ function renderList(runs=cachedRuns){
   const empty=runs.length
     ?'<div class="run-filter-empty" data-live-key="filter-empty"><p class="muted">没有匹配的运行记录。</p><button type="button" class="button subtle" data-clear-run-filter="true">清除筛选</button></div>'
     :'<p class="muted">暂无测试。点击右上角启动测试。</p>';
-  renderLive($('#run-list'),visible.length?visible.map(run=>`<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`).join(''):empty);
+  renderLive($('#run-list'),visible.length?visible.map(run=>`<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}${run.task_state_organizer?` · TSG(${escape(modelLabel(run.tsg||'gpt-6-luna'))})`:''}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`).join(''):empty);
 }
 function renderRun(run){
   const current=$('#run-content');
@@ -138,7 +138,7 @@ function renderRun(run){
       <h1>${escape(run.title)}</h1>
       <div class="run-heading-actions"><a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${run.managed&&['queued','starting','running'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
     </div>
-    <p>模式：${escape(runModeLabel(run))} · Agent：${escape(modelLabel(run.agent)||'待启动')} · Graph：${['default','clm'].includes(run.mode)?'不启用':escape(modelLabel(run.graph))}${['default','clm'].includes(run.mode)?'':` · 分类：${classificationLabel(run)}`} · 并发 ${run.workers||'—'}<br>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
+    <p>模式：${escape(runModeLabel(run))} · Agent：${escape(modelLabel(run.agent)||'待启动')} · ${['default','clm'].includes(run.mode)?'Graph：不启用':`BCG：${escape(modelLabel(run.graph))}${run.task_state_organizer?` · TSG：${escape(modelLabel(run.tsg||'gpt-6-luna'))}`:''} · 分类：${classificationLabel(run)}`} · 并发 ${run.workers||'—'}<br>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
     ${run.judge?.enabled?`<p>Report 评分：${run.tasks.filter(t=>t.scoring_status==='official_protocol_scored').length} / ${run.tasks.filter(t=>t.status==='completed').length} 份报告${run.judge.model?` · Judge ${escape(modelLabel(run.judge.model))}`:''}</p>`:''}
     ${renderVersion(run)}
     </section>
@@ -285,6 +285,8 @@ function updateLaunchModels(){
   const mode=$('#launch-mode').value;
   const profile=settings?.profiles?.find(p=>p.id===$('#launch-profile').value);
   const graph=settings?.graph_profiles?.find(p=>p.id===$('#launch-graph-profile').value);
+  const tsgList=settings?.tsg_profiles||settings?.graph_profiles||[];
+  const tsg=tsgList.find(p=>p.id===$('#launch-tsg-profile').value);
   const usesGraph=['bcg','bcg_no_retrieval','bcg_compaction'].includes(mode);
   const compaction=mode==='bcg_compaction';
   const retainAll=$('#launch-compaction-policy').value==='all';
@@ -299,15 +301,30 @@ function updateLaunchModels(){
   const canClassify=usesGraph&&!compaction&&settings?.graph_classifications?.includes('decision_model');
   $('#launch-classification-field').hidden=!canClassify;
   $('#launch-classification').disabled=!canClassify;
+  const isDecision=canClassify&&$('#launch-classification').value==='decision_model';
+  const canUseTSG=usesGraph&&!isDecision&&settings?.task_state_organizer_supported!==false;
+  $('#launch-tsg-mode-field').hidden=!usesGraph;
+  $('#launch-tsg-field').hidden=!usesGraph;
+  if(!canUseTSG&&$('#launch-tsg-mode').value==='on')$('#launch-tsg-mode').value='off';
+  $('#launch-tsg-mode').disabled=!canUseTSG;
+  $('#launch-tsg-mode').title=isDecision?'Decision Model 对照组不启用 TSG 模型编排':'';
+  const tsgOn=canUseTSG&&$('#launch-tsg-mode').value==='on';
+  $('#launch-tsg-profile').disabled=!tsgOn||!tsg;
+  $('#launch-tsg-profile').title=tsgOn?(tsg?.label||''):'将「Task State 编排方案」切换为「TSG 模型周期编排」后可选';
   if(profile){
     const agentLimit=profile.max_workers_by_mode?.[mode]??profile.max_workers;
-    const max=usesGraph&&graph?Math.min(agentLimit,graph.max_workers):agentLimit;
+    let max=usesGraph&&graph?Math.min(agentLimit,graph.max_workers):agentLimit;
+    if(tsgOn&&tsg)max=Math.min(max,tsg.max_workers);
     const workers=$('#launch-form').elements.workers;
     workers.max=max;workers.value=Math.min(Number(workers.value),max);
   }
-  const graphInfo=`建图：${escape(graph?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}${canClassify&&$('#launch-classification').value==='decision_model'?' · GPT-6-Luna Decisions 单独分类；正文和证据仍由建图模型抽取':''}`;
+  const tsgInfo=tsgOn?` · TSG 模型：${escape(tsg?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}（每 4 轮对齐交付物、核销缺口与受阻熔断）`:'';
+  const graphInfo=`BCG 模型：${escape(graph?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}${isDecision?' · GPT-6-Luna Decisions 单独分类；正文和证据仍由 BCG 模型抽取':''}${tsgInfo}`;
   $('#launch-task-state').disabled=true;
   $('#launch-task-state').checked=mode==='bcg'||compaction;
+  if($('#launch-task-state-note'))$('#launch-task-state-note').textContent=tsgOn
+    ?'从全部历史 Graph 维护；每 4 轮调用所选 TSG 模型对齐必答交付物、保守去噪、核销缺口并执行停滞熔断。'
+    :'从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。';
   $('#launch-context-info').innerHTML=mode==='default'
     ?'单 Agent Default · 按顺序保留系统提示、用户输入、Assistant 回复和工具结果<br>不建图、不注入 Graph、不按最近两轮裁剪；仍受模型上下文长度限制<br>报告生成后自动进行同一套 LLM Judge 评分'
     :mode==='clm'
@@ -316,7 +333,7 @@ function updateLaunchModels(){
     ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块，不放入已完成的原始交互。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮完整保留，空轮跳过。':retainAll?'历史持续累积，仍受 Agent 模型上下文上限约束。':''}<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>${graphInfo} · 原始 BCG 分类（不调用 Decision Model） · 报告生成后进行 LLM Judge 评分`
     :`单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>${graphInfo} · 报告生成后自动进行 LLM Judge 评分`;
 }
-for(const selector of ['#launch-profile','#launch-graph-profile','#launch-mode','#launch-classification','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
+for(const selector of ['#launch-profile','#launch-graph-profile','#launch-mode','#launch-classification','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
 $('#launch-compaction-turns').addEventListener('input',updateLaunchModels);
 $('#launch-form').addEventListener('submit',async event=>{
   event.preventDefault();const button=event.submitter;button.disabled=true;$('#launch-error').textContent='';
@@ -328,6 +345,10 @@ $('#launch-form').addEventListener('submit',async event=>{
     const body={title:form.get('title'),profile:form.get('profile'),mode:form.get('mode'),tasks,task_state:['bcg','bcg_compaction'].includes(form.get('mode'))||form.has('task_state')};
     if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&form.get('graph_profile'))body.graph_profile=form.get('graph_profile');
     if(body.graph_profile&&form.has('graph_classification'))body.graph_classification=form.get('graph_classification');
+    if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&$('#launch-tsg-mode').value==='on'&&!$('#launch-tsg-mode').disabled){
+      body.task_state_organizer=true;
+      body.tsg_profile=$('#launch-tsg-profile').value||form.get('tsg_profile');
+    }
     if(body.mode==='bcg_compaction'){
       body.graph_classification='graph_model';
       body.compaction_turns=form.get('compaction_policy')==='all'?'all':Number(form.get('compaction_turns'));
@@ -375,6 +396,9 @@ try{
   $('#launch-compaction-policy option[value=all]').disabled=!settings.compaction_retention_modes?.includes('all');
   $('#launch-graph-profile').innerHTML=(settings.graph_profiles||[]).map(p=>`<option value="${escape(p.id)}" title="${escape(p.label)}">${escape(modelLabel(p.model))}</option>`).join('');
   $('#launch-graph-profile').value=settings.default_graph_profile||'gpt6-luna';
+  const tsgProfiles=settings.tsg_profiles||settings.graph_profiles||[];
+  $('#launch-tsg-profile').innerHTML=tsgProfiles.map(p=>`<option value="${escape(p.id)}" title="${escape(p.label)}">${escape(modelLabel(p.model))}</option>`).join('');
+  $('#launch-tsg-profile').value=settings.default_tsg_profile||'gpt6-luna';
   for(const option of $('#launch-mode').options){
     option.disabled=!settings.context_modes?.includes(option.value)||(option.value==='clm'&&!settings.clm?.available);
     if(option.value==='clm')option.title=settings.clm?.reason||'模型编辑文件，自行管理上下文';

@@ -307,6 +307,7 @@ class StreamingBeliefBuilder:
         self._last_organized_assistant_turn = 0
         self._last_organized_node_id = -1
         self._organizer_calls = 0
+        self._organizer_client: Any = None
         # Results prepared by one batch extraction call and consumed later by
         # the normal per-turn pipeline. Keys are future flat turn indices;
         # values retain independent nodes/evidence for exactly one tool turn.
@@ -376,6 +377,7 @@ class StreamingBeliefBuilder:
             collect_organizer_candidates,
             normalize_organizer_config,
             organize_task_state,
+            resolve_organizer_endpoint,
             should_organize_task_state,
         )
 
@@ -394,9 +396,16 @@ class StreamingBeliefBuilder:
         started = time.perf_counter()
         turn_index = max(0, self._flat_turn - 1)
         try:
+            org_client, org_model, org_max_tokens, self._organizer_client = resolve_organizer_endpoint(
+                cfg,
+                fallback_client=self.client,
+                fallback_model=self.model,
+                fallback_max_tokens=self.max_tokens,
+                cached_client=self._organizer_client,
+            )
             organized = organize_task_state(
-                client=self.client,
-                model=self.model,
+                client=org_client,
+                model=org_model,
                 snapshot=snap,
                 original_task=root,
                 previous_organized=self.graph.task_state_organized,
@@ -404,7 +413,7 @@ class StreamingBeliefBuilder:
                 assistant_turns=assistant_turns,
                 turn_index=turn_index,
                 trigger_reason=reason,
-                max_tokens=self.max_tokens,
+                max_tokens=org_max_tokens,
                 default_reasoning_effort=self.options.reasoning_effort,
                 candidates=candidates,
             )
@@ -441,6 +450,7 @@ class StreamingBeliefBuilder:
                 "turn_index": turn_index,
                 "assistant_turns": assistant_turns,
                 "call_number": self._organizer_calls,
+                "model": org_model,
                 "trigger": reason,
                 "seconds": elapsed,
                 "deliverables": len(organized["deliverables"]),
@@ -451,7 +461,7 @@ class StreamingBeliefBuilder:
             },
         )
         print(
-            f"  [task-state-organizer] step={assistant_turns} trigger={reason} "
+            f"  [task-state-organizer] model={org_model} step={assistant_turns} trigger={reason} "
             f"findings={len(organized['keep_finding_ids'])} gaps={len(organized['keep_gap_ids'])} "
             f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']} ({elapsed:.2f}s)"
         )

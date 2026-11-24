@@ -110,18 +110,27 @@ def main() -> None:
         if mode not in ("bcg", "bcg_no_retrieval", "bcg_compaction", "default", "clm"):
             raise RuntimeError("不支持的 Agent context mode")
         graph_spec = None
+        tsg_spec = None
         if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
             graph_id = config.get("graph_profile", "gpt6-luna")
             graph_spec = control.graph_profiles().get(graph_id) if isinstance(graph_id, str) else None
             if graph_spec is None:
-                raise RuntimeError("建图模型配置无效，请选择 GPT-6-Luna 或 Qwen3.5-9B")
+                raise RuntimeError("BCG 模型配置无效，请选择 GPT-6-Luna 或 Qwen3.5-9B")
             config.update(graph_profile=graph_id, graph_model=graph_spec["model"])
             metadata["graph"].update({key: graph_spec[key] for key in (
                 "model", "provider", "reasoning_effort", "thinking", "base_url", "max_tokens", "request_timeout")})
+            if config.get("task_state_organizer") and config.get("task_state"):
+                tsg_id = config.get("tsg_profile", "gpt6-luna")
+                tsg_spec = control.graph_profiles().get(tsg_id) if isinstance(tsg_id, str) else None
+                if tsg_spec is None:
+                    raise RuntimeError("TSG 模型配置无效，请选择 GPT-6-Luna 或 Qwen3.5-9B")
+                config.update(tsg_profile=tsg_id, tsg_model=tsg_spec["model"])
+                metadata["tsg"] = {key: tsg_spec[key] for key in (
+                    "model", "provider", "reasoning_effort", "thinking", "base_url", "max_tokens", "request_timeout")}
             save()
         # Apply the current capacity to runs queued before the local service
         # was reconfigured, and retain their originally requested concurrency.
-        worker_limit = task_worker_limit(control.profiles()[config["profile"]], graph_spec)
+        worker_limit = task_worker_limit(control.profiles()[config["profile"]], graph_spec, mode, tsg_spec)
         if config["workers"] > worker_limit:
             metadata["requested_workers"] = config["workers"]
             config["workers"] = metadata["workers"] = worker_limit
@@ -150,7 +159,7 @@ def main() -> None:
             TOKENIZERS_PARALLELISM="false", HF_HUB_OFFLINE="1",
             AGENT_CORE_TRAJECTORY_FORMATS="json,jsonl", PYTHONUNBUFFERED="1",
         )
-        if graph_spec and graph_spec["provider"] == "vllm":
+        if (graph_spec and graph_spec["provider"] == "vllm") or (tsg_spec and tsg_spec["provider"] == "vllm"):
             # The local model has no API authentication. Never send the LiteLLM key.
             os.environ["BCG_LOCAL_GRAPH_API_KEY"] = "EMPTY"
         os.environ.pop("BCG_GRAPH_API_KEY", None)
@@ -178,12 +187,27 @@ def main() -> None:
                 "model", "base_url", "api_key_env", "reasoning_effort", "max_tokens")})
             # A Thinking completion can exceed the old 180-second Graph HTTP
             # deadline. This only changes BCG calls, never the Agent/Judge LLM.
+            req_timeout = max(graph_spec["request_timeout"], tsg_spec["request_timeout"] if tsg_spec else 0)
             profile["agent"]["bcg"]["timeout"] = max(
-                profile["agent"]["bcg"].get("timeout", 180), graph_spec["request_timeout"])
+                profile["agent"]["bcg"].get("timeout", 180), req_timeout)
             metadata["graph"]["request_timeout"] = profile["agent"]["bcg"]["timeout"]
             task_state = bool(config.get("task_state"))
             profile["agent"]["bcg"]["task_state_enabled"] = task_state
-            graph_profile.setdefault("pipeline", {})["task_state"] = {"enabled": task_state}
+            ts_yaml: dict = {"enabled": task_state}
+            if task_state and tsg_spec is not None:
+                ts_yaml["organizer"] = {
+                    "enabled": True,
+                    "min_turns": 4,
+                    "interval_turns": 4,
+                    "max_output_tokens": 1200,
+                    "model": tsg_spec["model"],
+                    "base_url": tsg_spec["base_url"],
+                    "api_key_env": tsg_spec["api_key_env"],
+                    "reasoning_effort": tsg_spec["reasoning_effort"],
+                    "max_tokens": tsg_spec["max_tokens"],
+                    "temperature": 1,
+                }
+            graph_profile.setdefault("pipeline", {})["task_state"] = ts_yaml
             classification = config.get("graph_classification", "graph_model")
             if classification not in ("graph_model", "decision_model"):
                 raise RuntimeError("未知的建图分类方案")
@@ -233,13 +257,13 @@ def main() -> None:
                 preflight = subprocess.run(command(benchmark, True), stdout=stream, stderr=subprocess.STDOUT, timeout=120)
             if preflight.returncode:
                 raise RuntimeError("任务或数据集校验失败，请检查 task ID 和本机数据文件")
-        if local or (graph_spec and graph_spec["provider"] == "vllm"):
+        if local or (graph_spec and graph_spec["provider"] == "vllm") or (tsg_spec and tsg_spec["provider"] == "vllm"):
             response = httpx.get("http://127.0.0.1:8001/v1/models", timeout=8, trust_env=False)
             response.raise_for_status()
             served_model = next((m for m in response.json().get("data", [])
                                  if m.get("id") == "Qwen3.5-9B"), None)
             if not served_model or int(served_model.get("max_model_len", 0)) < 65536:
-                raise RuntimeError("Agent 或建图使用的本机 Qwen 服务需要提供 Qwen3.5-9B 和至少 65536 context")
+                raise RuntimeError("Agent、BCG 或 TSG 使用的本机 Qwen 服务需要提供 Qwen3.5-9B 和至少 65536 context")
             metadata["local_vllm"] = {"model": "Qwen3.5-9B", "max_model_len": int(served_model["max_model_len"]),
                                       "base_url": "http://127.0.0.1:8001/v1"}
         if graph_endpoint is not None:

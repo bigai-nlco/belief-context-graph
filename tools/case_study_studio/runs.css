@@ -316,4 +316,4 @@
 .launch-name-fields:has(#launch-classification-field:not([hidden])) .launch-context-mode{grid-column:auto}
 .launch-name-fields .field{min-width:0}
 .launch-name-fields>.field[hidden]{display:none}
-#launch-graph-profile:disabled{opacity:.55;cursor:not-allowed}
+#launch-graph-profile:disabled,#launch-tsg-profile:disabled,#launch-tsg-mode:disabled{opacity:.55;cursor:not-allowed}

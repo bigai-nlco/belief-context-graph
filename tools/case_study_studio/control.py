@@ -52,7 +52,7 @@ def read_json(path: Path) -> dict:
 def _read_batch(path: Path) -> dict:
     """Read both CLI model labels and Studio model records without rewriting a manifest."""
     batch = read_json(path)
-    for key in ("agent", "graph"):
+    for key in ("agent", "graph", "tsg"):
         spec = batch.get(key)
         if not isinstance(spec, dict):
             batch[key] = {"model": spec.strip()} if isinstance(spec, str) else {}
@@ -61,11 +61,24 @@ def _read_batch(path: Path) -> dict:
     return batch
 
 
-def task_worker_limit(agent: dict, graph: dict | None) -> int:
+def task_worker_limit(
+    agent: dict,
+    graph: dict | None,
+    mode: str | None = None,
+    tsg: dict | None = None,
+) -> int:
     """Capacity for concurrent tasks, not concurrent local vLLM sequences."""
-    if graph is None:
-        return agent.get("max_workers_without_graph", agent["max_workers"])
-    return min(agent["max_workers"], graph["max_workers"])
+    if "max_workers_by_mode" in agent and mode is not None:
+        limit = agent["max_workers_by_mode"].get(mode, agent["max_workers"])
+    elif graph is None:
+        limit = agent.get("max_workers_without_graph", agent["max_workers"])
+    else:
+        limit = agent["max_workers"]
+    if graph is not None:
+        limit = min(limit, graph["max_workers"])
+    if tsg is not None:
+        limit = min(limit, tsg["max_workers"])
+    return limit
 
 
 def safe_child(root: Path, *parts: str) -> Path:
@@ -181,12 +194,17 @@ class Control:
             "default_compaction_task_state_hops": 2,
             "clm": {"available": clm["available"], "reason": clm["reason"]},
             "task_state_supported": True,
+            "task_state_organizer_supported": True,
             "graph_model": "gpt-6-luna", "graph_effort": "none",
             "default_graph_profile": "gpt6-luna",
+            "default_tsg_profile": "gpt6-luna",
             "graph_classifications": ["graph_model", "decision_model"],
             "graph_profiles": [{"id": key, **{k: v for k, v in value.items()
                                 if k not in {"base_url", "api_key_env"}}}
                                for key, value in self.graph_profiles().items()],
+            "tsg_profiles": [{"id": key, **{k: v for k, v in value.items()
+                              if k not in {"base_url", "api_key_env"}}}
+                             for key, value in self.graph_profiles().items()],
             "max_tasks": MAX_TASKS, "poll_seconds": 3, "launch_requires_admin": False,
             "task_catalog": {"drb2": self.task_catalog()}}
 
@@ -383,12 +401,14 @@ class Control:
                     "annotatable": task_status == "completed"})
         ended = sum(t["status"] in TERMINAL for t in tasks)
         ts_filter = bool(recorded.get("compaction_task_state_filter")) if mode == "bcg_compaction" else None
+        tsg_enabled = bool(recorded.get("task_state_organizer", False)) and mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}
         return {"id": run_id, "number": self.label(run_id), "title": row["title"], "status": status,
             "mode": mode,
             "compaction_turns": recorded.get("compaction_turns", 5) if mode == "bcg_compaction" else None,
             "compaction_task_state_filter": ts_filter,
             "compaction_task_state_hops": recorded.get("compaction_task_state_hops", 2) if ts_filter else None,
             "task_state": bool(recorded.get("task_state", False)),
+            "task_state_organizer": tsg_enabled,
             "graph_classification": (batch["graph"].get("classification") or config.get("graph_classification", "graph_model"))
                                     if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
             "classifier_model": batch["graph"].get("classifier_model"),
@@ -399,6 +419,7 @@ class Control:
             "agent": batch["agent"].get("model") or config.get("agent_model", ""),
             "graph": (batch["graph"].get("model") or config.get("graph_model")
                       or "gpt-6-luna") if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
+            "tsg": (batch["tsg"].get("model") or config.get("tsg_model") or "gpt-6-luna") if tsg_enabled else None,
             "workers": batch.get("workers") or config.get("workers"),
             "phase": batch.get("phase"),
             "judge": batch.get("judge", {"enabled": bool(config.get("judge_reports"))}),
@@ -603,14 +624,27 @@ class Control:
         if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
             graph_profile = self.graph_profiles().get(graph_profile_id) if isinstance(graph_profile_id, str) else None
             if not graph_profile:
-                raise APIError(400, "请选择服务器已配置的建图模型")
+                raise APIError(400, "请选择服务器已配置的 BCG 建图模型")
+        task_state_organizer = data.get("task_state_organizer", False)
+        if type(task_state_organizer) is not bool:
+            raise APIError(400, "TSG 编排开关必须是布尔值")
+        if task_state_organizer and (mode in {"default", "clm"} or not task_state):
+            raise APIError(400, "TSG 模型编排仅适用于开启全局任务状态的 BCG 模式")
+        if task_state_organizer and classification == "decision_model":
+            raise APIError(400, "Decision Model 对照组不启用 TSG 模型编排")
+        tsg_profile_id = data.get("tsg_profile", "gpt6-luna")
+        tsg_profile = None
+        if task_state_organizer:
+            tsg_profile = self.graph_profiles().get(tsg_profile_id) if isinstance(tsg_profile_id, str) else None
+            if not tsg_profile:
+                raise APIError(400, "请选择服务器已配置的 TSG 模型")
         title = data.get("title", "")
         if not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
             raise APIError(400, "填写 1–100 字的测试名称")
-        max_workers = task_worker_limit(profile, graph_profile)
+        max_workers = task_worker_limit(profile, graph_profile, mode, tsg_profile)
         workers = data.get("workers", min(profile.get("default_workers", 2), max_workers))
         if type(workers) is not int or not 1 <= workers <= max_workers:
-            raise APIError(400, f"当前 Agent / 建图模型组合的并发范围为 1–{max_workers}")
+            raise APIError(400, f"当前 Agent / BCG / TSG 模型组合的并发范围为 1–{max_workers}")
         tasks = data.get("tasks")
         if not isinstance(tasks, dict) or not tasks or set(tasks) - set(DEFAULT_IDS):
             raise APIError(400, "仅支持 DeepResearch Bench II，请填写该 Benchmark 的 task ID")
@@ -647,6 +681,8 @@ class Control:
                 config["compaction_task_state_hops"] = ts_hops
         if graph_profile:
             config.update(graph_profile=graph_profile_id, graph_model=graph_profile["model"], graph_classification=classification)
+        if tsg_profile:
+            config.update(task_state_organizer=True, tsg_profile=tsg_profile_id, tsg_model=tsg_profile["model"])
         for key, default, minimum, maximum in (("timeout", 3600, 60, 14400),
                 ("max_turns", 200, 1, 300), ("search_calls", 50, 0, 2000), ("fetch_calls", 50, 0, 2000)):
             value = data.get(key, default)

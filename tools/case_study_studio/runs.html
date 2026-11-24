@@ -28,6 +28,7 @@
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg"><span>BCG</span><small data-mode-count="bcg">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_compaction"><span>BCG Compaction</span><small data-mode-count="bcg_compaction">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_compaction_filter"><span>Compaction · Task State 筛选</span><small data-mode-count="bcg_compaction_filter">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="tsg_organizer"><span>Task State · TSG 编排</span><small data-mode-count="tsg_organizer">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="decision_model"><span>BCG · Decision Model</span><small data-mode-count="decision_model">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_no_retrieval"><span>BCG w/o Retrieval</span><small data-mode-count="bcg_no_retrieval">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="default"><span>Default</span><small data-mode-count="default">0</small></label>
@@ -79,15 +80,17 @@
       <div class="launch-grid launch-name-fields">
         <label class="field"><span>测试名称</span><input name="title" required maxlength="100" autocomplete="off"></label>
         <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile"></select></label>
-        <label class="field"><span>建图模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
+        <label class="field"><span>BCG 模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
         <label class="field launch-context-mode"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg">BCG</option><option value="bcg_compaction" disabled>BCG Compaction</option><option value="default" disabled>Default</option><option value="clm" disabled>CLM</option></select></label>
-        <label class="field" id="launch-classification-field" hidden><span>建图分类方案</span><select name="graph_classification" id="launch-classification" disabled><option value="graph_model">原始 BCG（建图模型分类）</option><option value="decision_model">Decision Model 分类</option></select></label>
+        <label class="field" id="launch-classification-field" hidden><span>建图分类方案</span><select name="graph_classification" id="launch-classification" disabled><option value="graph_model">原始 BCG（BCG 模型分类）</option><option value="decision_model">Decision Model 分类</option></select></label>
+        <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">纯规则投影（不调 TSG 模型）</option><option value="on">TSG 模型周期编排（每 4 轮）</option></select></label>
+        <label class="field" id="launch-tsg-field"><span>TSG 模型</span><select name="tsg_profile" id="launch-tsg-profile" disabled></select></label>
         <label class="field" id="launch-compaction-field" hidden><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy" disabled><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（不淘汰）</option></select></label>
         <label class="field" id="launch-compaction-count-field" hidden><span>保留轮数</span><input name="compaction_turns" id="launch-compaction-turns" type="number" required min="1" max="300" value="5" disabled></label>
       </div>
       <label class="field task-state-setting" id="launch-compaction-filter-field" hidden><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter" disabled> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
-      <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small>从全部历史 Graph 维护；任务状态本身不需要单独的规划模型。</small></label>
-      <div class="graph-setting" id="launch-context-info">单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>建图：GPT-6-Luna / none · LiteLLM · 报告生成后自动进行 LLM Judge 评分</div>
+      <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
+      <div class="graph-setting" id="launch-context-info">单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>BCG 模型：GPT-6-Luna / none · LiteLLM · 报告生成后自动进行 LLM Judge 评分</div>
       <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
         <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
         <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
