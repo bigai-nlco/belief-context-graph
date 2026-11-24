@@ -225,13 +225,14 @@
 @media(max-width:480px){.identity-dialog{padding:22px 20px}.identity-profile{padding:14px;gap:12px}.identity-footer .button{width:100%}}
 
 /* Manual refresh feedback; the automatic three-second poll stays unobtrusive. */
-.refresh-button{min-width:108px;min-height:36px;justify-content:center;gap:6px;font-variant-numeric:tabular-nums}
-.refresh-symbol{display:block;width:15px;height:15px;flex-shrink:0}
+.runs-sidebar .refresh-button{min-width:96px;height:30px;min-height:30px;padding:0 10px;justify-content:center;gap:6px;background:var(--paper);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow-xs);color:var(--navy);font-size:12px;font-variant-numeric:tabular-nums}
+.runs-sidebar .refresh-button:hover:not(:disabled){background:var(--surface-subtle);border-color:var(--line-strong)}
+.refresh-symbol{display:block;width:14px;height:14px;flex-shrink:0}
 .refresh-check,.refresh-error{display:none}
-.refresh-button[data-state=loading]{background:var(--surface-strong);color:var(--navy);opacity:1;cursor:progress}
+.runs-sidebar .refresh-button[data-state=loading]{background:var(--surface-strong);border-color:var(--line-strong);color:var(--navy);opacity:1;cursor:progress}
 .refresh-button[data-state=loading] .refresh-spinner{animation:studio-refresh-spin .7s linear infinite}
-.refresh-button[data-state=success]{background:#e9f3ee;color:#235d4b}
-.refresh-button[data-state=error]{background:var(--red-soft);color:var(--red-dark)}
+.runs-sidebar .refresh-button[data-state=success]{background:#e9f3ee;border-color:#b7d4c6;color:#235d4b}
+.runs-sidebar .refresh-button[data-state=error]{background:var(--red-soft);border-color:var(--red-line);color:var(--red-dark)}
 .refresh-button[data-state=success] .refresh-spinner,.refresh-button[data-state=error] .refresh-spinner{display:none}
 .refresh-button[data-state=success] .refresh-check,.refresh-button[data-state=error] .refresh-error{display:block}
 @keyframes studio-refresh-spin{to{transform:rotate(360deg)}}
