@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
+import {RUN_MODE_OPTIONS,benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
 
 test('model labels use display capitalization without changing API identifiers',()=>{
   assert.equal(modelLabel('gpt-6-luna'),'GPT-6-Luna');
@@ -161,20 +161,17 @@ test('run mode search filters exact context modes, compaction variants, models a
   assert.equal(compactionModeLabel(5,false),'最近 5 轮');
   assert.equal(compactionModeLabel('all',true),'全部轮次（不淘汰） · Task State 筛选');
   assert.equal(runModeSummaryLabel(fixtures[3]),'BCG Compaction · 全部轮次（不淘汰） · Task State 筛选');
+  assert.deepEqual(RUN_MODE_OPTIONS.map(o=>o.value),['bcg_compaction','bcg','default','clm'],'mode dropdown exposes only the four context modes');
   assert.deepEqual(filterRunsByMode(fixtures).map(r=>r.id),[1,2,3,4,5,6,7,8]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg']}).map(r=>r.id),[1,2],'exact BCG excludes compaction and no-retrieval');
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction']}).map(r=>r.id),[3,4,8]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction_filter']}).map(r=>r.id),[4]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer']}).map(r=>r.id),[8]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['decision_model']}).map(r=>r.id),[2]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_no_retrieval']}).map(r=>r.id),[5]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['default']}).map(r=>r.id),[6]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['clm']}).map(r=>r.id),[7]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['default','clm','bcg_compaction_filter']}).map(r=>r.id),[4,6,7],'multi-select combines chosen modes with OR');
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['default','clm','bcg_compaction']}).map(r=>r.id),[3,4,6,7,8],'multi-select combines chosen modes with OR');
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg','default'],query:'Qwen3.5-9B'}).map(r=>r.id),[1,2,6],'multi-select modes AND with search query');
   assert.equal(runModeFilterSummary([]),'全部模式（可多选）');
-  assert.equal(runModeFilterSummary(['bcg','default']),'BCG + Default');
-  assert.equal(runModeFilterSummary(['bcg','default','clm']),'BCG + Default 等 3 项');
+  assert.equal(runModeFilterSummary(['bcg_compaction','bcg']),'Compaction + BCG');
+  assert.equal(runModeFilterSummary(['bcg_compaction','bcg','default']),'Compaction + BCG 等 3 项');
   assert.deepEqual(filterRunsByMode(fixtures,{query:'compaction 筛选'}).map(r=>r.id),[4]);
   assert.deepEqual(filterRunsByMode(fixtures,{query:'全部轮次'}).map(r=>r.id),[4]);
   assert.deepEqual(filterRunsByMode(fixtures,{query:'无检索'}).map(r=>r.id),[5]);
@@ -204,8 +201,8 @@ test('run status filter works orthogonally with context mode and search query',(
   assert.deepEqual(filterRunsByMode(fixtures,{statuses:['cancelled']}).map(r=>r.id),[6]);
   assert.deepEqual(filterRunsByMode(fixtures,{statuses:['failed']}).map(r=>r.id),[7]);
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction'],statuses:['running','queued']}).map(r=>r.id),[1,2],'mode AND status orthogonal intersection');
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer'],statuses:['finished']}).map(r=>r.id),[4]);
-  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer'],statuses:['queued']}).map(r=>r.id),[]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction'],statuses:['finished']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg'],statuses:['queued']}).map(r=>r.id),[]);
   assert.deepEqual(filterRunsByMode(fixtures,{statuses:['running'],query:'default'}).map(r=>r.id),[3]);
   assert.deepEqual(filterRunsByMode(fixtures,{query:'已停止'}).map(r=>r.id),[6]);
 });

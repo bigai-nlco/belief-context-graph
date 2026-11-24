@@ -28,23 +28,15 @@ export function runModeSummaryLabel(run) {
     : base;
 }
 export const RUN_MODE_OPTIONS = Object.freeze([
-  Object.freeze({value:'bcg',label:'BCG',short:'BCG'}),
   Object.freeze({value:'bcg_compaction',label:'BCG Compaction',short:'Compaction'}),
-  Object.freeze({value:'bcg_compaction_filter',label:'Compaction · Task State 筛选',short:'TS 筛选'}),
-  Object.freeze({value:'tsg_organizer',label:'Task State · TSG 编排',short:'TSG 编排'}),
-  Object.freeze({value:'decision_model',label:'BCG · Decision Model',short:'Decision Model'}),
-  Object.freeze({value:'bcg_no_retrieval',label:'BCG w/o Retrieval',short:'w/o Retrieval'}),
+  Object.freeze({value:'bcg',label:'BCG',short:'BCG'}),
   Object.freeze({value:'default',label:'Default',short:'Default'}),
   Object.freeze({value:'clm',label:'CLM',short:'CLM'}),
 ]);
 export function matchesRunModeOption(run, option) {
   const rawMode = run?.mode || 'bcg';
-  if (option === 'bcg') return rawMode === 'bcg';
   if (option === 'bcg_compaction') return rawMode === 'bcg_compaction';
-  if (option === 'bcg_compaction_filter') return rawMode === 'bcg_compaction' && Boolean(run?.compaction_task_state_filter);
-  if (option === 'tsg_organizer') return Boolean(run?.task_state_organizer);
-  if (option === 'decision_model') return run?.graph_classification === 'decision_model';
-  if (option === 'bcg_no_retrieval') return rawMode === 'bcg_no_retrieval';
+  if (option === 'bcg') return rawMode === 'bcg';
   if (option === 'default') return rawMode === 'default';
   if (option === 'clm') return rawMode === 'clm';
   return false;
