@@ -1007,13 +1007,17 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     ]
     recent_global_gaps = sorted(
         (
-            i for i in global_gap_ids - task_gap_ids - failure_notes
+            i for i in global_gap_ids - task_gap_ids - failure_notes - org_retired_gaps
             if i not in shown and not _is_generic_action(_display(nodes[i]))
         ),
         reverse=True,
     )[:_ACTIVE_GAP_HORIZON]
+    kept_org_gaps = [
+        i for i in sorted(global_gap_ids - task_gap_ids - failure_notes)
+        if i <= org_as_of and i in org_keep_gaps and i not in shown and not _is_generic_action(_display(nodes[i]))
+    ]
     candidate_gaps = _distinct(
-        [*active_task_gaps, *recent_global_gaps],
+        [*active_task_gaps, *kept_org_gaps, *recent_global_gaps],
         nodes,
         cover_threshold=0.60,
         jaccard_threshold=0.50,
