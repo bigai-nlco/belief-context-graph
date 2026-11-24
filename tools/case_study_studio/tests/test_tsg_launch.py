@@ -30,6 +30,26 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
     # Default run has TSG organizer disabled.
     base = control.create_run(request_config(profile="gpt6-luna", graph_profile="gpt6-luna", workers=4), user)
     assert base["task_state_organizer"] is False and base["tsg"] is None
+    assert base["tsg_interval_turns"] is None
+    assert base["max_turns"] == 200 and base["timeout"] == 3600
+
+    # External CLI run with organizer enabled in graph.yaml is detected automatically.
+    cli_dir = control.results / "cli-tsg-organized"
+    write(cli_dir, "batch.json", {"agent": "Qwen3.5-9B", "graph": "gpt-6-luna", "mode": "bcg_compaction", "started_at": "2026-11-24T06:00:00Z"})
+    write(cli_dir, "drb2/run.json", {"task_ids": ["2"], "task_state_enabled": True})
+    write(
+        cli_dir,
+        "graph.yaml",
+        yaml.safe_dump({
+            "pipeline": {"task_state": {"enabled": True, "organizer": {"enabled": True, "interval_turns": 4, "model": "Qwen3.5-9B"}}},
+            "models": {"graph": {"model": "gpt-6-luna"}},
+        }),
+    )
+    cli_runs = control.list_runs(user)
+    cli_item = next(r for r in cli_runs if r["title"].startswith("Qwen3.5-9B · Deep Research"))
+    assert cli_item["task_state_organizer"] is True
+    assert cli_item["tsg"] == "Qwen3.5-9B"
+    assert cli_item["tsg_interval_turns"] == 4
 
     # Remote Agent + Remote BCG + Remote TSG allows up to 6 workers.
     remote_tsg = control.create_run(

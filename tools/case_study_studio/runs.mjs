@@ -121,7 +121,47 @@ function renderList(runs=cachedRuns){
   const empty=runs.length
     ?'<div class="run-filter-empty" data-live-key="filter-empty"><p class="muted">没有匹配的运行记录。</p><button type="button" class="button subtle" data-clear-run-filter="true">清除筛选</button></div>'
     :'<p class="muted">暂无测试。点击右上角启动测试。</p>';
-  renderLive($('#run-list'),visible.length?visible.map(run=>`<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}${run.task_state_organizer?` · TSG(${escape(modelLabel(run.tsg||'gpt-6-luna'))})`:''}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`).join(''):empty);
+  renderLive($('#run-list'),visible.length?visible.map(run=>{
+    const usesGraph=!['default','clm'].includes(run.mode);
+    const tsgTag=usesGraph?(run.task_state_organizer?` · TSG(${escape(modelLabel(run.tsg||'gpt-6-luna'))})`:run.task_state?' · 纯规则 TS':''):'';
+    return `<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}${tsgTag}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`;
+  }).join(''):empty);
+}
+function renderRunConfigChips(run){
+  const usesGraph=!['default','clm'].includes(run.mode);
+  const interval=run.tsg_interval_turns||4;
+  const chips=[
+    ['上下文模式',contextModeLabel(run.mode)],
+    ['Agent 模型',modelLabel(run.agent)||'待启动'],
+  ];
+  if(usesGraph){
+    chips.push(['BCG 模型',modelLabel(run.graph)||'GPT-6-Luna']);
+    if(run.mode==='bcg_compaction'){
+      chips.push(['压缩保留',run.compaction_turns==='all'?'全部轮次（不淘汰）':`最近 ${run.compaction_turns??5} 轮`]);
+      chips.push(['TS 节点筛选',run.compaction_task_state_filter?`开启（${run.compaction_task_state_hops??2} 跳）`:'关闭']);
+    }
+    if(run.task_state===false){
+      chips.push(['Task State 编排','未启用全局任务状态']);
+      chips.push(['TSG 模型','未启用']);
+    }else if(run.task_state_organizer){
+      chips.push(['Task State 编排',`TSG 周期编排（每 ${interval} 轮）`,true]);
+      chips.push(['TSG 模型',modelLabel(run.tsg||'gpt-6-luna'),true]);
+    }else{
+      chips.push(['Task State 编排','纯规则投影（不调 TSG 模型）']);
+      chips.push(['TSG 模型','未启用']);
+    }
+    if(run.graph_classification==='decision_model')chips.push(['建图分类',classificationModeLabel(run)]);
+  }else{
+    chips.push(['BCG / TSG','不启用']);
+  }
+  const limits=[
+    run.workers?`并发 ${run.workers}`:'',
+    run.max_turns?`上限 ${run.max_turns} 轮`:'',
+    run.timeout?`${run.timeout}s`:'',
+    run.search_calls!=null||run.fetch_calls!=null?`搜索 ${run.search_calls??'—'} / 抓取 ${run.fetch_calls??'—'}`:'',
+  ].filter(Boolean).join(' · ');
+  if(limits)chips.push(['运行参数',limits]);
+  return `<div class="run-config-bar" data-live-key="run-config" aria-label="本次测试配置">${chips.map(([k,v,accent])=>`<span class="run-config-chip${accent?' is-accent':''}"><span>${escape(k)}</span><strong>${escape(v)}</strong></span>`).join('')}</div>`;
 }
 function renderRun(run){
   const current=$('#run-content');
@@ -138,7 +178,8 @@ function renderRun(run){
       <h1>${escape(run.title)}</h1>
       <div class="run-heading-actions"><a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${run.managed&&['queued','starting','running'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
     </div>
-    <p>模式：${escape(runModeLabel(run))} · Agent：${escape(modelLabel(run.agent)||'待启动')} · ${['default','clm'].includes(run.mode)?'Graph：不启用':`BCG：${escape(modelLabel(run.graph))}${run.task_state_organizer?` · TSG：${escape(modelLabel(run.tsg||'gpt-6-luna'))}`:''} · 分类：${classificationLabel(run)}`} · 并发 ${run.workers||'—'}<br>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
+    <p>模式：${escape(runModeLabel(run))} · Agent：${escape(modelLabel(run.agent)||'待启动')} · ${['default','clm'].includes(run.mode)?'Graph：不启用':`BCG：${escape(modelLabel(run.graph))} · ${run.task_state===false?'Task State：未启用':run.task_state_organizer?`Task State：TSG 周期编排（每 ${run.tsg_interval_turns||4} 轮） · TSG：${escape(modelLabel(run.tsg||'gpt-6-luna'))}`:'Task State：纯规则投影（TSG 未启用）'}${run.graph_classification==='decision_model'?` · 分类：${classificationLabel(run)}`:''}`} · 并发 ${run.workers||'—'}<br>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
+    ${renderRunConfigChips(run)}
     ${run.judge?.enabled?`<p>Report 评分：${run.tasks.filter(t=>t.scoring_status==='official_protocol_scored').length} / ${run.tasks.filter(t=>t.status==='completed').length} 份报告${run.judge.model?` · Judge ${escape(modelLabel(run.judge.model))}`:''}</p>`:''}
     ${renderVersion(run)}
     </section>

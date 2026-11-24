@@ -402,7 +402,45 @@ class Control:
                     "annotatable": task_status == "completed"})
         ended = sum(t["status"] in TERMINAL for t in tasks)
         ts_filter = bool(recorded.get("compaction_task_state_filter")) if mode == "bcg_compaction" else None
-        tsg_enabled = bool(recorded.get("task_state_organizer", False)) and mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}
+        yaml_org: dict = {}
+        graph_yaml_path = root / "graph.yaml"
+        if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} and graph_yaml_path.is_file():
+            try:
+                stat = graph_yaml_path.stat()
+                cache_key = f"graph-yaml:{graph_yaml_path}"
+                cached_yaml = self.file_cache.get(cache_key)
+                if not cached_yaml or cached_yaml["mtime"] != stat.st_mtime_ns or cached_yaml["size"] != stat.st_size:
+                    import yaml
+
+                    parsed = yaml.safe_load(graph_yaml_path.read_text(encoding="utf-8")) or {}
+                    ts_cfg = (parsed.get("pipeline") or {}).get("task_state") or {}
+                    org_cfg = ts_cfg.get("organizer") if isinstance(ts_cfg, dict) else None
+                    graph_model_cfg = (parsed.get("models") or {}).get("graph") or {}
+                    cached_yaml = {
+                        "mtime": stat.st_mtime_ns,
+                        "size": stat.st_size,
+                        "task_state": ts_cfg.get("enabled") if isinstance(ts_cfg, dict) else None,
+                        "organizer": org_cfg if isinstance(org_cfg, dict) else {},
+                        "graph_model": graph_model_cfg.get("model") if isinstance(graph_model_cfg, dict) else None,
+                    }
+                    self.file_cache[cache_key] = cached_yaml
+                yaml_org = cached_yaml["organizer"]
+                if cached_yaml.get("task_state") is not None:
+                    recorded.setdefault("task_state", bool(cached_yaml["task_state"]))
+            except OSError:
+                yaml_org = {}
+        tsg_enabled = (
+            bool(recorded.get("task_state_organizer") or batch["tsg"].get("model") or yaml_org.get("enabled"))
+            and mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}
+        )
+        tsg_model = (
+            batch["tsg"].get("model")
+            or config.get("tsg_model")
+            or yaml_org.get("model")
+            or batch["graph"].get("model")
+            or config.get("graph_model")
+            or "gpt-6-luna"
+        ) if tsg_enabled else None
         return {"id": run_id, "number": self.label(run_id), "title": row["title"], "status": status,
             "mode": mode,
             "compaction_turns": recorded.get("compaction_turns", 5) if mode == "bcg_compaction" else None,
@@ -410,6 +448,7 @@ class Control:
             "compaction_task_state_hops": recorded.get("compaction_task_state_hops", 2) if ts_filter else None,
             "task_state": bool(recorded.get("task_state", False)),
             "task_state_organizer": tsg_enabled,
+            "tsg_interval_turns": int(yaml_org.get("interval_turns") or 4) if tsg_enabled else None,
             "graph_classification": (batch["graph"].get("classification") or config.get("graph_classification", "graph_model"))
                                     if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
             "classifier_model": batch["graph"].get("classifier_model"),
@@ -420,8 +459,12 @@ class Control:
             "agent": batch["agent"].get("model") or config.get("agent_model", ""),
             "graph": (batch["graph"].get("model") or config.get("graph_model")
                       or "gpt-6-luna") if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
-            "tsg": (batch["tsg"].get("model") or config.get("tsg_model") or "gpt-6-luna") if tsg_enabled else None,
+            "tsg": tsg_model,
             "workers": batch.get("workers") or config.get("workers"),
+            "timeout": recorded.get("timeout"),
+            "max_turns": recorded.get("max_turns"),
+            "search_calls": recorded.get("search_calls"),
+            "fetch_calls": recorded.get("fetch_calls"),
             "phase": batch.get("phase"),
             "judge": batch.get("judge", {"enabled": bool(config.get("judge_reports"))}),
             "owner": row["owner"], "error": row["error"], "cancel_requested": bool(row["cancel"]),
