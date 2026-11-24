@@ -55,17 +55,59 @@ export function runModeFilterSummary(modes=[]) {
   if (chosen.length <= 2) return chosen.map(opt => opt.short).join(' + ');
   return `${chosen[0].short} + ${chosen[1].short} 等 ${chosen.length} 项`;
 }
-export function filterRunsByMode(runs, {modes=[], mode='', query=''}={}) {
+export const RUN_STATUS_OPTIONS = Object.freeze([
+  Object.freeze({value:'running',label:'运行中 / 评分中',short:'运行中'}),
+  Object.freeze({value:'queued',label:'排队中',short:'排队中'}),
+  Object.freeze({value:'finished',label:'已结束（正常完成）',short:'已结束'}),
+  Object.freeze({value:'finished_with_errors',label:'已结束 · 有失败 / 未评',short:'有失败'}),
+  Object.freeze({value:'cancelled',label:'已停止',short:'已停止'}),
+  Object.freeze({value:'failed',label:'失败 / 已中断',short:'失败/中断'}),
+]);
+export function matchesRunStatusOption(run, option) {
+  const s = runDisplayStatus(run || {});
+  if (option === 'running') return ['starting', 'running', 'judging'].includes(s);
+  if (option === 'queued') return s === 'queued';
+  if (option === 'finished') return s === 'finished';
+  if (option === 'finished_with_errors') return ['finished_with_task_errors', 'finished_with_judge_errors'].includes(s);
+  if (option === 'cancelled') return s === 'cancelled';
+  if (option === 'failed') return ['failed', 'interrupted'].includes(s);
+  return s === option;
+}
+export function runStatusFilterSummary(statuses=[]) {
+  const chosen = RUN_STATUS_OPTIONS.filter(opt => statuses.includes(opt.value));
+  if (!chosen.length) return '全部状态（可多选）';
+  if (chosen.length <= 2) return chosen.map(opt => opt.short).join(' + ');
+  return `${chosen[0].short} + ${chosen[1].short} 等 ${chosen.length} 项`;
+}
+const STATUS_SEARCH_ALIASES = Object.freeze({
+  queued: '排队中 queued 待运行',
+  starting: '正在启动 运行中 starting running',
+  running: '运行中 running',
+  judging: '报告评分中 评分中 judging running',
+  finished: '已结束 正常完成 finished completed',
+  finished_with_task_errors: '已结束 有失败 部分失败 finished_with_task_errors',
+  finished_with_judge_errors: '已结束 评分未完成 finished_with_judge_errors',
+  cancelled: '已停止 已取消 cancelled stopped',
+  failed: '启动失败 执行失败 失败 failed',
+  interrupted: '已中断 中断 interrupted',
+});
+export function filterRunsByMode(runs, {modes=[], mode='', statuses=[], status='', query=''}={}) {
   if (!Array.isArray(runs)) return [];
   const selectedModes = [
     ...(Array.isArray(modes) ? modes : modes ? [...modes] : []),
     ...(mode ? [mode] : []),
   ].map(m => String(m || '').trim()).filter(Boolean);
+  const selectedStatuses = [
+    ...(Array.isArray(statuses) ? statuses : statuses ? [...statuses] : []),
+    ...(status ? [status] : []),
+  ].map(s => String(s || '').trim()).filter(Boolean);
   const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
   return runs.filter(run => {
     const rawMode = run?.mode || 'bcg';
     if (selectedModes.length && !selectedModes.some(opt => matchesRunModeOption(run, opt))) return false;
+    if (selectedStatuses.length && !selectedStatuses.some(opt => matchesRunStatusOption(run, opt))) return false;
     if (!terms.length) return true;
+    const displayStatus = runDisplayStatus(run || {});
     const aliases = [
       rawMode,
       runModeSummaryLabel(run),
@@ -76,6 +118,8 @@ export function filterRunsByMode(runs, {modes=[], mode='', query=''}={}) {
       run?.graph_classification === 'decision_model' ? 'decision_model 决策分类' : '',
       run?.task_state ? '任务状态 task state' : '',
       run?.task_state_organizer ? 'tsg 编排 organizer 模型编排' : '',
+      displayStatus || '',
+      STATUS_SEARCH_ALIASES[displayStatus] || '',
       run?.number || '',
       run?.title || '',
       modelLabel(run?.agent || '') || '',

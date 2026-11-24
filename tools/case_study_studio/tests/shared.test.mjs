@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
+import {benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
 
 test('model labels use display capitalization without changing API identifiers',()=>{
   assert.equal(modelLabel('gpt-6-luna'),'GPT-6-Luna');
@@ -182,4 +182,30 @@ test('run mode search filters exact context modes, compaction variants, models a
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction'],query:'RUN-0003'}).map(r=>r.id),[3]);
   assert.deepEqual(filterRunsByMode(fixtures,{query:'nonexistent-mode'}),[]);
   assert.deepEqual(fixtures,snapshot,'filtering never mutates run records');
+});
+
+test('run status filter works orthogonally with context mode and search query',()=>{
+  const fixtures=[
+    {id:1,number:'RUN-0001',title:'排队压缩实验',mode:'bcg_compaction',status:'queued',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:2,number:'RUN-0002',title:'运行中压缩实验',mode:'bcg_compaction',status:'running',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:3,number:'RUN-0003',title:'评分中基线实验',mode:'default',status:'running',phase:'judging',agent:'Qwen3.5-9B',graph:null},
+    {id:4,number:'RUN-0004',title:'已完成 TSG 实验',mode:'bcg_compaction',status:'finished',task_state:true,task_state_organizer:true,agent:'gpt-6-luna',graph:'gpt-6-luna',tsg:'Qwen3.5-9B'},
+    {id:5,number:'RUN-0005',title:'有失败题实验',mode:'bcg',status:'finished_with_task_errors',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:6,number:'RUN-0006',title:'已停止实验',mode:'bcg_compaction',status:'cancelled',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:7,number:'RUN-0007',title:'中断实验',mode:'clm',status:'interrupted',agent:'Qwen3.5-9B',graph:null},
+  ];
+  assert.equal(runStatusFilterSummary([]),'全部状态（可多选）');
+  assert.equal(runStatusFilterSummary(['running','queued']),'运行中 + 排队中');
+  assert.equal(runStatusFilterSummary(['running','queued','finished']),'运行中 + 排队中 等 3 项');
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['running']}).map(r=>r.id),[2,3],'running includes judging phase');
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['queued']}).map(r=>r.id),[1]);
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['finished']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['finished_with_errors']}).map(r=>r.id),[5]);
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['cancelled']}).map(r=>r.id),[6]);
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['failed']}).map(r=>r.id),[7]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction'],statuses:['running','queued']}).map(r=>r.id),[1,2],'mode AND status orthogonal intersection');
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer'],statuses:['finished']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['tsg_organizer'],statuses:['queued']}).map(r=>r.id),[]);
+  assert.deepEqual(filterRunsByMode(fixtures,{statuses:['running'],query:'default'}).map(r=>r.id),[3]);
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'已停止'}).map(r=>r.id),[6]);
 });

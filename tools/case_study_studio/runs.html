@@ -16,10 +16,10 @@
     <svg class="refresh-symbol refresh-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>
     <span class="refresh-label" aria-live="polite" aria-atomic="true">刷新</span>
     </button></div>
-    <div class="runs-filter-bar" role="search" aria-label="运行记录模式搜索与筛选">
+    <div class="runs-filter-bar" role="search" aria-label="运行记录模式与状态筛选">
       <div class="runs-search-box">
         <svg class="runs-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input type="search" id="run-mode-search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="搜索模式、策略、模型或编号…" aria-label="搜索运行模式、策略、模型或编号">
+        <input type="search" id="run-mode-search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="搜索模式、状态、模型或编号…" aria-label="搜索运行模式、状态、模型或编号">
       </div>
       <div class="runs-mode-row">
         <details class="runs-mode-dropdown" id="run-mode-dropdown">
@@ -33,6 +33,19 @@
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_no_retrieval"><span>BCG w/o Retrieval</span><small data-mode-count="bcg_no_retrieval">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="default"><span>Default</span><small data-mode-count="default">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="clm"><span>CLM</span><small data-mode-count="clm">0</small></label>
+          </div>
+        </details>
+      </div>
+      <div class="runs-mode-row">
+        <details class="runs-mode-dropdown" id="run-status-dropdown">
+          <summary class="runs-mode-trigger" id="run-status-trigger" aria-label="按运行状态筛选（可多选）"><span id="run-status-trigger-label">全部状态（可多选）</span></summary>
+          <div class="runs-mode-menu" id="run-status-menu" role="group" aria-label="选择运行状态（可多选）">
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="running"><span>运行中 / 评分中</span><small data-status-count="running">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="queued"><span>排队中</span><small data-status-count="queued">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="finished"><span>已结束（正常完成）</span><small data-status-count="finished">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="finished_with_errors"><span>已结束 · 有失败 / 未评</span><small data-status-count="finished_with_errors">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="cancelled"><span>已停止</span><small data-status-count="cancelled">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-status-option" value="failed"><span>失败 / 已中断</span><small data-status-count="failed">0</small></label>
           </div>
         </details>
         <button type="button" class="button subtle runs-filter-reset" id="run-filter-reset" hidden>重置</button>

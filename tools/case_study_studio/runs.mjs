@@ -1,4 +1,4 @@
-import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
+import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
 import {mountTaskPicker} from './task-picker.mjs';
 import {mountScoreDetails} from './score-details.mjs';
 import {renderVersion, versionLabel} from './run-version.mjs';
@@ -94,22 +94,33 @@ const classificationLabel=run=>escape(classificationModeLabel(run));
 const compactionLabel=compactionModeLabel;
 const runModeLabel=runModeSummaryLabel;
 const selectedModes=()=>[...document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]:checked')].map(el=>el.value);
-const currentFilter=()=>({modes:selectedModes(),query:$('#run-mode-search')?.value||''});
-const hasActiveFilter=()=>{const {modes,query}=currentFilter();return Boolean(modes.length||query.trim());};
+const selectedStatuses=()=>[...document.querySelectorAll('#run-status-menu input[name="run-status-option"]:checked')].map(el=>el.value);
+const currentFilter=()=>({modes:selectedModes(),statuses:selectedStatuses(),query:$('#run-mode-search')?.value||''});
+const hasActiveFilter=()=>{const {modes,statuses,query}=currentFilter();return Boolean(modes.length||statuses.length||query.trim());};
 function updateModeMenuUI(runs=cachedRuns){
-  const modes=selectedModes();
-  const trigger=$('#run-mode-trigger'),label=$('#run-mode-trigger-label');
-  if(label)label.textContent=runModeFilterSummary(modes);
-  if(trigger)trigger.classList.toggle('is-active',modes.length>0);
+  const modes=selectedModes(),statuses=selectedStatuses(),query=$('#run-mode-search')?.value||'';
+  const modeTrigger=$('#run-mode-trigger'),modeLabel=$('#run-mode-trigger-label');
+  if(modeLabel)modeLabel.textContent=runModeFilterSummary(modes);
+  if(modeTrigger)modeTrigger.classList.toggle('is-active',modes.length>0);
+  const modePool=filterRunsByMode(runs,{statuses,query});
   for(const badgeEl of document.querySelectorAll('#run-mode-menu [data-mode-count]')){
     const opt=badgeEl.dataset.modeCount;
-    badgeEl.textContent=String(runs.filter(r=>matchesRunModeOption(r,opt)).length);
+    badgeEl.textContent=String(modePool.filter(r=>matchesRunModeOption(r,opt)).length);
+  }
+  const statusTrigger=$('#run-status-trigger'),statusLabel=$('#run-status-trigger-label');
+  if(statusLabel)statusLabel.textContent=runStatusFilterSummary(statuses);
+  if(statusTrigger)statusTrigger.classList.toggle('is-active',statuses.length>0);
+  const statusPool=filterRunsByMode(runs,{modes,query});
+  for(const badgeEl of document.querySelectorAll('#run-status-menu [data-status-count]')){
+    const opt=badgeEl.dataset.statusCount;
+    badgeEl.textContent=String(statusPool.filter(r=>matchesRunStatusOption(r,opt)).length);
   }
 }
 function resetRunFilter(){
   if($('#run-mode-search'))$('#run-mode-search').value='';
-  for(const cb of document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]'))cb.checked=false;
+  for(const cb of document.querySelectorAll('#run-mode-menu input[name="run-mode-option"],#run-status-menu input[name="run-status-option"]'))cb.checked=false;
   if($('#run-mode-dropdown'))$('#run-mode-dropdown').open=false;
+  if($('#run-status-dropdown'))$('#run-status-dropdown').open=false;
   renderList();
 }
 function renderList(runs=cachedRuns){
@@ -272,15 +283,22 @@ document.addEventListener('click',async event=>{
     finally{pendingReviews.delete(key);await refresh();}
     return;
   }
-  const dropdown=$('#run-mode-dropdown');
-  if(dropdown?.open&&!event.target.closest('#run-mode-dropdown'))dropdown.open=false;
+  for(const id of ['run-mode-dropdown','run-status-dropdown']){
+    const dd=$('#'+id);
+    if(dd?.open&&!event.target.closest('#'+id))dd.open=false;
+  }
   const clearFilter=event.target.closest('[data-clear-run-filter]');if(clearFilter){resetRunFilter();return;}
   const close=event.target.closest('[data-close]');if(close)$('#'+close.dataset.close).close();
   const run=event.target.closest('[data-run]');if(run){selected=Number(run.dataset.run);history.replaceState(null,'','?run='+selected);await refresh();}
 });
 document.addEventListener('keydown',event=>{
-  if(event.key==='Escape'&&$('#run-mode-dropdown')?.open){event.preventDefault();$('#run-mode-dropdown').open=false;$('#run-mode-trigger')?.focus();}
+  if(event.key==='Escape'){
+    if($('#run-mode-dropdown')?.open){event.preventDefault();$('#run-mode-dropdown').open=false;$('#run-mode-trigger')?.focus();}
+    else if($('#run-status-dropdown')?.open){event.preventDefault();$('#run-status-dropdown').open=false;$('#run-status-trigger')?.focus();}
+  }
 });
+$('#run-mode-dropdown')?.addEventListener('toggle',()=>{if($('#run-mode-dropdown').open&&$('#run-status-dropdown'))$('#run-status-dropdown').open=false;});
+$('#run-status-dropdown')?.addEventListener('toggle',()=>{if($('#run-status-dropdown').open&&$('#run-mode-dropdown'))$('#run-mode-dropdown').open=false;});
 $('#run-mode-search').addEventListener('input',()=>renderList());
 $('#run-mode-search').addEventListener('keydown',async event=>{
   if(event.key==='Escape'&&$('#run-mode-search').value){event.preventDefault();$('#run-mode-search').value='';renderList();return;}
@@ -290,7 +308,7 @@ $('#run-mode-search').addEventListener('keydown',async event=>{
     if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}
   }
 });
-$('#run-mode-menu').addEventListener('change',async()=>{
+for(const sel of ['#run-mode-menu','#run-status-menu'])$(sel)?.addEventListener('change',async()=>{
   renderList();
   const visible=filterRunsByMode(cachedRuns,currentFilter());
   if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}
