@@ -1,4 +1,4 @@
-import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
+import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
 import {mountTaskPicker} from './task-picker.mjs';
 import {mountScoreDetails} from './score-details.mjs';
 import {renderVersion, versionLabel} from './run-version.mjs';
@@ -14,6 +14,7 @@ let user=null,settings=null,selected=Number(new URLSearchParams(location.search)
 let suggestedRunTitle='';
 let deleteTarget=null,deletingRun=false;
 let taskPicker=null;
+let cachedRuns=[];
 const pendingReviews=new Set();
 const scoreDetails=mountScoreDetails($('#score-dialog'));
 
@@ -89,11 +90,38 @@ function renderLive(parent,html,{reset=false}={}){
   if(reset)parent.replaceChildren(template.content);
   else patchLiveChildren(parent,template.content);
 }
-function classificationLabel(run){return run.graph_classification==='decision_model'?(run.classifier_model?'Decision Model ('+escape(run.classifier_model)+')':'Decision Model'):'原始 BCG';}
-function compactionLabel(turns,filter=false){const base=turns==='all'?'全部轮次（不淘汰）':`最近 ${turns??5} 轮`;return filter?`${base} · Task State 筛选`:base;}
-function runModeLabel(run){return contextModeLabel(run.mode)+(run.mode==='bcg_compaction'?' · '+compactionLabel(run.compaction_turns,run.compaction_task_state_filter):'');}
-function renderList(runs){
-  renderLive($('#run-list'),runs.length?runs.map(run=>`<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`).join(''):'<p class="muted">暂无测试。点击右上角启动测试。</p>');
+const classificationLabel=run=>escape(classificationModeLabel(run));
+const compactionLabel=compactionModeLabel;
+const runModeLabel=runModeSummaryLabel;
+const selectedModes=()=>[...document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]:checked')].map(el=>el.value);
+const currentFilter=()=>({modes:selectedModes(),query:$('#run-mode-search')?.value||''});
+const hasActiveFilter=()=>{const {modes,query}=currentFilter();return Boolean(modes.length||query.trim());};
+function updateModeMenuUI(runs=cachedRuns){
+  const modes=selectedModes();
+  const trigger=$('#run-mode-trigger'),label=$('#run-mode-trigger-label');
+  if(label)label.textContent=runModeFilterSummary(modes);
+  if(trigger)trigger.classList.toggle('is-active',modes.length>0);
+  for(const badgeEl of document.querySelectorAll('#run-mode-menu [data-mode-count]')){
+    const opt=badgeEl.dataset.modeCount;
+    badgeEl.textContent=String(runs.filter(r=>matchesRunModeOption(r,opt)).length);
+  }
+}
+function resetRunFilter(){
+  if($('#run-mode-search'))$('#run-mode-search').value='';
+  for(const cb of document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]'))cb.checked=false;
+  if($('#run-mode-dropdown'))$('#run-mode-dropdown').open=false;
+  renderList();
+}
+function renderList(runs=cachedRuns){
+  cachedRuns=runs;
+  updateModeMenuUI(runs);
+  const active=hasActiveFilter(),visible=filterRunsByMode(runs,currentFilter());
+  if($('#run-filter-reset'))$('#run-filter-reset').hidden=!active;
+  if($('#runs-list-summary'))$('#runs-list-summary').textContent=active?`匹配 ${visible.length} / ${runs.length} 条运行记录`:'按启动编号查看结果';
+  const empty=runs.length
+    ?'<div class="run-filter-empty" data-live-key="filter-empty"><p class="muted">没有匹配的运行记录。</p><button type="button" class="button subtle" data-clear-run-filter="true">清除筛选</button></div>'
+    :'<p class="muted">暂无测试。点击右上角启动测试。</p>';
+  renderLive($('#run-list'),visible.length?visible.map(run=>`<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`).join(''):empty);
 }
 function renderRun(run){
   const current=$('#run-content');
@@ -203,9 +231,30 @@ document.addEventListener('click',async event=>{
     finally{pendingReviews.delete(key);await refresh();}
     return;
   }
+  const dropdown=$('#run-mode-dropdown');
+  if(dropdown?.open&&!event.target.closest('#run-mode-dropdown'))dropdown.open=false;
+  const clearFilter=event.target.closest('[data-clear-run-filter]');if(clearFilter){resetRunFilter();return;}
   const close=event.target.closest('[data-close]');if(close)$('#'+close.dataset.close).close();
   const run=event.target.closest('[data-run]');if(run){selected=Number(run.dataset.run);history.replaceState(null,'','?run='+selected);await refresh();}
 });
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&$('#run-mode-dropdown')?.open){event.preventDefault();$('#run-mode-dropdown').open=false;$('#run-mode-trigger')?.focus();}
+});
+$('#run-mode-search').addEventListener('input',()=>renderList());
+$('#run-mode-search').addEventListener('keydown',async event=>{
+  if(event.key==='Escape'&&$('#run-mode-search').value){event.preventDefault();$('#run-mode-search').value='';renderList();return;}
+  if(event.key==='Enter'){
+    event.preventDefault();
+    const visible=filterRunsByMode(cachedRuns,currentFilter());
+    if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}
+  }
+});
+$('#run-mode-menu').addEventListener('change',async()=>{
+  renderList();
+  const visible=filterRunsByMode(cachedRuns,currentFilter());
+  if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}
+});
+$('#run-filter-reset').addEventListener('click',resetRunFilter);
 $('#refresh-button').addEventListener('click',manualRefresh);
 $('#identity-button').addEventListener('click',identity);
 $('#identity-dialog').addEventListener('close',hideIdentityToken);
@@ -251,7 +300,8 @@ function updateLaunchModels(){
   $('#launch-classification-field').hidden=!canClassify;
   $('#launch-classification').disabled=!canClassify;
   if(profile){
-    const max=usesGraph&&graph?Math.min(profile.max_workers,graph.max_workers):(profile.max_workers_without_graph??profile.max_workers);
+    const agentLimit=profile.max_workers_by_mode?.[mode]??profile.max_workers;
+    const max=usesGraph&&graph?Math.min(agentLimit,graph.max_workers):agentLimit;
     const workers=$('#launch-form').elements.workers;
     workers.max=max;workers.value=Math.min(Number(workers.value),max);
   }
@@ -284,7 +334,7 @@ $('#launch-form').addEventListener('submit',async event=>{
       body.compaction_task_state_filter=$('#launch-compaction-task-state-filter').checked;
     }
     for(const key of ['workers','timeout','max_turns','search_calls','fetch_calls'])body[key]=Number(form.get(key));
-    const run=await api('runs',{method:'POST',body});selected=run.id;history.replaceState(null,'','?run='+selected);event.target.elements.title.value='';suggestedRunTitle='';$('#launch-dialog').close();notice(`${run.number} 已加入队列`);await refresh();
+    const run=await api('runs',{method:'POST',body});if(hasActiveFilter()&&!filterRunsByMode([run],currentFilter()).length)resetRunFilter();selected=run.id;history.replaceState(null,'','?run='+selected);event.target.elements.title.value='';suggestedRunTitle='';$('#launch-dialog').close();notice(`${run.number} 已加入队列`);await refresh();
   }catch(error){$('#launch-error').textContent=error.message;}finally{button.disabled=false;}
 });
 $('#cancel-form').addEventListener('submit',async event=>{

@@ -11,6 +11,78 @@ export const modelLabel = name => name === 'gpt-6-luna' ? 'GPT-6-Luna' : name;
 export function contextModeLabel(mode) {
   return {bcg:'BCG',bcg_no_retrieval:'BCG w/o Retrieval',bcg_compaction:'BCG Compaction',default:'Default',clm:'CLM'}[mode] || mode || 'BCG';
 }
+export function compactionModeLabel(turns, filter=false) {
+  const base = turns === 'all' ? '全部轮次（不淘汰）' : `最近 ${turns ?? 5} 轮`;
+  return filter ? `${base} · Task State 筛选` : base;
+}
+export function classificationModeLabel(run) {
+  if (run?.graph_classification === 'decision_model') {
+    return run.classifier_model ? `Decision Model (${run.classifier_model})` : 'Decision Model';
+  }
+  return '原始 BCG';
+}
+export function runModeSummaryLabel(run) {
+  const base = contextModeLabel(run?.mode);
+  return run?.mode === 'bcg_compaction'
+    ? `${base} · ${compactionModeLabel(run.compaction_turns, run.compaction_task_state_filter)}`
+    : base;
+}
+export const RUN_MODE_OPTIONS = Object.freeze([
+  Object.freeze({value:'bcg',label:'BCG',short:'BCG'}),
+  Object.freeze({value:'bcg_compaction',label:'BCG Compaction',short:'Compaction'}),
+  Object.freeze({value:'bcg_compaction_filter',label:'Compaction · Task State 筛选',short:'TS 筛选'}),
+  Object.freeze({value:'decision_model',label:'BCG · Decision Model',short:'Decision Model'}),
+  Object.freeze({value:'bcg_no_retrieval',label:'BCG w/o Retrieval',short:'w/o Retrieval'}),
+  Object.freeze({value:'default',label:'Default',short:'Default'}),
+  Object.freeze({value:'clm',label:'CLM',short:'CLM'}),
+]);
+export function matchesRunModeOption(run, option) {
+  const rawMode = run?.mode || 'bcg';
+  if (option === 'bcg') return rawMode === 'bcg';
+  if (option === 'bcg_compaction') return rawMode === 'bcg_compaction';
+  if (option === 'bcg_compaction_filter') return rawMode === 'bcg_compaction' && Boolean(run?.compaction_task_state_filter);
+  if (option === 'decision_model') return run?.graph_classification === 'decision_model';
+  if (option === 'bcg_no_retrieval') return rawMode === 'bcg_no_retrieval';
+  if (option === 'default') return rawMode === 'default';
+  if (option === 'clm') return rawMode === 'clm';
+  return false;
+}
+export function runModeFilterSummary(modes=[]) {
+  const chosen = RUN_MODE_OPTIONS.filter(opt => modes.includes(opt.value));
+  if (!chosen.length) return '全部模式（可多选）';
+  if (chosen.length <= 2) return chosen.map(opt => opt.short).join(' + ');
+  return `${chosen[0].short} + ${chosen[1].short} 等 ${chosen.length} 项`;
+}
+export function filterRunsByMode(runs, {modes=[], mode='', query=''}={}) {
+  if (!Array.isArray(runs)) return [];
+  const selectedModes = [
+    ...(Array.isArray(modes) ? modes : modes ? [...modes] : []),
+    ...(mode ? [mode] : []),
+  ].map(m => String(m || '').trim()).filter(Boolean);
+  const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return runs.filter(run => {
+    const rawMode = run?.mode || 'bcg';
+    if (selectedModes.length && !selectedModes.some(opt => matchesRunModeOption(run, opt))) return false;
+    if (!terms.length) return true;
+    const aliases = [
+      rawMode,
+      runModeSummaryLabel(run),
+      rawMode === 'bcg_compaction' ? '压缩 compaction' : '',
+      rawMode === 'bcg_no_retrieval' ? '无检索 全图 no retrieval without retrieval' : '',
+      rawMode === 'default' ? '默认 基线 baseline' : '',
+      !['default', 'clm'].includes(rawMode) ? classificationModeLabel(run) : '',
+      run?.graph_classification === 'decision_model' ? 'decision_model 决策分类' : '',
+      run?.task_state ? '任务状态 task state' : '',
+      run?.number || '',
+      run?.title || '',
+      modelLabel(run?.agent || '') || '',
+      run?.agent || '',
+      modelLabel(run?.graph || '') || '',
+      run?.graph || '',
+    ].join(' ').toLowerCase();
+    return terms.every(term => aliases.includes(term));
+  });
+}
 export const canAnnotateTask = task => task?.status === 'completed' && task.annotatable === true;
 export const canViewRecords = task => task?.viewable === true;
 export const runDisplayStatus = run => run.status === 'running' && run.phase === 'judging' ? 'judging' : run.status;

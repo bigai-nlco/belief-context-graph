@@ -15,7 +15,29 @@
     <svg class="refresh-symbol refresh-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
     <svg class="refresh-symbol refresh-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>
     <span class="refresh-label" aria-live="polite" aria-atomic="true">刷新</span>
-    </button></div><p>按启动编号查看结果</p></header>
+    </button></div>
+    <div class="runs-filter-bar" role="search" aria-label="运行记录模式搜索与筛选">
+      <div class="runs-search-box">
+        <svg class="runs-search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input type="search" id="run-mode-search" maxlength="120" autocomplete="off" spellcheck="false" placeholder="搜索模式、策略、模型或编号…" aria-label="搜索运行模式、策略、模型或编号">
+      </div>
+      <div class="runs-mode-row">
+        <details class="runs-mode-dropdown" id="run-mode-dropdown">
+          <summary class="runs-mode-trigger" id="run-mode-trigger" aria-label="按运行模式筛选（可多选）"><span id="run-mode-trigger-label">全部模式（可多选）</span></summary>
+          <div class="runs-mode-menu" id="run-mode-menu" role="group" aria-label="选择运行模式（可多选）">
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg"><span>BCG</span><small data-mode-count="bcg">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_compaction"><span>BCG Compaction</span><small data-mode-count="bcg_compaction">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_compaction_filter"><span>Compaction · Task State 筛选</span><small data-mode-count="bcg_compaction_filter">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="decision_model"><span>BCG · Decision Model</span><small data-mode-count="decision_model">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_no_retrieval"><span>BCG w/o Retrieval</span><small data-mode-count="bcg_no_retrieval">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="default"><span>Default</span><small data-mode-count="default">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="clm"><span>CLM</span><small data-mode-count="clm">0</small></label>
+          </div>
+        </details>
+        <button type="button" class="button subtle runs-filter-reset" id="run-filter-reset" hidden>重置</button>
+      </div>
+    </div>
+    <p id="runs-list-summary" role="status" aria-live="polite">按启动编号查看结果</p></header>
     <nav id="run-list" aria-label="测试运行列表"></nav>
   </aside><main class="runs-main" id="run-content" aria-label="运行详情" tabindex="0"><p class="boot">正在读取运行记录…</p></main></div>
   <div id="run-notice" class="run-notice" role="status" hidden></div>

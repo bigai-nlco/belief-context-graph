@@ -10,10 +10,40 @@
   .runs-actions{margin-inline-start:auto}
   .runs-layout{min-height:0;grid-template-rows:minmax(0,1fr)}
   .runs-sidebar,.runs-main{min-height:0;overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable}
-  .runs-sidebar{padding-top:0;scroll-padding-top:7rem}
+  .runs-sidebar{padding-top:0;scroll-padding-top:11.5rem}
   .runs-sidebar-head{position:sticky;top:0;z-index:2;display:flow-root;padding-top:20px;padding-bottom:2px;margin-bottom:10px;background:rgba(250,251,252,.94);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line-subtle)}
   .runs-main{align-self:stretch}
 }
+
+/* Mode search and quick context-mode filter in the run list header. */
+.runs-filter-bar{display:grid;gap:7px;margin:10px 0 8px;min-width:0}
+.runs-search-box{display:flex;align-items:center;gap:7px;min-width:0;padding:0 10px;height:34px;background:var(--paper);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow-xs);transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
+.runs-search-box:focus-within{border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-soft)}
+.runs-search-icon{flex-shrink:0;color:var(--muted)}
+.runs-search-box input{width:100%;min-width:0;border:0;outline:none;padding:0;background:transparent;color:var(--ink);font:12px var(--sans);box-shadow:none}
+.runs-search-box input::placeholder{color:var(--muted);opacity:.8}
+.runs-mode-row{display:flex;align-items:center;gap:6px;min-width:0}
+.runs-mode-dropdown{position:relative;flex:1;min-width:0}
+.runs-mode-trigger{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-width:0;height:32px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--navy);font:550 11.5px var(--sans);box-shadow:var(--shadow-xs);cursor:pointer;user-select:none;transition:border-color .15s var(--ease),background-color .15s var(--ease),box-shadow .15s var(--ease)}
+.runs-mode-trigger::-webkit-details-marker{display:none}
+.runs-mode-trigger::after{content:'▾';font-size:11px;color:var(--muted);flex-shrink:0;transition:transform .15s var(--ease)}
+.runs-mode-dropdown[open] .runs-mode-trigger::after{transform:rotate(180deg)}
+.runs-mode-trigger>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.runs-mode-trigger.is-active{border-color:var(--navy-line);background:var(--navy-soft)}
+.runs-mode-menu{position:absolute;z-index:6;left:0;right:0;top:calc(100% + 5px);display:grid;gap:2px;max-height:260px;overflow-y:auto;padding:6px;background:var(--paper);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow-lg)}
+.runs-mode-option{display:flex;align-items:center;gap:8px;min-width:0;padding:6px 8px;border-radius:6px;cursor:pointer;color:var(--ink);font-size:11.5px;line-height:1.4;transition:background-color .12s var(--ease)}
+.runs-mode-option:hover{background:var(--surface)}
+.runs-mode-option:has(input:checked){background:var(--navy-soft);color:var(--navy);font-weight:550}
+.runs-mode-option input{width:14px;height:14px;margin:0;flex-shrink:0;accent-color:var(--navy)}
+.runs-mode-option>span{flex:1;min-width:0;overflow-wrap:anywhere}
+.runs-mode-option>small{flex-shrink:0;padding:1px 6px;border-radius:999px;background:var(--surface-subtle);border:1px solid var(--line-subtle);color:var(--muted);font:10.5px "SFMono-Regular",Consolas,monospace;font-variant-numeric:tabular-nums}
+.runs-filter-reset{flex-shrink:0;height:32px;padding:0 10px;font-size:11.5px;border-radius:8px;border:1px solid var(--line-subtle)}
+.runs-filter-reset[hidden]{display:none!important}
+.runs-sidebar-head>#runs-list-summary{font-size:11.5px;color:var(--muted);margin:4px 0 10px;font-variant-numeric:tabular-nums}
+.run-filter-empty{padding:18px 14px;text-align:center;background:var(--paper);border:1px dashed var(--line);border-radius:12px}
+.run-filter-empty p{font-size:12px;margin:0 0 10px}
+.run-filter-empty .button{font-size:11.5px;padding:6px 12px}
+@media(max-width:680px){.run-filter-empty{flex:1 1 100%}}
 
 /* Separate execution progress from annotation coverage. */
 .run-item .run-mode-label{display:block;margin:0 0 8px;overflow-wrap:anywhere;color:var(--navy);font-weight:500}

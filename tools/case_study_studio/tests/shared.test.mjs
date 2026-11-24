@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {benchmarkLabel,modelLabel,contextModeLabel,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
+import {benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
 
 test('model labels use display capitalization without changing API identifiers',()=>{
   assert.equal(modelLabel('gpt-6-luna'),'GPT-6-Luna');
@@ -144,4 +144,40 @@ test('new run titles include local date and minute, without seconds',()=>{
   assert.equal(defaultRunTitle(new Date(2026,9,26,15,8,47)), 'DeepResearch Bench II 测试 · 2026-10-26 15:08');
   assert.equal(defaultRunTitle(new Date(2026,0,2,0,3,59)), 'DeepResearch Bench II 测试 · 2026-01-02 00:03');
   assert.equal(defaultRunTitle(new Date(2027,0,1,0,0,0)), 'DeepResearch Bench II 测试 · 2027-01-01 00:00');
+});
+
+test('run mode search filters exact context modes, compaction variants, models and keywords',()=>{
+  const fixtures=[
+    {id:1,number:'RUN-0001',title:'基线 BCG 测试',mode:'bcg',agent:'Qwen3.5-9B',graph:'gpt-6-luna',graph_classification:'graph_model',task_state:true},
+    {id:2,number:'RUN-0002',title:'决策分类对照',mode:'bcg',agent:'Qwen3.5-9B',graph:'gpt-6-luna',graph_classification:'decision_model',classifier_model:'gpt-6-luna'},
+    {id:3,number:'RUN-0003',title:'压缩最近五轮',mode:'bcg_compaction',compaction_turns:5,compaction_task_state_filter:false,agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:4,number:'RUN-0004',title:'压缩筛选实验',mode:'bcg_compaction',compaction_turns:'all',compaction_task_state_filter:true,agent:'gpt-6-luna',graph:'gpt-6-luna'},
+    {id:5,number:'RUN-0005',title:'全图无检索消融',mode:'bcg_no_retrieval',agent:'Qwen3.5-9B',graph:'gpt-6-luna'},
+    {id:6,number:'RUN-0006',title:'原始上下文基线',mode:'default',agent:'Qwen3.5-9B',graph:null},
+    {id:7,number:'RUN-0007',title:'CLM 自编辑实验',mode:'clm',agent:'Qwen3.5-9B',graph:null},
+  ];
+  const snapshot=structuredClone(fixtures);
+  assert.equal(compactionModeLabel(5,false),'最近 5 轮');
+  assert.equal(compactionModeLabel('all',true),'全部轮次（不淘汰） · Task State 筛选');
+  assert.equal(runModeSummaryLabel(fixtures[3]),'BCG Compaction · 全部轮次（不淘汰） · Task State 筛选');
+  assert.deepEqual(filterRunsByMode(fixtures).map(r=>r.id),[1,2,3,4,5,6,7]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg']}).map(r=>r.id),[1,2],'exact BCG excludes compaction and no-retrieval');
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction']}).map(r=>r.id),[3,4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction_filter']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['decision_model']}).map(r=>r.id),[2]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_no_retrieval']}).map(r=>r.id),[5]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['default']}).map(r=>r.id),[6]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['clm']}).map(r=>r.id),[7]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['default','clm','bcg_compaction_filter']}).map(r=>r.id),[4,6,7],'multi-select combines chosen modes with OR');
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg','default'],query:'Qwen3.5-9B'}).map(r=>r.id),[1,2,6],'multi-select modes AND with search query');
+  assert.equal(runModeFilterSummary([]),'全部模式（可多选）');
+  assert.equal(runModeFilterSummary(['bcg','default']),'BCG + Default');
+  assert.equal(runModeFilterSummary(['bcg','default','clm']),'BCG + Default 等 3 项');
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'compaction 筛选'}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'全部轮次'}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'无检索'}).map(r=>r.id),[5]);
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'decision'}).map(r=>r.id),[2]);
+  assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg_compaction'],query:'RUN-0003'}).map(r=>r.id),[3]);
+  assert.deepEqual(filterRunsByMode(fixtures,{query:'nonexistent-mode'}),[]);
+  assert.deepEqual(fixtures,snapshot,'filtering never mutates run records');
 });

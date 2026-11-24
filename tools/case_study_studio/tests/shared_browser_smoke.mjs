@@ -564,6 +564,18 @@ try{
     await shot('run-no-retrieval-'+width+'.png');
   }
   await command('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
+  await click('#run-mode-trigger');
+  await click('#run-mode-menu input[value="default"]');
+  await until(()=>evaluate('document.querySelectorAll("#run-list .run-item").length===1 && document.querySelector(".run-heading .eyebrow")?.textContent==="RUN-0002"'),'mode multi-select filters and selects matching run');
+  await click('#run-mode-menu input[value="bcg_no_retrieval"]');
+  await until(()=>evaluate('document.querySelectorAll("#run-list .run-item").length===2'),'checking a second mode expands matches');
+  assert.equal(await evaluate('document.querySelector("#run-mode-trigger-label").textContent'),'w/o Retrieval + Default');
+  assert.equal(await evaluate('document.querySelector("#runs-list-summary").textContent'),'匹配 2 / 3 条运行记录');
+  await fill('#run-mode-search','no-such-mode');
+  assert(await evaluate('!!document.querySelector("[data-clear-run-filter]")'),'empty search state offers one-click reset');
+  await click('#run-filter-reset');
+  assert.equal(await evaluate('document.querySelectorAll("#run-list .run-item").length'),3);
+  assert.equal(await evaluate('document.querySelector("#runs-list-summary").textContent'),'按启动编号查看结果');
   await api('runs/3/cancel',aliceToken,'POST',{});
   await navigate('/?run=1');await until(()=>evaluate('!!document.querySelector(".run-table a")'),'historical results');
   // Hold only the synthetic evidence response to inspect the real loading screen.
