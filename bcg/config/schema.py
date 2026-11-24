@@ -184,8 +184,17 @@ class ChunkingSettings(_ForbidExtra):
     isolate_tool_calls: bool | None = None
 
 
+class TaskStateOrganizerSettings(_ForbidExtra):
+    enabled: StrictBool = False
+    min_turns: int = Field(default=3, ge=1)
+    interval_turns: int = Field(default=3, ge=1)
+    max_output_tokens: int = Field(default=1200, ge=256)
+    reasoning_effort: ReasoningEffort | None = None
+
+
 class TaskStateSettings(_ForbidExtra):
     enabled: StrictBool
+    organizer: TaskStateOrganizerSettings | None = None
 
 
 class ClassificationSettings(_ForbidExtra):

@@ -184,6 +184,7 @@ class StreamingTrajectorySession:
         self._n_received = 0  # raw dicts seen
         self._n_ingested = 0  # turns actually fed to the engine
         self._finalized = False
+        self._in_batch_push = False
         self._result: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ state
@@ -412,7 +413,14 @@ class StreamingTrajectorySession:
         untouched by this lock and may run fully concurrently.
         """
         with self._lock:
-            return self._push_locked(turn)
+            snap = self._push_locked(turn)
+            if not self._in_batch_push and not self._finalized and self._builder is not None:
+                maybe_org = getattr(self._builder, "maybe_organize_task_state", None)
+                if callable(maybe_org):
+                    with self._engine():
+                        if maybe_org():
+                            snap = self._emit_snapshot(stage="organized_task_state")
+            return snap
 
     @staticmethod
     def _batchable_tool_result(turn: dict[str, Any]) -> bool:
@@ -448,79 +456,91 @@ class StreamingTrajectorySession:
 
         latest: dict[str, Any] | None = None
         with self._lock:
-            index = 0
-            while index < len(turns):
-                if not self._buf_parts and self._batchable_assistant(turns[index]):
-                    run_end = index + 1
-                    while run_end < len(turns) and self._batchable_tool_result(
-                        turns[run_end]
-                    ):
-                        run_end += 1
-                    if run_end > index + 1:
+            prev_batch = self._in_batch_push
+            self._in_batch_push = True
+            try:
+                index = 0
+                while index < len(turns):
+                    if not self._buf_parts and self._batchable_assistant(turns[index]):
+                        run_end = index + 1
+                        while run_end < len(turns) and self._batchable_tool_result(
+                            turns[run_end]
+                        ):
+                            run_end += 1
+                        if run_end > index + 1:
+                            builder = self._ensure_builder()
+                            prepare_pair = getattr(
+                                builder,
+                                "prepare_assistant_tool_result_batch",
+                                None,
+                            )
+                            if callable(prepare_pair):
+                                assistant_content = str(turns[index].get("content") or "")
+                                tool_contents = [
+                                    str(turn.get("content") or "")
+                                    for turn in turns[index + 1 : run_end]
+                                ]
+                                try:
+                                    with self._engine():
+                                        prepared_count = prepare_pair(
+                                            assistant_content,
+                                            tool_contents,
+                                        )
+                                except Exception as exc:
+                                    prepared_count = 0
+                                    print(
+                                        f"  [warn] {self.problem_id}: Assistant/Tool "
+                                        f"batch preparation failed ({exc}); using "
+                                        "sequential extraction",
+                                        file=sys.stderr,
+                                    )
+                                if prepared_count == run_end - index:
+                                    for turn in turns[index:run_end]:
+                                        latest = self._push_locked(turn)
+                                    index = run_end
+                                    continue
+
+                    run_end = index
+                    if not self._buf_parts and self._batchable_tool_result(turns[index]):
+                        while run_end < len(turns) and self._batchable_tool_result(
+                            turns[run_end]
+                        ):
+                            run_end += 1
+                    if run_end - index >= 2:
                         builder = self._ensure_builder()
-                        prepare_pair = getattr(
-                            builder,
-                            "prepare_assistant_tool_result_batch",
-                            None,
-                        )
-                        if callable(prepare_pair):
-                            assistant_content = str(turns[index].get("content") or "")
-                            tool_contents = [
+                        prepare = getattr(builder, "prepare_tool_result_batch", None)
+                        if callable(prepare):
+                            contents = [
                                 str(turn.get("content") or "")
-                                for turn in turns[index + 1 : run_end]
+                                for turn in turns[index:run_end]
                             ]
                             try:
                                 with self._engine():
-                                    prepared_count = prepare_pair(
-                                        assistant_content,
-                                        tool_contents,
-                                    )
+                                    prepare(contents)
                             except Exception as exc:
-                                prepared_count = 0
+                                # Batch preparation is an optimization. A failure
+                                # must preserve the existing per-turn behavior.
                                 print(
-                                    f"  [warn] {self.problem_id}: Assistant/Tool "
-                                    f"batch preparation failed ({exc}); using "
-                                    "sequential extraction",
+                                    f"  [warn] {self.problem_id}: tool-result batch "
+                                    f"preparation failed ({exc}); using sequential extraction",
                                     file=sys.stderr,
                                 )
-                            if prepared_count == run_end - index:
-                                for turn in turns[index:run_end]:
-                                    latest = self._push_locked(turn)
-                                index = run_end
-                                continue
+                        for turn in turns[index:run_end]:
+                            latest = self._push_locked(turn)
+                        index = run_end
+                        continue
 
-                run_end = index
-                if not self._buf_parts and self._batchable_tool_result(turns[index]):
-                    while run_end < len(turns) and self._batchable_tool_result(
-                        turns[run_end]
-                    ):
-                        run_end += 1
-                if run_end - index >= 2:
-                    builder = self._ensure_builder()
-                    prepare = getattr(builder, "prepare_tool_result_batch", None)
-                    if callable(prepare):
-                        contents = [
-                            str(turn.get("content") or "")
-                            for turn in turns[index:run_end]
-                        ]
-                        try:
-                            with self._engine():
-                                prepare(contents)
-                        except Exception as exc:
-                            # Batch preparation is an optimization. A failure
-                            # must preserve the existing per-turn behavior.
-                            print(
-                                f"  [warn] {self.problem_id}: tool-result batch "
-                                f"preparation failed ({exc}); using sequential extraction",
-                                file=sys.stderr,
-                            )
-                    for turn in turns[index:run_end]:
-                        latest = self._push_locked(turn)
-                    index = run_end
-                    continue
+                    latest = self._push_locked(turns[index])
+                    index += 1
+            finally:
+                self._in_batch_push = prev_batch
 
-                latest = self._push_locked(turns[index])
-                index += 1
+            if not self._finalized and self._builder is not None:
+                maybe_org = getattr(self._builder, "maybe_organize_task_state", None)
+                if callable(maybe_org):
+                    with self._engine():
+                        if maybe_org():
+                            latest = self._emit_snapshot(stage="organized_task_state")
 
         return latest if latest is not None else self._snapshot(stage="turn")
 

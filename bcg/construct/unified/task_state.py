@@ -831,9 +831,35 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     nodes = _task_node_view(snapshot.get("nodes", []))
     edges = {r["id"]: r for r in snapshot.get("relations", []) if type(r.get("id")) is int}
     root = state.get("root") or {}
+    raw_org = state.get("organized")
+    organized = (
+        raw_org
+        if isinstance(raw_org, dict)
+        and raw_org.get("version") == 1
+        and type(raw_org.get("as_of_node_id")) is int
+        else None
+    )
+    org_as_of = organized["as_of_node_id"] if organized else -1
+    org_done_subtasks = set(organized.get("completed_subtask_ids", ())) if organized else set()
+    org_keep_findings = set(organized.get("keep_finding_ids", ())) if organized else set()
+    org_keep_gaps = set(organized.get("keep_gap_ids", ())) if organized else set()
+    org_retired_gaps = set(organized.get("retired_gap_ids", ())) if organized else set()
     tasks = {t["belief_id"]: t for t in state.get("nodes", [])
              if t.get("kind") == "task" and t.get("belief_id") in nodes}
-    active_tasks = {i: t for i, t in tasks.items() if t["status"] not in _DONE_STATUSES}
+
+    def _is_org_done_subtask(bid: int, t: dict[str, Any]) -> bool:
+        return (
+            organized is not None
+            and bid <= org_as_of
+            and bid in org_done_subtasks
+            and t["status"] not in _DONE_STATUSES
+            and (t.get("status_source_id") or 0) <= org_as_of
+        )
+
+    active_tasks = {
+        i: t for i, t in tasks.items()
+        if t["status"] not in _DONE_STATUSES and not _is_org_done_subtask(i, t)
+    }
     # (section, priority, order, lines, belief ids, edge ids, task ids)
     items: list[tuple[int, int, int, list[str], set[int], set[int], list[str]]] = []
     shown: set[int] = set()
@@ -843,9 +869,11 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         return f" (for {', '.join(refs)})" if refs else ""
 
     def add(section: int, priority: int, order: int, lines: list[str], ids: set[int],
-            edge_ids: set[int] = frozenset(), task_ids: Sequence[str] = ()) -> None:
+            edge_ids: set[int] = frozenset(), task_ids: Sequence[str] = (),
+            *, mark_shown: bool = True) -> None:
         items.append((section, priority, order, lines, set(ids), set(edge_ids), list(task_ids)))
-        shown.update(ids)
+        if mark_shown:
+            shown.update(ids)
 
     # 1. Overall status, constraints and the subtask tree.
     status_id = root.get("status_source_id")
@@ -861,13 +889,44 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
                    and n.get("role") in {"user", "assistant"} and i not in shown]
     for i in _distinct(constraints, nodes, cover_threshold=0.50, jaccard_threshold=0.45, extra_stop=_CONSTRAINT_WORDS):
         add(0, 1, i, [f"- Constraint [B{i}]: {_display(nodes[i])}"], {i})
+    if organized and organized.get("deliverables"):
+        deliv_lines = ["- Deliverable coverage (against original request):"]
+        deliv_refs: set[int] = set()
+        for entry in organized["deliverables"]:
+            if not isinstance(entry, dict) or not entry.get("item"):
+                continue
+            d_status = entry.get("status", "missing")
+            eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
+            deliv_refs.update(eids)
+            ref_suffix = f" [{', '.join(f'B{eid}' for eid in eids)}]" if eids else ""
+            missing_suffix = (
+                f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
+                if d_status != "covered" and entry.get("missing_detail")
+                else ""
+            )
+            deliv_lines.append(
+                f"  - [{escape(str(d_status), quote=False)}] "
+                f"{escape(str(entry['item']), quote=False)}{ref_suffix}{missing_suffix}"
+            )
+        if len(deliv_lines) > 1:
+            # Cite [Bn] pointers for provenance without hiding their full finding text in Section 2.
+            add(0, 1, 10**6, deliv_lines, deliv_refs, mark_shown=False)
+        reason = str(organized.get("readiness_reason") or "").strip()
+        if organized.get("ready_to_write"):
+            detail = f" ({escape(reason, quote=False)})" if reason else ""
+            add(0, 1, 10**6 + 1, [
+                "- Readiness: Core deliverables above have supporting findings — avoid redundant "
+                f"re-searching and synthesize the complete final report unless a specific gap remains.{detail}"
+            ], set(), mark_shown=False)
+        elif reason:
+            add(0, 1, 10**6 + 1, [f"- Priority focus: {escape(reason, quote=False)}"], set(), mark_shown=False)
     if tasks:
         children: dict[int | None, list[int]] = {}
         for i, t in tasks.items():
             parents = [int(p[1:]) for p in t.get("parent_ids", []) if p[1:].isdigit() and int(p[1:]) in tasks]
             children.setdefault(max(parents) if parents else None, []).append(i)
         for kids in children.values():
-            kids.sort(key=lambda i: (tasks[i]["status"] in _DONE_STATUSES, i))
+            kids.sort(key=lambda i: (tasks[i]["status"] in _DONE_STATUSES or _is_org_done_subtask(i, tasks[i]), i))
         add(0, 2, 0, ["- Subtasks:"], set())
         stack = [(i, 1) for i in reversed(children.get(None, []))]
         visited: set[int] = set()
@@ -878,7 +937,12 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
                 continue
             visited.add(i)
             t, pad = tasks[i], "  " * depth
-            lines = [f"{pad}- [T{i}] {_task_status_text(t)} — {_display(nodes[i])} [B{i}]"]
+            status_label = (
+                "complete (supported by findings, not verified)"
+                if _is_org_done_subtask(i, t)
+                else _task_status_text(t)
+            )
+            lines = [f"{pad}- [T{i}] {status_label} — {_display(nodes[i])} [B{i}]"]
             ids = {i}
             update = t.get("status_source_id")
             if update in nodes:
@@ -927,6 +991,12 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         rest = set().union(*(all_finding_tokens[j] for j in kept if j != i))
         if len(kept) > 2 and own and len(own & rest) / len(own) >= 0.65:
             kept.remove(i)
+    if organized is not None:
+        # Retain organizer-curated durable findings up to org_as_of, plus any new incremental findings after it.
+        kept = sorted(
+            {i for i in findings if i <= org_as_of and i in org_keep_findings}
+            | {i for i in kept if i > org_as_of}
+        )
     for i in kept:
         add(1, 6, i, [f"- [B{i}]{tag(nodes[i])} {_display(nodes[i])}"], {i})
 
@@ -950,6 +1020,12 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         extra_stop=_GAP_BOILERPLATE_WORDS,
     )
     for i in candidate_gaps:
+        if (
+            organized is not None
+            and i <= org_as_of
+            and (i in org_retired_gaps or (org_keep_gaps and i not in org_keep_gaps))
+        ):
+            continue
         gap_sig = _content_tokens(_display(nodes[i]), extra_stop=_GAP_BOILERPLATE_WORDS)
         later_tokens = set().union(*(all_finding_tokens[fid] for fid in substantive_findings if fid > i), set())
         if gap_sig and len(gap_sig & later_tokens) / len(gap_sig) >= 0.60:
@@ -970,6 +1046,9 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
             add(4, 3, i, [f"- [B{i}]{tag(nodes[i])} {_display(nodes[i])}"], {i})
 
     # 4. Blocked or failed attempts: cluster exact failed tool calls; omit redundant prose notes.
+    if organized and organized.get("strategy_note"):
+        add(3, 5, 0, [f"- Strategy note: {escape(str(organized['strategy_note']), quote=False)}"],
+            set(), mark_shown=False)
     calls = {n["tool_call_id"]: i for i, n in nodes.items()
              if n.get("extraction_method") == "rule_tool_call" and n.get("tool_call_id")}
     raw_attempts: list[tuple[int, str, str, str, str, frozenset[str]]] = []
@@ -1028,6 +1107,13 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     for rid, e in sorted(edges.items()):
         a, b = e.get("from_id"), e.get("to_id")
         if e.get("type") != "contradicts" or a not in nodes or b not in nodes:
+            continue
+        if organized is not None and any(
+            _PROCESS_META_RE.search(str(nodes[end].get("belief") or ""))
+            or "[exit code" in str(nodes[end].get("belief") or "")
+            or "Traceback (most recent call last)" in str(nodes[end].get("belief") or "")
+            for end in (a, b)
+        ):
             continue
         if rid not in conflict_ids and a not in conflict_scope and b not in conflict_scope:
             continue

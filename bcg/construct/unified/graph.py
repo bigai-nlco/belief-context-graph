@@ -50,6 +50,7 @@ class BeliefGraph:
         self._next_relation_id = 0
         self.confidence_config = normalize_confidence_config(confidence_config)
         self.task_state_enabled = task_state_enabled
+        self.task_state_organized: dict[str, Any] | None = None
 
     # -- ids / nodes -------------------------------------------------------
     @property
@@ -254,9 +255,14 @@ class BeliefGraph:
         if extra:
             d.update(extra)
         if self.task_state_enabled:
+            import copy
+
             from .task_state import build_task_state
 
-            d["task_state"] = build_task_state(d)
+            ts = build_task_state(d)
+            if self.task_state_organized is not None:
+                ts["organized"] = copy.deepcopy(self.task_state_organized)
+            d["task_state"] = ts
         return d
 
     def save_snapshot(self, path: Any, extra: dict[str, Any] | None = None) -> None:

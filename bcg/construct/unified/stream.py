@@ -104,8 +104,10 @@ class StreamOptions:
     # skip turns whose content is shorter than this (0 = never skip)
     min_content_len: int = 0
     # Opt-in task roles and deterministic workflow-state projection. Reuse
-    # existing node-extraction calls, without an additional planner/model call.
+    # existing node-extraction calls, without an additional planner/model call
+    # unless pipeline.task_state.organizer.enabled is explicitly opted into.
     task_state_enabled: bool = False
+    task_state_organizer: dict[str, Any] = field(default_factory=dict)
     # Bounded, history-free semantic extraction for structured Tool Results.
     tool_result_max_search_results: int = 10
     tool_result_max_snippet_chars: int = 240
@@ -128,10 +130,15 @@ class StreamOptions:
 
             self.classification = ClassificationSettings.model_validate(cfg["classification"]).model_dump()
         task_cfg = cfg.get("task_state") or {}
-        if isinstance(task_cfg, dict) and "enabled" in task_cfg:
-            if type(task_cfg["enabled"]) is not bool:
-                raise ValueError("pipeline.task_state.enabled must be a boolean")
-            self.task_state_enabled = task_cfg["enabled"]
+        if isinstance(task_cfg, dict):
+            if "enabled" in task_cfg:
+                if type(task_cfg["enabled"]) is not bool:
+                    raise ValueError("pipeline.task_state.enabled must be a boolean")
+                self.task_state_enabled = task_cfg["enabled"]
+            if task_cfg.get("organizer") is not None:
+                from .task_state_organizer import normalize_organizer_config
+
+                self.task_state_organizer = normalize_organizer_config(task_cfg["organizer"])
         conf_cfg = cfg.get("confidence") or {}
         if isinstance(conf_cfg, dict):
             self.confidence_config = normalize_confidence_config(conf_cfg)
@@ -204,7 +211,14 @@ class StreamOptions:
             "max_previous_windows": self.max_previous_windows,
             "reasoning_effort": self.reasoning_effort,
             "min_content_len": self.min_content_len,
-            "task_state": {"enabled": self.task_state_enabled},
+            "task_state": {
+                "enabled": self.task_state_enabled,
+                **(
+                    {"organizer": dict(self.task_state_organizer)}
+                    if self.task_state_organizer.get("enabled")
+                    else {}
+                ),
+            },
             "tool_result_max_search_results": self.tool_result_max_search_results,
             "tool_result_max_snippet_chars": self.tool_result_max_snippet_chars,
             "tool_result_semantic_extraction": self.tool_result_semantic_extraction,
@@ -290,6 +304,9 @@ class StreamingBeliefBuilder:
         #    entity_extraction, edge_generation, turn_total}. Populated in ingest_turn.
         self._turn_timings: list[dict[str, Any]] = []
         self._semantic_tool_result_calls = 0
+        self._last_organized_assistant_turn = 0
+        self._last_organized_node_id = -1
+        self._organizer_calls = 0
         # Results prepared by one batch extraction call and consumed later by
         # the normal per-turn pipeline. Keys are future flat turn indices;
         # values retain independent nodes/evidence for exactly one tool turn.
@@ -336,6 +353,109 @@ class StreamingBeliefBuilder:
         if self.classifier is None and self._initial_user_turn is not None:
             return self._trajectory[self._initial_user_turn]["content"]
         return ""
+
+    def maybe_organize_task_state(self) -> bool:
+        """Optionally organize `<task_state>` at a step boundary via one grounded LLM call."""
+        if (
+            self._finalized
+            or not self.options.task_state_enabled
+            or not self.options.task_state_organizer.get("enabled")
+            or self.classifier is not None
+        ):
+            return False
+        root = self._workflow_root()
+        if not root.strip():
+            return False
+        assistant_turns = sum(
+            1
+            for entry in self._trajectory
+            if normalize_role(entry.get("role", "")) == "assistant"
+            and (entry.get("content") or "").strip()
+        )
+        from .task_state_organizer import (
+            collect_organizer_candidates,
+            normalize_organizer_config,
+            organize_task_state,
+            should_organize_task_state,
+        )
+
+        cfg = normalize_organizer_config(self.options.task_state_organizer)
+        snap = self.graph.snapshot()
+        candidates = collect_organizer_candidates(snap)
+        should_run, reason = should_organize_task_state(
+            cfg,
+            assistant_turns=assistant_turns,
+            last_organized_assistant_turn=self._last_organized_assistant_turn,
+            candidates=candidates,
+            last_organized_node_id=self._last_organized_node_id,
+        )
+        if not should_run:
+            return False
+        started = time.perf_counter()
+        turn_index = max(0, self._flat_turn - 1)
+        try:
+            organized = organize_task_state(
+                client=self.client,
+                model=self.model,
+                snapshot=snap,
+                original_task=root,
+                previous_organized=self.graph.task_state_organized,
+                organizer_cfg=cfg,
+                assistant_turns=assistant_turns,
+                turn_index=turn_index,
+                trigger_reason=reason,
+                max_tokens=self.max_tokens,
+                default_reasoning_effort=self.options.reasoning_effort,
+                candidates=candidates,
+            )
+        except Exception as exc:  # never fail graph ingestion on organizer hiccup
+            self._events.record(
+                "task_state_organizer_failed",
+                {
+                    "turn_index": turn_index,
+                    "assistant_turns": assistant_turns,
+                    "trigger": reason,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            return False
+        elapsed = round(time.perf_counter() - started, 4)
+        if organized is None:
+            self._events.record(
+                "task_state_organizer_rejected",
+                {
+                    "turn_index": turn_index,
+                    "assistant_turns": assistant_turns,
+                    "trigger": reason,
+                    "seconds": elapsed,
+                },
+            )
+            return False
+        self.graph.task_state_organized = organized
+        self._last_organized_assistant_turn = assistant_turns
+        self._last_organized_node_id = organized["as_of_node_id"]
+        self._organizer_calls += 1
+        self._events.record(
+            "task_state_organized",
+            {
+                "turn_index": turn_index,
+                "assistant_turns": assistant_turns,
+                "call_number": self._organizer_calls,
+                "trigger": reason,
+                "seconds": elapsed,
+                "deliverables": len(organized["deliverables"]),
+                "kept_findings": len(organized["keep_finding_ids"]),
+                "kept_gaps": len(organized["keep_gap_ids"]),
+                "retired_gaps": len(organized["retired_gap_ids"]),
+                "ready_to_write": organized["ready_to_write"],
+            },
+        )
+        print(
+            f"  [task-state-organizer] step={assistant_turns} trigger={reason} "
+            f"findings={len(organized['keep_finding_ids'])} gaps={len(organized['keep_gap_ids'])} "
+            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']} ({elapsed:.2f}s)"
+        )
+        return True
 
     def _formatted_node_extraction_history(self, *, include_task_state: bool = True, assistant: bool = False) -> str:
         if self.options.task_state_enabled and include_task_state:

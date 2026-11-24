@@ -30,27 +30,30 @@ def _active_task_state_seeds(snapshot: dict[str, Any], rendered_task_nodes: list
         state = build_task_state(snapshot, max_hops=hops if type(hops) is int and hops >= 0 else 3)
     primary_active: set[int] = set()
     associated_active: set[int] = set()
+    organized = state.get("organized") if isinstance(state.get("organized"), dict) else {}
+    org_retired_gaps = set(organized.get("retired_gap_ids", ()))
+    org_done_subtasks = set(organized.get("completed_subtask_ids", ()))
     closure_ids = {
         cid
         for c in state.get("gap_closures", [])
         if isinstance(c, dict)
         for cid in (c.get("gap_id"), c.get("source_id"))
         if type(cid) is int
-    }
+    } | org_retired_gaps
     root = state.get("root") or {}
     if type(root.get("status_source_id")) is int:
         primary_active.add(root["status_source_id"])
     for key in ("open_gap_ids", "plan_ids"):
-        primary_active.update(i for i in root.get(key, []) if type(i) is int)
-    primary_active.update(i for i in state.get("unassigned_gap_ids", []) if type(i) is int)
+        primary_active.update(i for i in root.get(key, []) if type(i) is int and i not in org_retired_gaps)
+    primary_active.update(i for i in state.get("unassigned_gap_ids", []) if type(i) is int and i not in org_retired_gaps)
     for task in state.get("nodes", []):
-        if task.get("status") in {"reported_complete", "cancelled"}:
+        if task.get("status") in {"reported_complete", "cancelled"} or task.get("belief_id") in org_done_subtasks:
             continue
         for key in ("belief_id", "status_source_id"):
             if type(task.get(key)) is int:
                 primary_active.add(task[key])
         for key in ("open_gap_ids", "plan_ids"):
-            primary_active.update(i for i in task.get(key, []) if type(i) is int)
+            primary_active.update(i for i in task.get(key, []) if type(i) is int and i not in org_retired_gaps)
         associated_active.update(i for i in task.get("associated_belief_ids", []) if type(i) is int)
     active = primary_active | (associated_active - closure_ids)
     return sorted(set(rendered_task_nodes) & active)
