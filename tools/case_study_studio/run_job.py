@@ -173,7 +173,7 @@ def main() -> None:
             elif mode == "bcg_compaction":
                 profile["agent"]["bcg"].update(
                     retrieval="compaction",
-                    recent_turns=0,
+                    compaction_recent_turns=int(config.get("compaction_recent_turns", 2)),
                     compaction_turns=config.get("compaction_turns", 5),
                     compaction_task_state_filter=bool(config.get("compaction_task_state_filter", False)),
                     compaction_task_state_hops=config.get("compaction_task_state_hops", 2),

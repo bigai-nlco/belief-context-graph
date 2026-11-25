@@ -108,7 +108,7 @@
         </div>
         <label class="field task-state-setting" id="launch-compaction-filter-field"><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter"> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
         <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
-        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块，不放入已完成的原始交互。<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
+        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块；最近 2 轮完整保留原始交互（含工具原文）。<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
         <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
           <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
           <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>

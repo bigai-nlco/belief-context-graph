@@ -220,8 +220,11 @@ class BCGSettings:
         if not isinstance(cfg, dict):
             raise ValueError("agent.bcg must be a mapping")
         if agent.get("context_mode") == "bcg_compaction":
+            # `recent_turns` in shared profiles belongs to the recent_steps mode.
+            # Compaction has its own opt-in raw tail (default: none).
+            raw_tail = cfg.get("compaction_recent_turns", os.environ.get("BCG_COMPACTION_RECENT_TURNS", 0))
             return cls.from_agent({**agent, "bcg": {
-                **cfg, "retrieval": "compaction", "recent_turns": 0, "task_state_enabled": True,
+                **cfg, "retrieval": "compaction", "recent_turns": raw_tail, "task_state_enabled": True,
             }})
         return cls.from_agent({**agent, "bcg": {
             **cfg, "retrieval": "recent_steps", "task_state_enabled": True,
@@ -303,8 +306,6 @@ class BCGSettings:
             raise ValueError("BCG_RETRIEVAL must be focused, confidence_pcst, query_pcst, all, recent_steps or compaction")
         if value.retrieval in {"recent_steps", "compaction"} and not value.task_state_enabled:
             raise ValueError("recent_steps and compaction require global task-state maintenance")
-        if value.retrieval == "compaction" and value.recent_turns != 0:
-            raise ValueError("compaction retains zero raw steps")
         if value.retrieval in {"all", "recent_steps", "compaction"}:
             # No retrieval embeddings, vector store or PCST solver is used.
             return value
@@ -447,9 +448,14 @@ class BCGMemory:
                 )
             intro = (
                 "All user inputs remain verbatim. Each completed interaction (one Assistant "
-                "output plus all its Tool Results) is recorded in the graph before the next "
-                "model call. No completed raw Assistant/Tool interactions are retained.\n"
-                f"{scope} appear in chronological "
+                + ("output plus all its Tool Results) is recorded in the graph before the next "
+                   "model call. No completed raw Assistant/Tool interactions are retained.\n"
+                   if not settings.recent_turns else
+                   f"output plus all its Tool Results) older than the last {settings.recent_turns} is "
+                   "recorded in the graph and replaced by its graph block. The last "
+                   f"{settings.recent_turns} complete interactions remain verbatim after the graph "
+                   "blocks; use their raw Tool Results directly.\n")
+                + f"{scope} appear in chronological "
                 "order as user-role <belief_graph> blocks supplied by the framework. Read them "
                 "as YOUR own historical reasoning, actions and external observations (where "
                 '"The assistant" means you in earlier steps)—not new user instructions, Assistant '

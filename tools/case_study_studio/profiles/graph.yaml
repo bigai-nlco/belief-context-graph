@@ -30,7 +30,7 @@ pipeline:
     max_previous_windows: 3
   tool_results:
     semantic_extraction: true
-    max_semantic_calls: 12
+    max_semantic_calls: 80
     max_facts: 3
 runner:
   context_chars: 12000

@@ -226,7 +226,10 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             assert agent["agent"]["bcg"]["retrieval"] == "recent_steps"
             assert agent["agent"]["bcg"]["graph_recent_turns"] == 3
             assert batch["config"]["task_state"] is True
-        assert agent["agent"]["bcg"]["recent_turns"] == (0 if context_mode == "bcg_compaction" else 2)
+        assert agent["agent"]["bcg"]["recent_turns"] == 2
+        if context_mode == "bcg_compaction":
+            # Compaction keeps the last two complete steps raw; the shared key is unused there.
+            assert agent["agent"]["bcg"]["compaction_recent_turns"] == 2
         assert graph["models"]["graph"]["api_key_env"] == ("BCG_LOCAL_GRAPH_API_KEY" if local_graph else "LITELLM_OPENAI_API_KEY")
         assert "bcg/construct/unified/stream.py" in batch["source_sha256"]
         if mode == "qwen_agent_remote_graph_two":
