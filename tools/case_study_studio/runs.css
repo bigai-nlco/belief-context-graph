@@ -10,7 +10,7 @@
   .runs-actions{margin-inline-start:auto}
   .runs-layout{min-height:0;grid-template-rows:minmax(0,1fr)}
   .runs-sidebar,.runs-main{min-height:0;overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable}
-  .runs-sidebar{padding-top:0;scroll-padding-top:13.75rem}
+  .runs-sidebar{padding-top:0;scroll-padding-top:16rem}
   .runs-sidebar-head{position:sticky;top:0;z-index:2;display:flow-root;padding-top:20px;padding-bottom:2px;margin-bottom:10px;background:rgba(250,251,252,.94);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line-subtle)}
   .runs-main{align-self:stretch}
 }

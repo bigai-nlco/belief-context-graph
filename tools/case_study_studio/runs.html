@@ -33,6 +33,15 @@
         </details>
       </div>
       <div class="runs-mode-row">
+        <details class="runs-mode-dropdown" id="run-agent-dropdown">
+          <summary class="runs-mode-trigger" id="run-agent-trigger" aria-label="按 Agent 模型筛选（可多选）"><span id="run-agent-trigger-label">全部 Agent 模型（可多选）</span></summary>
+          <div class="runs-mode-menu" id="run-agent-menu" role="group" aria-label="选择 Agent 模型（可多选）">
+            <label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="Qwen3.5-9B"><span>Qwen3.5-9B</span><small data-agent-count="Qwen3.5-9B">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="gpt-6-luna"><span>GPT-6-Luna</span><small data-agent-count="gpt-6-luna">0</small></label>
+          </div>
+        </details>
+      </div>
+      <div class="runs-mode-row">
         <details class="runs-mode-dropdown" id="run-status-dropdown">
           <summary class="runs-mode-trigger" id="run-status-trigger" aria-label="按运行状态筛选（可多选）"><span id="run-status-trigger-label">全部状态（可多选）</span></summary>
           <div class="runs-mode-menu" id="run-status-menu" role="group" aria-label="选择运行状态（可多选）">

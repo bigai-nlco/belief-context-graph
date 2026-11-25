@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {RUN_MODE_OPTIONS,benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
+import {RUN_MODE_OPTIONS,benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,collectRunAgentOptions,runAgentFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
 
 test('model labels use display capitalization without changing API identifiers',()=>{
   assert.equal(modelLabel('gpt-6-luna'),'GPT-6-Luna');
@@ -205,4 +205,14 @@ test('run status filter works orthogonally with context mode and search query',(
   assert.deepEqual(filterRunsByMode(fixtures,{modes:['bcg'],statuses:['queued']}).map(r=>r.id),[]);
   assert.deepEqual(filterRunsByMode(fixtures,{statuses:['running'],query:'default'}).map(r=>r.id),[3]);
   assert.deepEqual(filterRunsByMode(fixtures,{query:'已停止'}).map(r=>r.id),[6]);
+  assert.equal(runAgentFilterSummary([]),'全部 Agent 模型（可多选）');
+  assert.equal(runAgentFilterSummary(['Qwen3.5-9B']),'Qwen3.5-9B');
+  assert.equal(runAgentFilterSummary(['Qwen3.5-9B','gpt-6-luna']),'Qwen3.5-9B + GPT-6-Luna');
+  const opts=collectRunAgentOptions([...fixtures,{id:99,agent:'offline-fixture'}]);
+  assert.deepEqual(opts.map(o=>o.value),['Qwen3.5-9B','gpt-6-luna','offline-fixture']);
+  assert.equal(runAgentFilterSummary(['Qwen3.5-9B','gpt-6-luna','offline-fixture'],opts),'Qwen3.5-9B + GPT-6-Luna 等 3 项');
+  assert.deepEqual(filterRunsByMode(fixtures,{agents:['gpt-6-luna']}).map(r=>r.id),[4]);
+  assert.deepEqual(filterRunsByMode(fixtures,{agents:['GPT-6-Luna']}).map(r=>r.id),[4],'case-insensitive Agent key normalization');
+  assert.deepEqual(filterRunsByMode(fixtures,{agents:['Qwen3.5-9B'],modes:['bcg_compaction'],statuses:['running','queued']}).map(r=>r.id),[1,2],'orthogonal mode x agent x status intersection');
+  assert.deepEqual(filterRunsByMode(fixtures,{agents:['gpt-6-luna'],statuses:['queued']}).map(r=>r.id),[]);
 });

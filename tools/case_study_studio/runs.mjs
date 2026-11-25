@@ -1,4 +1,4 @@
-import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
+import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, collectRunAgentOptions, matchesRunAgentOption, runAgentFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
 import {mountTaskPicker} from './task-picker.mjs';
 import {mountScoreDetails} from './score-details.mjs';
 import {renderVersion, versionLabel} from './run-version.mjs';
@@ -94,23 +94,44 @@ const classificationLabel=run=>escape(classificationModeLabel(run));
 const compactionLabel=compactionModeLabel;
 const runModeLabel=runModeSummaryLabel;
 const selectedModes=()=>[...document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]:checked')].map(el=>el.value);
+const selectedAgents=()=>[...document.querySelectorAll('#run-agent-menu input[name="run-agent-option"]:checked')].map(el=>el.value);
 const selectedStatuses=()=>[...document.querySelectorAll('#run-status-menu input[name="run-status-option"]:checked')].map(el=>el.value);
-const currentFilter=()=>({modes:selectedModes(),statuses:selectedStatuses(),query:$('#run-mode-search')?.value||''});
-const hasActiveFilter=()=>{const {modes,statuses,query}=currentFilter();return Boolean(modes.length||statuses.length||query.trim());};
+const currentFilter=()=>({modes:selectedModes(),agents:selectedAgents(),statuses:selectedStatuses(),query:$('#run-mode-search')?.value||''});
+const hasActiveFilter=()=>{const {modes,agents,statuses,query}=currentFilter();return Boolean(modes.length||agents.length||statuses.length||query.trim());};
+function syncAgentMenuOptions(runs=cachedRuns){
+  const menu=$('#run-agent-menu');
+  if(!menu)return [];
+  const options=collectRunAgentOptions(runs,settings?.profiles);
+  const existing=[...menu.querySelectorAll('input[name="run-agent-option"]')].map(el=>el.value);
+  if(existing.length!==options.length||existing.some((v,i)=>v!==options[i].value)){
+    const checked=new Set(selectedAgents());
+    menu.innerHTML=options.map(opt=>`<label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="${escape(opt.value)}" ${checked.has(opt.value)?'checked':''}><span>${escape(opt.label)}</span><small data-agent-count="${escape(opt.value)}">0</small></label>`).join('');
+  }
+  return options;
+}
 function updateModeMenuUI(runs=cachedRuns){
-  const modes=selectedModes(),statuses=selectedStatuses(),query=$('#run-mode-search')?.value||'';
+  const agentOptions=syncAgentMenuOptions(runs);
+  const modes=selectedModes(),agents=selectedAgents(),statuses=selectedStatuses(),query=$('#run-mode-search')?.value||'';
   const modeTrigger=$('#run-mode-trigger'),modeLabel=$('#run-mode-trigger-label');
   if(modeLabel)modeLabel.textContent=runModeFilterSummary(modes);
   if(modeTrigger)modeTrigger.classList.toggle('is-active',modes.length>0);
-  const modePool=filterRunsByMode(runs,{statuses,query});
+  const modePool=filterRunsByMode(runs,{agents,statuses,query});
   for(const badgeEl of document.querySelectorAll('#run-mode-menu [data-mode-count]')){
     const opt=badgeEl.dataset.modeCount;
     badgeEl.textContent=String(modePool.filter(r=>matchesRunModeOption(r,opt)).length);
   }
+  const agentTrigger=$('#run-agent-trigger'),agentLabel=$('#run-agent-trigger-label');
+  if(agentLabel)agentLabel.textContent=runAgentFilterSummary(agents,agentOptions);
+  if(agentTrigger)agentTrigger.classList.toggle('is-active',agents.length>0);
+  const agentPool=filterRunsByMode(runs,{modes,statuses,query});
+  for(const badgeEl of document.querySelectorAll('#run-agent-menu [data-agent-count]')){
+    const opt=badgeEl.dataset.agentCount;
+    badgeEl.textContent=String(agentPool.filter(r=>matchesRunAgentOption(r,opt)).length);
+  }
   const statusTrigger=$('#run-status-trigger'),statusLabel=$('#run-status-trigger-label');
   if(statusLabel)statusLabel.textContent=runStatusFilterSummary(statuses);
   if(statusTrigger)statusTrigger.classList.toggle('is-active',statuses.length>0);
-  const statusPool=filterRunsByMode(runs,{modes,query});
+  const statusPool=filterRunsByMode(runs,{modes,agents,query});
   for(const badgeEl of document.querySelectorAll('#run-status-menu [data-status-count]')){
     const opt=badgeEl.dataset.statusCount;
     badgeEl.textContent=String(statusPool.filter(r=>matchesRunStatusOption(r,opt)).length);
@@ -118,9 +139,8 @@ function updateModeMenuUI(runs=cachedRuns){
 }
 function resetRunFilter(){
   if($('#run-mode-search'))$('#run-mode-search').value='';
-  for(const cb of document.querySelectorAll('#run-mode-menu input[name="run-mode-option"],#run-status-menu input[name="run-status-option"]'))cb.checked=false;
-  if($('#run-mode-dropdown'))$('#run-mode-dropdown').open=false;
-  if($('#run-status-dropdown'))$('#run-status-dropdown').open=false;
+  for(const cb of document.querySelectorAll('#run-mode-menu input[name="run-mode-option"],#run-agent-menu input[name="run-agent-option"],#run-status-menu input[name="run-status-option"]'))cb.checked=false;
+  for(const id of ['run-mode-dropdown','run-agent-dropdown','run-status-dropdown'])if($('#'+id))$('#'+id).open=false;
   renderList();
 }
 function renderList(runs=cachedRuns){
@@ -283,7 +303,8 @@ document.addEventListener('click',async event=>{
     finally{pendingReviews.delete(key);await refresh();}
     return;
   }
-  for(const id of ['run-mode-dropdown','run-status-dropdown']){
+  const filterDropdownIds=['run-mode-dropdown','run-agent-dropdown','run-status-dropdown'];
+  for(const id of filterDropdownIds){
     const dd=$('#'+id);
     if(dd?.open&&!event.target.closest('#'+id))dd.open=false;
   }
@@ -293,12 +314,19 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('keydown',event=>{
   if(event.key==='Escape'){
-    if($('#run-mode-dropdown')?.open){event.preventDefault();$('#run-mode-dropdown').open=false;$('#run-mode-trigger')?.focus();}
-    else if($('#run-status-dropdown')?.open){event.preventDefault();$('#run-status-dropdown').open=false;$('#run-status-trigger')?.focus();}
+    for(const [ddId,trigId] of [['run-mode-dropdown','run-mode-trigger'],['run-agent-dropdown','run-agent-trigger'],['run-status-dropdown','run-status-trigger']]){
+      if($('#'+ddId)?.open){event.preventDefault();$('#'+ddId).open=false;$('#'+trigId)?.focus();break;}
+    }
   }
 });
-$('#run-mode-dropdown')?.addEventListener('toggle',()=>{if($('#run-mode-dropdown').open&&$('#run-status-dropdown'))$('#run-status-dropdown').open=false;});
-$('#run-status-dropdown')?.addEventListener('toggle',()=>{if($('#run-status-dropdown').open&&$('#run-mode-dropdown'))$('#run-mode-dropdown').open=false;});
+for(const activeId of ['run-mode-dropdown','run-agent-dropdown','run-status-dropdown']){
+  $('#'+activeId)?.addEventListener('toggle',()=>{
+    if(!$('#'+activeId).open)return;
+    for(const otherId of ['run-mode-dropdown','run-agent-dropdown','run-status-dropdown']){
+      if(otherId!==activeId&&$('#'+otherId))$('#'+otherId).open=false;
+    }
+  });
+}
 $('#run-mode-search').addEventListener('input',()=>renderList());
 $('#run-mode-search').addEventListener('keydown',async event=>{
   if(event.key==='Escape'&&$('#run-mode-search').value){event.preventDefault();$('#run-mode-search').value='';renderList();return;}
@@ -308,7 +336,7 @@ $('#run-mode-search').addEventListener('keydown',async event=>{
     if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}
   }
 });
-for(const sel of ['#run-mode-menu','#run-status-menu'])$(sel)?.addEventListener('change',async()=>{
+for(const sel of ['#run-mode-menu','#run-agent-menu','#run-status-menu'])$(sel)?.addEventListener('change',async()=>{
   renderList();
   const visible=filterRunsByMode(cachedRuns,currentFilter());
   if(visible.length&&!visible.some(r=>r.id===selected)){selected=visible[0].id;history.replaceState(null,'','?run='+selected);await refresh();}

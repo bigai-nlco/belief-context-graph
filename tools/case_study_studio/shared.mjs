@@ -71,6 +71,52 @@ export function runStatusFilterSummary(statuses=[]) {
   if (chosen.length <= 2) return chosen.map(opt => opt.short).join(' + ');
   return `${chosen[0].short} + ${chosen[1].short} 等 ${chosen.length} 项`;
 }
+export const RUN_AGENT_OPTIONS = Object.freeze([
+  Object.freeze({value:'Qwen3.5-9B',label:'Qwen3.5-9B',short:'Qwen3.5-9B'}),
+  Object.freeze({value:'gpt-6-luna',label:'GPT-6-Luna',short:'GPT-6-Luna'}),
+]);
+export function normalizeAgentOptionValue(agent) {
+  const raw = String(agent || '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (lower === 'gpt-6-luna' || lower === 'gpt6-luna') return 'gpt-6-luna';
+  if (lower === 'qwen3.5-9b' || lower === 'qwen35-9b') return 'Qwen3.5-9B';
+  return raw;
+}
+export function collectRunAgentOptions(runs=[], profiles=[]) {
+  const map = new Map(RUN_AGENT_OPTIONS.map(opt => [opt.value, opt]));
+  for (const profile of Array.isArray(profiles) ? profiles : []) {
+    const key = normalizeAgentOptionValue(profile?.agent);
+    if (key && !map.has(key)) {
+      const text = modelLabel(profile.agent) || key;
+      map.set(key, Object.freeze({value:key, label:text, short:text}));
+    }
+  }
+  for (const run of Array.isArray(runs) ? runs : []) {
+    const key = normalizeAgentOptionValue(run?.agent);
+    if (key && !map.has(key)) {
+      const text = modelLabel(run.agent) || key;
+      map.set(key, Object.freeze({value:key, label:text, short:text}));
+    }
+  }
+  return [...map.values()];
+}
+export function matchesRunAgentOption(run, option) {
+  const target = normalizeAgentOptionValue(option);
+  return Boolean(target) && normalizeAgentOptionValue(run?.agent) === target;
+}
+export function runAgentFilterSummary(agents=[], options=RUN_AGENT_OPTIONS) {
+  const normalized = agents.map(normalizeAgentOptionValue).filter(Boolean);
+  const pool = Array.isArray(options) && options.length ? options : RUN_AGENT_OPTIONS;
+  const known = pool.filter(opt => normalized.includes(opt.value));
+  const extra = normalized
+    .filter(val => !known.some(opt => opt.value === val))
+    .map(val => ({value:val, short:modelLabel(val) || val}));
+  const chosen = [...known, ...extra];
+  if (!chosen.length) return '全部 Agent 模型（可多选）';
+  if (chosen.length <= 2) return chosen.map(opt => opt.short).join(' + ');
+  return `${chosen[0].short} + ${chosen[1].short} 等 ${chosen.length} 项`;
+}
 const STATUS_SEARCH_ALIASES = Object.freeze({
   queued: '排队中 queued 待运行',
   starting: '正在启动 运行中 starting running',
@@ -83,12 +129,16 @@ const STATUS_SEARCH_ALIASES = Object.freeze({
   failed: '启动失败 执行失败 失败 failed',
   interrupted: '已中断 中断 interrupted',
 });
-export function filterRunsByMode(runs, {modes=[], mode='', statuses=[], status='', query=''}={}) {
+export function filterRunsByMode(runs, {modes=[], mode='', agents=[], agent='', statuses=[], status='', query=''}={}) {
   if (!Array.isArray(runs)) return [];
   const selectedModes = [
     ...(Array.isArray(modes) ? modes : modes ? [...modes] : []),
     ...(mode ? [mode] : []),
   ].map(m => String(m || '').trim()).filter(Boolean);
+  const selectedAgents = [
+    ...(Array.isArray(agents) ? agents : agents ? [...agents] : []),
+    ...(agent ? [agent] : []),
+  ].map(normalizeAgentOptionValue).filter(Boolean);
   const selectedStatuses = [
     ...(Array.isArray(statuses) ? statuses : statuses ? [...statuses] : []),
     ...(status ? [status] : []),
@@ -97,6 +147,7 @@ export function filterRunsByMode(runs, {modes=[], mode='', statuses=[], status='
   return runs.filter(run => {
     const rawMode = run?.mode || 'bcg';
     if (selectedModes.length && !selectedModes.some(opt => matchesRunModeOption(run, opt))) return false;
+    if (selectedAgents.length && !selectedAgents.some(opt => matchesRunAgentOption(run, opt))) return false;
     if (selectedStatuses.length && !selectedStatuses.some(opt => matchesRunStatusOption(run, opt))) return false;
     if (!terms.length) return true;
     const displayStatus = runDisplayStatus(run || {});
