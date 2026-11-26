@@ -118,7 +118,7 @@ class StreamOptions:
     tool_result_max_facts: int = 3
     tool_result_max_semantic_calls: int = 12
     # Separate opt-in quota for reading-tool bodies (web_fetch / read_source /
-    # find_in_source / run_python_code). Zero keeps every body on the rule node.
+    # find_in_source by default). Zero keeps every body on the rule node.
     tool_result_max_body_calls: int = 0
     tool_result_body_chars: int = 12000
     tool_result_body_max_facts: int = 5

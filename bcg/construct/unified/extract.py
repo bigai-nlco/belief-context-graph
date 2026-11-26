@@ -708,11 +708,14 @@ Items:
     return results
 
 
+# run_python_code is deliberately excluded: its stdout is often a numeric
+# table the Agent needs verbatim; distilling it to a few facts made the Agent
+# re-run identical code once the raw tail rolled off (paired DRB2 trial). It can
+# be opted back in via tool_results.body_tools.
 BODY_RESULT_TOOLS: tuple[str, ...] = (
     "web_fetch",
     "read_source",
     "find_in_source",
-    "run_python_code",
 )
 # Bodies shorter than this carry too little text to justify a model call; the
 # rule node already holds them verbatim.

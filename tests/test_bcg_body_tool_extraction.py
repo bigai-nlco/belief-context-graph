@@ -85,6 +85,10 @@ def test_body_candidates_exclude_lists_errors_skips_and_short_output():
     skipped = "[tool call skipped] exceeded the per-turn tool-call cap of 5; " * 10
     assert extract.body_tool_result_candidate(_wire("web_fetch", "c", skipped)) is None
     assert extract.body_tool_result_candidate(_wire("run_python_code", "c", "42")) is None
+    table = "\n".join(f"2020-01-{d:02d},{d * 1.5:.2f},{d * 0.7:.2f}" for d in range(1, 31))
+    # Code output keeps its verbatim rule node unless explicitly opted in.
+    assert extract.body_tool_result_candidate(_wire("run_python_code", "c", table)) is None
+    assert extract.body_tool_result_candidate(_wire("run_python_code", "c", table), ["run_python_code"]) is not None
     error = (
         "<tool_result>"
         + json.dumps({"name": "web_fetch", "tool_call_id": "c", "content": PAGE, "is_error": True})
