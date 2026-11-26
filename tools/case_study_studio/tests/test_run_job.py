@@ -162,7 +162,7 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert not (directory / "graph.yaml").exists() and not (directory / "graph-server.log").exists()
         agent = yaml.safe_load((directory / "agent.yaml").read_text())
         assert agent["agent"]["context_mode"] == mode and "bcg" not in agent["agent"]
-        assert agent["llm"]["extra_body"]["reasoning_effort"] == "low"
+        assert agent["llm"]["protocol"] == "responses" and agent["llm"]["effort"] == "low"
         if mode == "clm":
             assert batch["clm"]["runtime"]["commit"] == "b" * 40
             assert batch["clm"]["settings"]["context_budget_tokens"] == 28672
@@ -241,7 +241,7 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             assert agent["agent"]["max_len"] == 65536
             assert agent["agent"]["max_input_tokens"] == 57344
         else:
-            assert agent["llm"]["extra_body"]["reasoning_effort"] == "low"
+            assert agent["llm"]["protocol"] == "responses" and agent["llm"]["effort"] == "low"
         assert agent["agent"]["bcg"]["url"] == batch["graph"]["url"]
         assert "test-key-not-real" not in (directory / "agent.yaml").read_text()
         if mode == "legacy_qwen_workers":

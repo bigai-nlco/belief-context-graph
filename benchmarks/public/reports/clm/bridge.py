@@ -177,6 +177,8 @@ class Bridge:
             payload.pop(name, None)
             if self.llm.get(name) is not None:
                 payload[name] = self.llm[name]
+        if self.llm.get("effort") is not None:
+            payload["reasoning_effort"] = self.llm["effort"]
         for name in ("reasoning_effort", "chat_template_kwargs", "top_k", "min_p",
                      "presence_penalty", "frequency_penalty", "repetition_penalty"):
             if name in (self.llm.get("extra_body") or {}):

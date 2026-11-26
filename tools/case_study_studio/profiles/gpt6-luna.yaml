@@ -1,19 +1,16 @@
 llm:
+  protocol: responses
   model: gpt-6-luna
   api_key: ${OPENAI_API_KEY}
   base_url: https://litellm.mybigai.ac.cn/
   temperature: 1.0
   max_tokens: 32768
-  extra_body:
-    reasoning_effort: low
+  effort: low
 agent:
   main_max_turns: 200
   tool_timeout_s: 900
   llm_timeout_s: 600
-  reasoning_only_timeout_s: 120
-  reasoning_only_max_tokens: 16384
   logical_call_timeout_s: 900
-  thinking_format: reasoning_content
   thinking_in_history: true
   max_len: 262144
   max_input_tokens: 229376

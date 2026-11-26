@@ -85,7 +85,8 @@ async def run_clm(policy, profile: dict, config: dict, trial: Path) -> dict:
     save(out / "manifest.json", {"settings": effective, "clm_commit": info.get("commit"),
                                 "limits": {"search_calls": config["search_calls"], "fetch_calls": config["fetch_calls"]},
                                 "clm_harness_sha256": info.get("harness_sha256"),
-                                "reasoning_effort": (profile.get("llm", {}).get("extra_body") or {}).get("reasoning_effort"),
+                                "reasoning_effort": profile.get("llm", {}).get("effort")
+                                or (profile.get("llm", {}).get("extra_body") or {}).get("reasoning_effort"),
                                 "scope": "Official zero-shot CLM harness with existing DRB2 report tools; no BCG graph."})
     async with Bridge(policy, profile["llm"], out, trial) as bridge:
         # No provider/search credentials enter the CLM worker's environment.
