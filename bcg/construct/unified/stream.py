@@ -55,6 +55,9 @@ from .evidence import (
     source_descriptor,
 )
 from .extract import (
+    BODY_RESULT_TOOLS,
+    body_tool_result_candidate,
+    extract_body_tool_result_nodes_batch,
     extract_compact_tool_result_nodes,
     extract_compact_tool_result_nodes_batch,
     extract_layered_relations,
@@ -114,6 +117,12 @@ class StreamOptions:
     tool_result_semantic_extraction: bool = True
     tool_result_max_facts: int = 3
     tool_result_max_semantic_calls: int = 12
+    # Separate opt-in quota for reading-tool bodies (web_fetch / read_source /
+    # find_in_source / run_python_code). Zero keeps every body on the rule node.
+    tool_result_max_body_calls: int = 0
+    tool_result_body_chars: int = 12000
+    tool_result_body_max_facts: int = 5
+    tool_result_body_tools: tuple[str, ...] = BODY_RESULT_TOOLS
     # Retained for configuration compatibility with the hybrid backend. Unified
     # extraction asks the graph model to emit stance and entities with each node.
     stance_config: dict[str, Any] = field(default_factory=dict)
@@ -178,6 +187,20 @@ class StreamOptions:
                 self.tool_result_max_semantic_calls = max(
                     0, int(tool_result_cfg["max_semantic_calls"])
                 )
+            if tool_result_cfg.get("max_body_calls") is not None:
+                self.tool_result_max_body_calls = max(
+                    0, int(tool_result_cfg["max_body_calls"])
+                )
+            if tool_result_cfg.get("body_chars") is not None:
+                self.tool_result_body_chars = max(1000, int(tool_result_cfg["body_chars"]))
+            if tool_result_cfg.get("body_max_facts") is not None:
+                self.tool_result_body_max_facts = max(
+                    1, int(tool_result_cfg["body_max_facts"])
+                )
+            if tool_result_cfg.get("body_tools") is not None:
+                self.tool_result_body_tools = tuple(
+                    str(name) for name in tool_result_cfg["body_tools"]
+                )
         stance_cfg = cfg.get("stance") or {}
         if isinstance(stance_cfg, dict):
             merged_stance_cfg = dict(self.stance_config or {})
@@ -224,6 +247,10 @@ class StreamOptions:
             "tool_result_semantic_extraction": self.tool_result_semantic_extraction,
             "tool_result_max_facts": self.tool_result_max_facts,
             "tool_result_max_semantic_calls": self.tool_result_max_semantic_calls,
+            "tool_result_max_body_calls": self.tool_result_max_body_calls,
+            "tool_result_body_chars": self.tool_result_body_chars,
+            "tool_result_body_max_facts": self.tool_result_body_max_facts,
+            "tool_result_body_tools": list(self.tool_result_body_tools),
             "stance": normalize_stance_config(self.stance_config),
             "entities": normalize_entity_config(self.entity_config),
             "confidence_config": normalize_confidence_config(self.confidence_config),
@@ -304,6 +331,7 @@ class StreamingBeliefBuilder:
         #    entity_extraction, edge_generation, turn_total}. Populated in ingest_turn.
         self._turn_timings: list[dict[str, Any]] = []
         self._semantic_tool_result_calls = 0
+        self._body_tool_result_calls = 0
         self._last_organized_assistant_turn = 0
         self._last_organized_node_id = -1
         self._organizer_calls = 0
@@ -618,6 +646,62 @@ class StreamingBeliefBuilder:
             },
         )
 
+    def _task_text(self) -> str | None:
+        if self._initial_user_turn is None:
+            return None
+        content = self._trajectory[self._initial_user_turn].get("content")
+        return str(content) if content else None
+
+    def _apply_body_extraction(
+        self,
+        items: list[dict[str, Any]],
+        results: list[dict[str, Any] | None],
+        *,
+        label_turn: int,
+    ) -> None:
+        """Replace rule nodes of reading-tool bodies with distilled facts.
+
+        Runs after the search-list path, in place, within the separate body
+        quota. Only rule-node results whose content is a body candidate are
+        sent (in one call); any item the model fails on keeps its rule node.
+        """
+
+        opt = self.options
+        remaining = int(opt.tool_result_max_body_calls) - self._body_tool_result_calls
+        if remaining <= 0:
+            return
+        indices = [
+            index
+            for index, result in enumerate(results)
+            if result is not None
+            and result.get("extraction_method") == "rule_tool_result"
+            and body_tool_result_candidate(
+                str(items[index].get("content") or ""), opt.tool_result_body_tools
+            )
+            is not None
+        ][:remaining]
+        if not indices:
+            return
+        USAGE.set_label(f"t{label_turn}.extract:tool_body:{len(indices)}")
+        extracted = extract_body_tool_result_nodes_batch(
+            self.client,
+            self.model,
+            items=[items[index] for index in indices],
+            mode=opt.evidence_mode,
+            task=self._task_text(),
+            max_facts=opt.tool_result_body_max_facts,
+            body_chars=opt.tool_result_body_chars,
+            tools=opt.tool_result_body_tools,
+            max_tokens=self.max_tokens,
+            reasoning_effort=opt.reasoning_effort,
+            classifier=self.classifier,
+        )
+        for index, result in zip(indices, extracted, strict=True):
+            if result is None:
+                continue
+            results[index] = result
+            self._body_tool_result_calls += 1
+
     def prepare_tool_result_batch(self, contents: list[str]) -> int:
         """Prepare consecutive tool results with at most one graph-model call.
 
@@ -691,6 +775,7 @@ class StreamingBeliefBuilder:
                     max_snippet_chars=opt.tool_result_max_snippet_chars,
                 )
             )
+        self._apply_body_extraction(batch_items, prepared, label_turn=self._flat_turn)
         elapsed = time.perf_counter() - _t_batch
 
         self._semantic_tool_result_calls += sum(
@@ -912,6 +997,9 @@ class StreamingBeliefBuilder:
                     max_snippet_chars=opt.tool_result_max_snippet_chars,
                 )
             )
+        self._apply_body_extraction(
+            flat_items, flat_results, label_turn=self._flat_turn + 1
+        )
         tool_elapsed = time.perf_counter() - _t_tools
         self._semantic_tool_result_calls += sum(
             1
@@ -1061,6 +1149,7 @@ class StreamingBeliefBuilder:
                 )
             )
 
+        self._apply_body_extraction(items, extracted, label_turn=flat_idx)
         self._semantic_tool_result_calls += sum(
             1
             for result in extracted[:semantic_count]
@@ -1211,6 +1300,17 @@ class StreamingBeliefBuilder:
                     max_results=opt.tool_result_max_search_results,
                     max_snippet_chars=opt.tool_result_max_snippet_chars,
                 )
+            if (
+                node_res is not None
+                and node_res.get("extraction_method") == "rule_tool_result"
+            ):
+                single = [node_res]
+                self._apply_body_extraction(
+                    [{"content": content, "sentences": sentences}],
+                    single,
+                    label_turn=turn_idx,
+                )
+                node_res = single[0]
         used_fallback_extractor = node_res is None
         if used_fallback_extractor:
             node_res = extract_nodes(
@@ -1381,7 +1481,7 @@ class StreamingBeliefBuilder:
             )
         elif role == "tool" and any(
             active_nodes_by_id.get(node_id, {}).get("extraction_method")
-            in {"rule_tool_result", "compact_llm_tool_result"}
+            in {"rule_tool_result", "compact_llm_tool_result", "compact_llm_body_result"}
             for node_id in surviving_new_ids
         ):
             relations_added, deterministic_report = self._add_tool_result_relations(
@@ -1599,6 +1699,7 @@ class StreamingBeliefBuilder:
             if result is None or result.get("extraction_method") not in {
                 "rule_tool_result",
                 "compact_llm_tool_result",
+                "compact_llm_body_result",
             }:
                 continue
             raw_call_id = result.get("tool_call_id")
@@ -2338,6 +2439,7 @@ class StreamingBeliefBuilder:
         if cleaned.get("extraction_method") in {
             "rule_tool_result",
             "compact_llm_tool_result",
+            "compact_llm_body_result",
         }:
             node["tool_name"] = str(cleaned.get("tool_name") or "tool")
             node["tool_result_count"] = int(cleaned.get("tool_result_count") or 0)

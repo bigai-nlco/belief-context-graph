@@ -43,6 +43,11 @@ pipeline:
     semantic_extraction: true
     max_facts: 3
     max_semantic_calls: 12
+    # Reading-tool bodies (web_fetch/read_source/find_in_source/run_python_code)
+    # use a separate quota; 0 keeps them on deterministic rule nodes.
+    max_body_calls: 0
+    body_chars: 12000
+    body_max_facts: 5
   incremental_merge:
     enabled: true
     threshold: 0.76

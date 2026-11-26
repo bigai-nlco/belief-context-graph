@@ -192,19 +192,112 @@ def compact_tool_result(
     elif parsed.no_results:
         belief = f"The {parsed.tool_name} tool returned no results."
     else:
-        compact = " ".join(parsed.body.split())
+        source = parse_source_body(parsed.body)
         limit = max_results * max_snippet_chars
-        if len(compact) > limit:
-            compact = compact[: limit - 1].rstrip() + "…"
-        belief = f"The {parsed.tool_name} tool returned: {compact or '(empty result)'}"
+        if source.has_header:
+            # Spend the bounded character budget on page text, not on the
+            # cache-tool header; provenance is kept as a compact [Sx url] tag.
+            compact = " ".join(source.text.split())
+            tag = " ".join(part for part in (source.source_id, source.url) if part)
+            prefix = f"[{tag}] " if tag else ""
+            if len(compact) > limit:
+                compact = compact[: limit - 1].rstrip() + "…"
+            belief = (
+                f"The {parsed.tool_name} tool returned: "
+                f"{prefix}{compact or '(no readable text)'}"
+            )
+        else:
+            compact = " ".join(parsed.body.split())
+            if len(compact) > limit:
+                compact = compact[: limit - 1].rstrip() + "…"
+            belief = f"The {parsed.tool_name} tool returned: {compact or '(empty result)'}"
 
     return belief, items, entities
 
 
+# ---------------------------------------------------------------- body results
+# Cache-reading tools (web_fetch / read_source / find_in_source) print a fixed
+# SourceStore header followed by page text. These patterns identify the
+# tool-generated scaffolding so only source text reaches the graph.
+_SOURCE_HEADER_FIELD_RE = re.compile(r"^(Source|Source ID|Title):\s*(.*)$")
+_SOURCE_STATS_RE = re.compile(
+    r"^\d+ lines, \d+ characters; (cached source|partial source[^.]*)\.?\s*$"
+)
+_SOURCE_NOISE_RE = re.compile(
+    r"^(?:Read-only Python file: |Cached text \(|Search mode: |Access record: |"
+    r"Continue: read_source\(|\[Preview truncated|\[End of (?:partial )?cached source|"
+    r"More matches: repeat the same query|Alternatively continue phrase lookup|"
+    r"No matching text in this page|This was exact phrase matching)"
+)
+_FIND_HIT_RE = re.compile(r"^(L\d+) column \d+ \[\d+/\d+ terms match the full line\]: ")
+
+
+@dataclass(frozen=True)
+class SourceBody:
+    """Page text of one reading-tool result with its cache provenance."""
+
+    source_id: str | None
+    url: str | None
+    title: str | None
+    partial: bool
+    text: str
+    has_header: bool
+
+
+def parse_source_body(body: str) -> SourceBody:
+    """Split a SourceStore header and tool scaffolding from page text.
+
+    Bodies without the header (e.g. ``run_python_code`` stdout) are returned
+    unchanged. ``find_in_source`` hit prefixes are reduced to ``L<n>:``.
+    """
+
+    lines = (body or "").splitlines()
+    fields: dict[str, str] = {}
+    partial = False
+    cursor = 0
+    if lines and lines[0].startswith("Source: "):
+        while cursor < len(lines) and cursor < 6:
+            line = lines[cursor].strip()
+            field_match = _SOURCE_HEADER_FIELD_RE.match(line)
+            stats_match = _SOURCE_STATS_RE.match(line)
+            if field_match and field_match.group(1) not in fields:
+                fields[field_match.group(1)] = field_match.group(2).strip()
+            elif stats_match:
+                partial = stats_match.group(1).startswith("partial")
+            elif not line.startswith("Read-only Python file: "):
+                break
+            cursor += 1
+    has_header = "Source" in fields or "Source ID" in fields
+    if not has_header:
+        cursor = 0
+    kept: list[str] = []
+    for line in lines[cursor:]:
+        stripped = line.strip()
+        if has_header and _SOURCE_NOISE_RE.match(stripped):
+            continue
+        if has_header:
+            line = _FIND_HIT_RE.sub(r"\1: ", line)
+        kept.append(line)
+    title = fields.get("Title") or None
+    url = fields.get("Source") or None
+    if title and url and title == url:
+        title = None
+    return SourceBody(
+        source_id=fields.get("Source ID") or None,
+        url=url,
+        title=title,
+        partial=partial,
+        text="\n".join(kept).strip(),
+        has_header=has_header,
+    )
+
+
 __all__ = [
     "SearchResult",
+    "SourceBody",
     "ToolResult",
     "compact_tool_result",
     "extract_tool_results",
+    "parse_source_body",
     "parse_tool_result",
 ]

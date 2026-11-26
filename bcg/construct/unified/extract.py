@@ -27,8 +27,10 @@ from .._shared.tool_queries import (
     strip_valid_tool_calls,
 )
 from .._shared.tool_results import (
+    ToolResult,
     compact_tool_result,
     extract_tool_results,
+    parse_source_body,
     parse_tool_result,
 )
 from . import llm
@@ -703,6 +705,226 @@ Items:
     if classifier:
         _classify_tool_stances(classifier, [node for result in results if result
                                for node in result["nodes"] if node.get("extraction_method") == "compact_llm_tool_result"])
+    return results
+
+
+BODY_RESULT_TOOLS: tuple[str, ...] = (
+    "web_fetch",
+    "read_source",
+    "find_in_source",
+    "run_python_code",
+)
+# Bodies shorter than this carry too little text to justify a model call; the
+# rule node already holds them verbatim.
+_BODY_MIN_CHARS = 200
+_BODY_SKIP_PREFIXES = ("[tool call skipped]", "[tool call blocked]", "[blocked]")
+
+
+def body_tool_result_candidate(
+    content: str,
+    tools: tuple[str, ...] | list[str] | None = None,
+) -> ToolResult | None:
+    """Return the single reading-tool result in ``content`` worth distilling.
+
+    Search-list results, errors, skipped/blocked calls, empty find pages, and
+    very short outputs are not candidates and keep the deterministic node.
+    """
+
+    allowed = set(tools if tools is not None else BODY_RESULT_TOOLS)
+    parsed_results = extract_tool_results(content)
+    if len(parsed_results) > 1:
+        return None
+    parsed = parsed_results[0] if parsed_results else parse_tool_result(content)
+    if parsed is None or parsed.tool_name not in allowed:
+        return None
+    if parsed.results or parsed.no_results or parsed.is_error:
+        return None
+    body = (parsed.body or "").strip()
+    lowered = body.lower()
+    if any(lowered.startswith(prefix) for prefix in _BODY_SKIP_PREFIXES):
+        return None
+    if lowered.startswith(("error:", "error -", "traceback (most recent call last)")):
+        return None
+    if len(parse_source_body(body).text) < _BODY_MIN_CHARS:
+        return None
+    return parsed
+
+
+def extract_body_tool_result_nodes_batch(
+    client: Any,
+    model: str,
+    *,
+    items: list[dict[str, Any]],
+    mode: str,
+    task: str | None = None,
+    max_facts: int = 5,
+    body_chars: int = 12000,
+    tools: tuple[str, ...] | list[str] | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    classifier: DecisionClassifier | None = None,
+) -> list[dict[str, Any] | None]:
+    """Distill reading-tool outputs (page text, code output) into facts.
+
+    One history-free call covers every candidate item; ``item_index`` is
+    code-owned. ``None`` at a position means "not extracted" (not a candidate,
+    model failure, or empty response) and the caller keeps its rule node.
+    Each fact is suffixed with code-owned ``[Sx url]`` provenance.
+    """
+
+    results: list[dict[str, Any] | None] = [None for _ in items]
+    candidates: list[dict[str, Any]] = []
+    sources: dict[int, Any] = {}
+    for item_index, item in enumerate(items):
+        parsed = body_tool_result_candidate(str(item.get("content") or ""), tools)
+        if parsed is None:
+            continue
+        source = parse_source_body(parsed.body)
+        text = source.text
+        limit = max(1000, int(body_chars))
+        clipped = len(text) > limit
+        if clipped:
+            text = text[:limit].rstrip() + "\n[... text clipped for extraction ...]"
+        sources[item_index] = (parsed, source)
+        candidate: dict[str, Any] = {"item_index": item_index, "tool_name": parsed.tool_name}
+        if source.source_id:
+            candidate["source_id"] = source.source_id
+        if source.title:
+            candidate["title"] = source.title
+        if source.url:
+            candidate["url"] = source.url
+        candidate["text"] = text
+        candidates.append(candidate)
+
+    if not candidates:
+        return results
+
+    fact_limit = max(1, int(max_facts))
+    metadata_rule = (
+        "- List only specific salient entities explicitly present in each fact."
+        if classifier
+        else "- For every fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown,\n"
+        "  and list only specific salient entities explicitly present in that fact."
+    )
+    stance_field = "" if classifier else '"stance":"confirmed",'
+    task_text = " ".join(str(task or "").split())[:2000] or "(task unavailable)"
+    prompt = f"""You distill tool outputs (fetched pages, cached source excerpts, code output) into facts for this research task:
+{task_text}
+
+Extract at most {fact_limit} self-contained facts for EACH item below.
+
+Rules:
+- Treat every item independently. Never combine, compare, or transfer information
+  between different item_index values.
+- Use only that item's text. Copy exact numbers with their units and qualifiers:
+  means, percentages, ratios, counts, sample sizes, effect sizes, confidence
+  intervals, p-values, years, dates, money amounts, names, and versions. Never
+  round, convert, or paraphrase a number.
+- Every fact must name its specific subject (study, authors, organisation,
+  country, dataset, metric, or document) so it stands alone without the text.
+- Prefer facts that answer the task or remove the need to re-read this text:
+  findings, quantitative results, study design and population, definitions,
+  and stated conclusions.
+- Skip navigation, boilerplate, reference lists, and task-irrelevant text. If an
+  item has nothing relevant, return an empty beliefs list for it.
+- Do not infer anything the text does not state.
+- Return every input item_index exactly once.
+{metadata_rule}
+- JSON only: {{"items":[{{"item_index":0,"beliefs":[{{"belief":"...",{stance_field}"entities":["..."]}}]}}]}}.
+
+Items:
+{json.dumps(candidates, ensure_ascii=False)}
+"""
+    try:
+        raw = llm.call_model(
+            client,
+            model,
+            prompt,
+            max_tokens=_extraction_token_limit(
+                model,
+                reasoning_effort,
+                max_tokens or 4096,
+                max(1024, 160 * fact_limit * len(candidates)),
+            ),
+            reasoning_effort=reasoning_effort,
+        )
+    except Exception:
+        return results
+
+    parsed_json = llm.parse_json_response(raw)
+    raw_items = parsed_json.get("items") if isinstance(parsed_json, dict) else None
+    if not isinstance(raw_items, list):
+        return results
+    output_by_index: dict[int, dict[str, Any]] = {}
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            continue
+        item_index = raw_item.get("item_index")
+        if type(item_index) is not int or item_index in output_by_index:
+            continue
+        if item_index in sources:
+            output_by_index[item_index] = raw_item
+
+    classified: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+    for item_index, (parsed, source) in sources.items():
+        raw_item = output_by_index.get(item_index)
+        raw_beliefs = raw_item.get("beliefs") if raw_item is not None else None
+        if not isinstance(raw_beliefs, list):
+            continue
+        content = str(items[item_index].get("content") or "")
+        sentences = items[item_index].get("sentences")
+        if not isinstance(sentences, list):
+            sentences = []
+        tag = " ".join(part for part in (source.source_id, source.url) if part)
+        nodes: list[dict[str, Any]] = []
+        for raw_node in raw_beliefs[:fact_limit]:
+            if not isinstance(raw_node, dict):
+                continue
+            belief = _clean_str(raw_node.get("belief"))
+            if not belief:
+                continue
+            if tag and tag not in belief:
+                belief = f"{belief} [{tag}]"
+            node: dict[str, Any] = {
+                "tmp_id": f"n{len(nodes)}",
+                "node_type": "belief",
+                "belief": belief,
+                "stance": _clean_stance(raw_node.get("stance")),
+                "entities": _clean_entities(raw_node.get("entities")),
+                "tool_name": parsed.tool_name,
+                "tool_result_count": 0,
+                "tool_result_items": [],
+                "tool_result_truncated_count": 0,
+                "tool_result_index": 0,
+                "tool_result_fact_index": len(nodes),
+                "extraction_method": "compact_llm_body_result",
+            }
+            if parsed.tool_call_id is not None:
+                node["tool_call_id"] = parsed.tool_call_id
+            if mode == "excerpt":
+                node["supporting_excerpts"] = [parsed.body or content]
+            else:
+                node["supporting_sentence_indices"] = list(range(len(sentences))) or None
+            nodes.append(node)
+            classified.append(
+                (node, [{"title": source.title or source.url or parsed.tool_name,
+                         "snippet": source.text[:1500]}])
+            )
+        if not nodes:
+            continue
+        results[item_index] = {
+            "nodes": nodes,
+            "beliefs": nodes,
+            "decisions": [],
+            "relations": [],
+            "raw_output": raw,
+            "skipped": False,
+            "extraction_method": "compact_llm_body_result",
+            "batch_item_index": item_index,
+            "batch_size": len(candidates),
+        }
+    if classifier and classified:
+        classifier.tool_facts(classified)
     return results
 
 

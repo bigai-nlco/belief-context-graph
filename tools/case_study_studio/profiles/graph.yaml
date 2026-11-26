@@ -32,6 +32,9 @@ pipeline:
     semantic_extraction: true
     max_semantic_calls: 80
     max_facts: 3
+    max_body_calls: 80
+    body_chars: 12000
+    body_max_facts: 5
 runner:
   context_chars: 12000
   verify_merge: false

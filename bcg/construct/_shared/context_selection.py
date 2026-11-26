@@ -299,7 +299,7 @@ def _pagerank(
 
 def _adjustment(node: dict[str, Any]) -> float:
     method = node.get("extraction_method")
-    value = 0.12 if method == "compact_llm_tool_result" else 0.0
+    value = 0.12 if method in {"compact_llm_tool_result", "compact_llm_body_result"} else 0.0
     if method == "rule_tool_result":
         value -= 0.06
     if _is_search(node):
