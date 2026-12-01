@@ -153,11 +153,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
     active_tasks = {i: t for i, t in tasks.items() if t["status"] not in _DONE_STATUSES}
 
-    constraints = [
-        (i, _display(nodes[i]))
-        for i in sorted(nodes)
-        if nodes[i]["task_role"] == "constraint" and nodes[i].get("role") in {"user", "assistant"}
-    ]
+    constraints: list[tuple[int, str]] = []
     active_subtasks = [
         {
             "id": t["id"],
@@ -178,7 +174,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         if (
             n.get("role") == "assistant"
             and _ATTEMPT_FAILURE_RE.search(n.get("belief") or "")
-            and n["task_role"] in {"evidence", "intermediate_conclusion", "progress", "other"}
+            and n["task_role"] in {"evidence", "conclusion", "progress", "other"}
         ):
             failure_notes.add(i)
 
@@ -195,7 +191,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         and i not in failure_notes
         and (not n.get("gap_quote") or i in closed_gaps)
         and n.get("role") == "assistant"
-        and n["task_role"] in {"evidence", "intermediate_conclusion"}
+        and n["task_role"] in {"evidence", "conclusion"}
         and _is_substantive_finding(n, _display(n))
     ]
     dedup_findings = _distinct(
@@ -206,8 +202,8 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         extra_stop=_INVENTORY_WORDS,
     )
     if len(dedup_findings) > 34:
-        conclusions = [i for i in dedup_findings if nodes[i]["task_role"] == "intermediate_conclusion"]
-        evidences = [i for i in dedup_findings if nodes[i]["task_role"] != "intermediate_conclusion"]
+        conclusions = [i for i in dedup_findings if nodes[i]["task_role"] == "conclusion"]
+        evidences = [i for i in dedup_findings if nodes[i]["task_role"] != "conclusion"]
         keep_set = set(conclusions[-16:]) | set(evidences[-(34 - min(16, len(conclusions))):])
         dedup_findings = sorted(keep_set)
 

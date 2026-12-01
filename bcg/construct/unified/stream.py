@@ -1407,10 +1407,10 @@ class StreamingBeliefBuilder:
             if opt.task_state_enabled:
                 from .task_state import ANCHOR_ROLES, canonical_task_role
 
-                # Tasks, recorded plans and status events are an append-only workflow
-                # ledger; semantic dedup must not erase an earlier state.
+                # Tasks and status events are an append-only workflow ledger;
+                # semantic dedup must not erase an earlier state.
                 decision_ids |= {node["id"] for node in self.graph.active()
-                                 if canonical_task_role(node.get("task_role")) in ANCHOR_ROLES | {"plan", "progress"}
+                                 if canonical_task_role(node.get("task_role")) in ANCHOR_ROLES | {"progress"}
                                  or node.get("task_ids") or node.get("gap_quote") or node.get("closes_gaps")}
             inc = run_merge_pass(
                 graph=self.graph,
@@ -2482,7 +2482,8 @@ class StreamingBeliefBuilder:
                           original_task=self._workflow_root() if role == "assistant" else "")
             if (self.classifier and supported and role in {"user", "assistant"}
                     and cleaned.get("task_role") == node.get("task_role")
-                    and node["task_role"] not in {"decision", "tool_action"}):
+                    and node["task_role"] != "decision"
+                    and node.get("extraction_method") != "rule_tool_call"):
                 node["task_annotation_source"] = f"decision_model:{self.classifier.model}"
         init_belief_confidence(node, self.options.confidence_config)
         recompute_evidence_confidence_from_node(
@@ -2567,7 +2568,7 @@ class StreamingBeliefBuilder:
             node.pop("decision_history", None)
             node["node_type"] = "belief"
             if self.options.task_state_enabled:
-                node["task_role"] = "intermediate_conclusion"
+                node["task_role"] = "conclusion"
             self._set_primary_text_field(
                 node,
                 text_key="belief",

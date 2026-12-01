@@ -19,13 +19,11 @@ from bcg.core.errors import DecisionError
 from . import llm
 
 ROLES = {
-    "task": "Explicit requested outcome or separately checkable bounded work; not a restatement of the same task.",
-    "plan": "Proposed method or intended next action, including a search intention.",
+    "task": "Explicit requested outcome, separately checkable bounded subtask, or concrete planned investigation item; not a restatement of the same task.",
     "evidence": "Observed or attributed information, not an inference.",
-    "intermediate_conclusion": "Claim, inference or hypothesis derived from evidence.",
-    "constraint": "Requirement or limit on the work.",
     "progress": "Explicit report of status, completion, blocking or cancellation of identified work.",
-    "other": "None of these, including a mere restatement of an existing task.",
+    "conclusion": "Claim, synthesis, inference or hypothesis derived from evidence.",
+    "other": "None of these, including a mere restatement of an existing task, general constraint, or procedural filler.",
 }
 STANCES = {
     "confirmed": "Directly observed or verified this turn. An explicit request confirms the request, not facts it mentions.",

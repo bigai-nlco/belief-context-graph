@@ -15,30 +15,39 @@ from html import escape
 from typing import Any
 
 ANCHOR_ROLES = frozenset({"task"})
-TASK_ROLES = ANCHOR_ROLES | {"plan", "evidence", "intermediate_conclusion", "constraint", "progress", "other"}
-LEGACY_ROLES = {"goal": "task", "subgoal": "task", "next_action": "plan"}
+TASK_ROLES = ANCHOR_ROLES | {"evidence", "progress", "conclusion", "other"}
+ALL_TASK_ROLES = TASK_ROLES | {"decision"}
+LEGACY_ROLES = {
+    "goal": "task",
+    "subgoal": "task",
+    "plan": "task",
+    "next_action": "task",
+    "intermediate_conclusion": "conclusion",
+    "constraint": "other",
+    "tool_action": "other",
+}
 STATUSES = frozenset({"open", "in_progress", "blocked", "reported_complete", "cancelled"})
 ROOT_REF = "ROOT"  # A reference to the original input, never a factual node or a T ID.
 READABLE_VERSIONS = frozenset({1, 2, 3, 4})
 
 _ASSISTANT_WORKFLOW = """## Task-state annotations
 First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures,
-constraints and unresolved questions separate; a progress summary does not replace these facts.
-Then label EVERY belief: task = a checkable work item the assistant chooses; plan = an intended method
-or next action; evidence = reported observation; intermediate_conclusion = inference; constraint =
-restriction; progress = explicit change in work status; other = none of these.
-ROOT is the original assignment, a read-only reference. Restating it or listing its requested outputs is
-not a new task. Selecting a bounded part can be: cite this choice and the part of ROOT still outstanding
-(narrower_scope), or a separately checkable new output (new_deliverable), in root_refinement.
-A search method is a plan, not a task. For a plan, gap or progress update, identify its target:
-use task_ids for a shown task it addresses; use task_scope="root" when it addresses the original
-assignment (including a specific subject's gap or plan when no shown child task covers it); leave
-unattached if uncertain. When the assistant explicitly notes missing substantive evidence for a named
-subject, program, country or analytical dimension, preserve the belief and attach a verbatim gap_quote
-that includes both the subject and what is missing (do not bury per-subject gaps inside generic
-progress, and do not mark routine tool/fetch error counts without a missing subject as gap_quote). For
-a concrete next step, next_action_quote must name the specific subject or mechanism to check: select
-the informative clause or bullet, not its heading or trailing generic intentions to keep searching.
+and unresolved questions separate; a progress summary does not replace these facts.
+Then label EVERY belief with task_role: task = a checkable work item, bounded subtask, or concrete
+planned investigation step the assistant chooses; evidence = reported observation or attributed fact;
+progress = explicit change in work status; conclusion = inference, synthesis, or claim derived from
+evidence; other = none of these (including restatements, general constraints, or procedural filler).
+Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.
+ROOT is the original assignment, a read-only reference. Restating it or listing all of its requested outputs is
+not a new task. Selecting a bounded part or a concrete planned investigation step IS a task: cite this choice and
+the part of ROOT still outstanding (narrower_scope), or the concrete investigation step / checkable output and the
+ROOT objective it serves (new_deliverable), in root_refinement. Omit generic intentions to keep searching.
+For a task, gap or progress update, identify its target: use task_ids for a shown task it addresses; use
+task_scope="root" when it addresses the original assignment (including a specific subject's gap or first-level task
+when no shown child task covers it); leave unattached if uncertain. When the assistant explicitly notes missing
+substantive evidence for a named subject, program, country or analytical dimension, preserve the belief and attach a
+verbatim gap_quote that includes both the subject and what is missing (do not bury per-subject gaps inside generic
+progress, and do not mark routine tool/fetch error counts without a missing subject as gap_quote).
 Copy quotes verbatim from a cited current sentence.
 Only explicit reported progress sets task_status. A gap is not necessarily a blocker. A tool result,
 confidence or report submission never proves completion. Only close a shown gap when the current
@@ -51,43 +60,42 @@ task beliefs rather than merging all subjects into one large task."""
 
 _ROLE_GUIDANCE = """## Task-state annotations
 In this SAME extraction, add task_role to each new belief: task (an explicit
-requested outcome or bounded work item whose completion can be tracked), plan
-(a proposed method or intended next action for a task), evidence (observed or
-attributed information), intermediate_conclusion (a derived claim or hypothesis),
-constraint, progress, or other. Only task creates a task record. Goals and subtasks
-both use task; methods and next actions both use plan. A search/fetch intention is
-a plan, not another task. Do not duplicate one intention as both task and plan.
-Retain explicit useful tasks, plans, blockers and progress updates, but omit
-generic procedural filler. """ + _USER_DELIVERABLES + """ Preserve each
-outcome's scope and constraints. Do not invent subtasks or methods not stated in
-the current turn. Keep observations separate from derived conclusions.
-For a plan or blocker, preserve the specific missing evidence or unresolved
+requested outcome, bounded subtask, or concrete planned investigation item whose
+completion can be tracked), evidence (observed or attributed information),
+progress (explicit report of work status), conclusion (a derived claim, synthesis,
+or hypothesis), or other. Final selected answers go in decisions (which receive
+task_role=decision automatically); never output task_role="decision" on a belief.
+Only task creates a task record. Goals, subtasks, and concrete action plans all
+use task; omit generic procedural filler such as "keep searching". """ + _USER_DELIVERABLES + """ Preserve each
+outcome's scope. Do not invent subtasks not stated in the current turn. Keep
+observations separate from derived conclusions.
+For a blocker or progress note, preserve the specific missing evidence or unresolved
 question and the target task when explicit. Generic intentions to keep searching
-are not progress. A tool failure records a failed attempt, not completion or
-absence of the sought fact.
+are not progress or tasks. A tool failure records a failed attempt, not completion
+or absence of the sought fact.
 
 Optional task_ids lists integer IDs of SHOWN historical task beliefs explicitly
-addressed by the new belief. For a task, these identify its parent task(s); for a
-plan, its target task(s); for progress, the task(s) being updated. Never reference
-a plan as a task. Use [] if the target is uncertain or not shown. A plan without
-a known target stays a plan; do not invent a task to attach it to.
+addressed by the new belief. For a task, these identify its parent task(s); for
+progress, the task(s) being updated. Use [] if the target is uncertain or not shown.
 Do not use IDs from other sessions, guess an ID, or refer to an output-array index.
 """
 _REFINEMENT_GUIDANCE = """Rephrasing an existing outcome, shortening its description, dropping examples,
 or switching from "the user wants" to "the report must" is NOT a subtask.
 Keep a source-backed restatement as other with the existing task_ids, not as a
-new root, a new task or a progress update. Use plan for a proposed method.
+new root, a new task or a progress update.
 Before making a child task, ask: if it were finished, what part of the parent's
-requested work would still be open? For task_role=task with nonempty task_ids,
-task_refinements is REQUIRED inside that belief, one object per proposed parent,
-as in the Output format below. Copy short contiguous spans in their original
-languages. 42 in that format is an example number, not a suggested parent.
+requested work would still be open, or what concrete investigation step/deliverable
+does it introduce? For task_role=task with nonempty task_ids, task_refinements is
+REQUIRED inside that belief, one object per proposed parent, as in the Output
+format below. Copy short contiguous spans in their original languages. 42 in that
+format is an example number, not a suggested parent.
 For narrower_scope, child_quote names the bounded work in the current source;
 parent_quote names the wider scope or a different part still outstanding in the
 shown parent's text. Do not cherry-pick one subject when the child covers them all.
 Alternatively use kind=new_deliverable: child_quote names a distinct, independently
-checkable output first specified here; parent_quote names the objective it serves.
-If the output was already listed among several, use narrower_scope instead.
+checkable output or concrete planned investigation step first specified here;
+parent_quote names the objective it serves. If the output was already listed among
+several, use narrower_scope instead.
 Both quotes must support this particular belief. If neither test holds, do not
 claim a child. Omit task_refinements for independent tasks and all non-task roles.
 """
@@ -111,15 +119,15 @@ def canonical_task_role(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     kind = LEGACY_ROLES.get(value, value)
-    return kind if kind in TASK_ROLES | {"tool_action", "decision"} else None
+    return kind if kind in ALL_TASK_ROLES else None
 
 
 def _task_node_view(values: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    """Normalize a projection only; follow explicit legacy plan references."""
+    """Normalize a projection only; map legacy role labels to the 6 canonical roles."""
     nodes = {n["id"]: {**n, "task_role": canonical_task_role(n.get("task_role")) or "other"}
              for n in values if type(n.get("id")) is int}
 
-    def resolve(refs: Any, *, follow_plans: bool) -> list[int]:
+    def resolve(refs: Any) -> list[int]:
         pending = list(refs) if isinstance(refs, list) else []
         seen: set[int] = set()
         anchors: set[int] = set()
@@ -131,17 +139,10 @@ def _task_node_view(values: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
             target = nodes[ident]
             if target["task_role"] in ANCHOR_ROLES:
                 anchors.add(ident)
-            elif follow_plans and target["task_role"] == "plan":
-                parents = target.get("task_ids", [])
-                if isinstance(parents, list):
-                    pending.extend(parents)
         return sorted(anchors)
 
     # Compute every result before replacing references so input order is irrelevant.
-    # Completing an old plan does NOT mean its parent task is complete. Status
-    # events must directly name a real task, even during legacy projection.
-    resolved = {i: resolve(n.get("task_ids", []), follow_plans=n["task_role"] != "progress")
-                for i, n in nodes.items()}
+    resolved = {i: resolve(n.get("task_ids", [])) for i, n in nodes.items()}
     return {i: {**n, "task_ids": [ref for ref in resolved[i] if ref != i]}
             for i, n in nodes.items()}
 
@@ -176,11 +177,8 @@ def clean_annotation(raw: dict[str, Any]) -> dict[str, Any]:
     if (kind == "task" and isinstance(proof, dict) and proof.get("kind") in ("narrower_scope", "new_deliverable")
             and all(isinstance(proof.get(k), str) and proof[k].strip() for k in ("parent_quote", "child_quote"))):
         out["root_refinement"] = {k: proof[k] for k in ("kind", "parent_quote", "child_quote")}
-    for field in ("gap_quote", "next_action_quote"):
-        if field == "next_action_quote" and kind != "plan":
-            continue
-        if isinstance(raw.get(field), str) and raw[field].strip():
-            out[field] = raw[field].strip()
+    if isinstance(raw.get("gap_quote"), str) and raw["gap_quote"].strip():
+        out["gap_quote"] = raw["gap_quote"].strip()
     if isinstance(raw.get("closes_gaps"), list):
         out["closes_gaps"] = [{"id": p["id"], "quote": p["quote"].strip()} for p in raw["closes_gaps"]
                               if isinstance(p, dict) and type(p.get("id")) is int
@@ -314,7 +312,7 @@ def classify_node(node: dict[str, Any], annotation: dict[str, Any], previous: li
     if node.get("node_type") == "decision":
         node["task_role"] = "decision"
     elif node.get("extraction_method") == "rule_tool_call":
-        node["task_role"] = "tool_action"
+        node["task_role"] = "other"
     elif role in {"tool", "function"}:
         node["task_role"] = "evidence"
     else:
@@ -349,33 +347,27 @@ def classify_node(node: dict[str, Any], annotation: dict[str, Any], previous: li
             cited = node.get("supporting_excerpts", [])
             if node["task_role"] == "task" and not node["task_ids"]:
                 proof = node.get("root_refinement")
+                focus = proof.get("child_quote", "") if isinstance(proof, dict) else ""
                 if (node.get("task_scope") != "root" or not proof
+                        or focus.endswith((":", "：")) or _is_generic_action(focus)
                         or not _valid_refinement(proof, node, {"belief": original_task})):
                     node["task_role"] = "other"
             if node["task_role"] != "task" or node.get("task_ids"):
                 node.pop("root_refinement", None)
-            for field in ("next_action_quote", "gap_quote"):
-                if field in node and not any(_has_quote(s, node[field]) for s in cited):
-                    node.pop(field)
-            action = node.get("next_action_quote", "")
-            if action.endswith((":", "：")) and any(_text_key(s) == _text_key(action) for s in cited):
-                # A list heading by itself does not name the following targets.
-                # Preserve the plan belief; never substitute an unquoted target.
-                node.pop("next_action_quote")
+            if "gap_quote" in node and not any(_has_quote(s, node["gap_quote"]) for s in cited):
+                node.pop("gap_quote")
             if "closes_gaps" in node:
                 node["closes_gaps"] = [p for p in node["closes_gaps"] if any(_has_quote(s, p["quote"]) for s in cited)]
             # Never promote an invalid named target to ROOT, even after filtering.
             if rejected or node.get("task_ids"):
                 node.pop("task_scope", None)
-            if node["task_role"] == "plan":
-                node["task_workflow_version"] = 4  # Distinguish generic new plans from legacy plans.
         else:
             # Disabled, legacy and classifier paths cannot volunteer workflow-v4 annotations.
             for field in ("task_scope", "root_refinement", "gap_quote", "next_action_quote", "closes_gaps"):
                 node.pop(field, None)
     node["task_annotation_source"] = (
         "graph_model" if role in {"user", "assistant"} and annotation.get("task_role")
-        and node.get("task_role") not in {"decision", "tool_action", "other"} else "source_role"
+        and node.get("task_role") not in {"decision", "other"} else "source_role"
     )
 
 
@@ -436,7 +428,9 @@ def _gap_ledger(nodes: dict[int, dict[str, Any]]) -> tuple[dict[int, set[int | s
 
 def build_task_state(snapshot: dict[str, Any], *, max_hops: int = 3) -> dict[str, Any]:
     """Recompute an auditable view, without modifying beliefs, edges or scores."""
-    nodes = _task_node_view(snapshot.get("nodes", []))
+    raw_nodes = snapshot.get("nodes", [])
+    raw_roles = {n["id"]: n.get("task_role") for n in raw_nodes if isinstance(n, dict) and type(n.get("id")) is int}
+    nodes = _task_node_view(raw_nodes)
     anchors = {i for i, n in nodes.items() if n.get("task_role") in ANCHOR_ROLES}
     edges = [r for r in snapshot.get("relations", []) if r.get("from_id") in nodes and r.get("to_id") in nodes]
     adjacent: dict[int, list[tuple[int, int]]] = {i: [] for i in nodes}
@@ -471,7 +465,7 @@ def build_task_state(snapshot: dict[str, Any], *, max_hops: int = 3) -> dict[str
                 path_roots[neighbor] = path_roots[current]
                 queue.append((neighbor, paths[neighbor]))
         evidence = sorted(i for i in paths if nodes[i].get("task_role") == "evidence")
-        conclusions = sorted(i for i in paths if nodes[i].get("task_role") == "intermediate_conclusion")
+        conclusions = sorted(i for i in paths if nodes[i].get("task_role") == "conclusion")
         conflicts = sorted(r["id"] for r in edges if r.get("type") == "contradicts"
                            and (r["from_id"] in paths or r["to_id"] in paths))
         record = {
@@ -483,9 +477,12 @@ def build_task_state(snapshot: dict[str, Any], *, max_hops: int = 3) -> dict[str
             "update_ids": [n["id"] for n in updates],
             "associated_belief_ids": sorted(n["id"] for n in associated),
             "parent_ids": [f"T{i}" for i in source.get("task_ids", []) if i in anchors and i < anchor],
-            "plan_ids": sorted(n["id"] for n in associated if n.get("task_role") == "plan"),
-            "evidence_ids": evidence, "intermediate_conclusion_ids": conclusions,
-            "related_action_ids": sorted(i for i in paths if nodes[i].get("task_role") == "tool_action"),
+            "plan_ids": [],
+            "evidence_ids": evidence, "conclusion_ids": conclusions, "intermediate_conclusion_ids": conclusions,
+            "related_action_ids": sorted(
+                i for i in paths
+                if nodes[i].get("extraction_method") == "rule_tool_call" or raw_roles.get(i) == "tool_action"
+            ),
             "relation_paths": {str(i): paths[i] for i in sorted(paths) if i != anchor},
             "path_roots": {str(i): path_roots[i] for i in sorted(paths) if i != anchor},
             "contradiction_ids": conflicts, "needs_review": bool(conflicts),
@@ -687,12 +684,6 @@ _INVENTORY_WORDS = frozenset({
     "findings", "finding", "collected", "gathered", "information", "reported", "problems", "issues",
     "studies", "results", "mixed", "some", "substantial", "programme", "programs", "program",
 })
-_CONSTRAINT_WORDS = frozenset({
-    "assistant", "agent", "user", "report", "must", "not", "cannot", "avoid", "using", "use", "cite",
-    "citing", "access", "accessing", "view", "viewing", "quote", "quoting", "article", "review", "paper",
-    "excluded", "blocked", "specified", "mentioned", "instructions", "priority", "rule", "urls", "url",
-    "while", "researching", "requires", "prohibited", "lacks", "lack", "unavailable", "preventing",
-})
 _GAP_BOILERPLATE_WORDS = frozenset({
     "assistant", "agent", "lacks", "lack", "missing", "still", "needs", "need", "needed", "identifies",
     "outstanding", "unresolved", "open", "gaps", "gap", "specific", "detailed", "details", "detail",
@@ -780,7 +771,7 @@ def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
     """Keep conclusion-grade or multi-fact/quantitative syntheses, not scratchpad chatter."""
     if _PROCESS_META_RE.search(text) or _PROCESS_META_RE.search(str(node.get("belief") or "")):
         return False
-    if node["task_role"] == "intermediate_conclusion":
+    if node["task_role"] == "conclusion":
         return True
     own = _content_tokens(text, extra_stop=_INVENTORY_WORDS)
     if re.search(r"\d+(?:\.\d+)?%|\$\d+", text) or len(re.findall(r"\b\d+(?:\.\d+)?\b", text)) >= 2:
@@ -885,10 +876,6 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         loose = [i for i in state.get("unassigned_progress_ids", []) if i in nodes]
         if loose:
             add(0, 0, 0, [f"- Latest reported progress [B{max(loose)}]: {_display(nodes[max(loose)])}"], {max(loose)})
-    constraints = [i for i, n in nodes.items() if n["task_role"] == "constraint"
-                   and n.get("role") in {"user", "assistant"} and i not in shown]
-    for i in _distinct(constraints, nodes, cover_threshold=0.50, jaccard_threshold=0.45, extra_stop=_CONSTRAINT_WORDS):
-        add(0, 1, i, [f"- Constraint [B{i}]: {_display(nodes[i])}"], {i})
     if organized and organized.get("deliverables"):
         deliv_lines = ["- Deliverable coverage (against original request):"]
         deliv_refs: set[int] = set()
@@ -971,7 +958,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     failure_notes = {i for i in open_gaps if _ATTEMPT_FAILURE_RE.search(nodes[i].get("belief") or "")}
     for i, n in nodes.items():
         if (i not in shown and n.get("role") == "assistant" and _ATTEMPT_FAILURE_RE.search(n.get("belief") or "")
-                and n["task_role"] in {"evidence", "intermediate_conclusion", "progress", "other"}):
+                and n["task_role"] in {"evidence", "conclusion", "progress", "other"}):
             failure_notes.add(i)
 
     # 2. Findings: consolidated conclusions and substantive syntheses from earlier turns.
@@ -984,7 +971,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         if i not in shown and i not in open_gaps and i not in failure_notes
         and (not n.get("gap_quote") or i in closed_gaps)
         and n.get("role") == "assistant"
-        and n["task_role"] in {"evidence", "intermediate_conclusion"}
+        and n["task_role"] in {"evidence", "conclusion"}
         and _is_substantive_finding(n, _display(n))
     ]
     all_finding_tokens = {

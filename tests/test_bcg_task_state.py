@@ -13,7 +13,9 @@ from bcg.construct.unified import extract, stream
 from bcg.construct.unified.graph import BeliefGraph
 from bcg.construct.unified.prompts import build_node_extraction_prompt
 from bcg.construct.unified.task_state import (
+    ALL_TASK_ROLES,
     EXTRACTION_GUIDANCE,
+    TASK_ROLES,
     build_task_state,
     canonical_task_role,
     classify_legacy_snapshot,
@@ -38,9 +40,10 @@ def snapshot():
         node(0, "task", "Compare two licensing schemes.", role="user"),
         node(1, "task", "Verify the operating license.", task_ids=[0]),
         node(2, "evidence", "The source describes a pilot, not an operating license.", role="tool"),
-        node(3, "intermediate_conclusion", "Pilot status does not establish licensed operation.", task_ids=[1]),
-        node(4, "plan", "Fetch the licensing authority's original notice.", task_ids=[1]),
-        node(5, "tool_action", "The assistant is using web_search to find the license."),
+        node(3, "conclusion", "Pilot status does not establish licensed operation.", task_ids=[1]),
+        node(4, "task", "Fetch the licensing authority's original notice.", task_ids=[1]),
+        node(5, "other", "The assistant is using web_search to find the license.",
+             extraction_method="rule_tool_call"),
         node(6, "progress", "License verification is blocked until the notice is available.",
              task_ids=[1], task_status="blocked"),
     ], "relations": [
@@ -52,6 +55,19 @@ def snapshot():
     return value
 
 
+def test_canonical_six_role_vocabulary_and_decision_rule_boundary():
+    assert set(ALL_TASK_ROLES) == {"task", "evidence", "progress", "conclusion", "decision", "other"}
+    assert set(TASK_ROLES) == {"task", "evidence", "progress", "conclusion", "other"}
+    # Model belief extraction cannot volunteer task_role="decision"; only node_type="decision" gets it by rule.
+    assert clean_annotation({"task_role": "decision"}) == {}
+    belief_node = node(7)
+    classify_node(belief_node, {"task_role": "decision"}, [])
+    assert belief_node["task_role"] == "other"
+    dec_node = node(8, node_type="decision")
+    classify_node(dec_node, {"task_role": "task"}, [])
+    assert dec_node["task_role"] == "decision"
+
+
 def test_annotations_reject_invalid_types_and_non_anchor_references():
     assert clean_annotation({"task_role": ["goal"]}) == {}
     raw = {"task_role": "progress", "task_ids": [0, 0, 1, True, "0", -1], "task_status": "reported_complete"}
@@ -60,12 +76,12 @@ def test_annotations_reject_invalid_types_and_non_anchor_references():
     classify_node(value, raw, [node(0, "task"), node(1, "evidence")])
     assert value["task_ids"] == [0] and value["task_rejected_ids"] == [1]
     assert value["confidence"] == .8 and value["task_annotation_source"] == "graph_model"
-    assert "task_status" not in clean_annotation({"task_role": "plan", "task_status": "reported_complete"})
+    assert "task_status" not in clean_annotation({"task_role": "task", "task_status": "reported_complete"})
 
 
 @pytest.mark.parametrize("role,method,expected", [
     ("tool", "", "evidence"), ("function", "", "evidence"),
-    ("assistant", "rule_tool_call", "tool_action"), ("system", "", "other"),
+    ("assistant", "rule_tool_call", "other"), ("system", "", "other"),
 ])
 def test_model_cannot_reclassify_tool_results_or_calls_as_progress(role, method, expected):
     value = node(9, role=role, extraction_method=method)
@@ -82,7 +98,7 @@ def test_missing_source_and_unassigned_progress_never_complete_a_task():
                           node(11, "decision", node_type="decision")]
     state = build_task_state(original)
     assert state["unassigned_progress_ids"] == [10]
-    assert {n["id"]: n["status"] for n in state["nodes"]} == {"T0": "open", "T1": "blocked"}
+    assert {n["id"]: n["status"] for n in state["nodes"]} == {"T0": "open", "T1": "blocked", "T4": "open"}
 
 
 def test_rebuild_keeps_real_chain_provenance_and_confidence_unchanged():
@@ -91,11 +107,13 @@ def test_rebuild_keeps_real_chain_provenance_and_confidence_unchanged():
     state = build_task_state(original)
     assert original == before
     task = next(t for t in state["nodes"] if t["id"] == "T1")
-    assert task["parent_ids"] == ["T0"]
-    assert task["kind"] == "task" and task["plan_ids"] == [4]
+    child_task = next(t for t in state["nodes"] if t["id"] == "T4")
+    assert task["parent_ids"] == ["T0"] and child_task["parent_ids"] == ["T1"]
+    assert task["kind"] == "task" and task["plan_ids"] == []
     assert state["version"] == 4
     assert task["status_source_id"] == 6 and task["status_provenance"] == "assistant_report"
-    assert task["evidence_ids"] == [2] and task["intermediate_conclusion_ids"] == [3]
+    assert task["evidence_ids"] == [2] and task["conclusion_ids"] == [3] and task["intermediate_conclusion_ids"] == [3]
+    assert task["related_action_ids"] == [5]
     assert task["relation_paths"]["2"] == [0] and task["path_roots"]["2"] == 3
     assert not any("confidence" in t for t in state["nodes"])
     original["nodes"].append(node(7, "progress", task_ids=[1], task_status="reported_complete"))
@@ -115,7 +133,7 @@ def test_connected_components_are_not_automatically_tasks_and_traversal_is_bound
     value["relations"].append({"id": 30, "from_id": 3, "to_id": 10, "type": "supplements"})
     value["relations"].append({"id": 31, "from_id": 11, "to_id": 3, "type": "supplements"})
     state = build_task_state(value, max_hops=2)
-    assert len(state["nodes"]) == 2
+    assert len(state["nodes"]) == 3
     assert all(len(p) <= 2 for t in state["nodes"] for p in t["relation_paths"].values())
     assert 29 not in state["nodes"][1]["evidence_ids"]
 
@@ -129,8 +147,8 @@ def test_render_is_bounded_whole_bundles_and_cites_only_real_sources(budget):
     assert set(ids) <= {n["id"] for n in value["nodes"]}
     assert set(edges) <= {r["id"] for r in value["relations"]}
     if budget is None:
-        assert set(tasks) == {"T0", "T1"}
-        assert "- [B4] (for [T1]) Fetch the licensing authority's original notice." in text and "[T4]" not in text
+        assert set(tasks) == {"T0", "T1", "T4"}
+        assert "- [T4] no progress reported — Fetch the licensing authority's original notice. [B4]" in text
         assert "- [B3] (for [T1]) Pilot status does not establish licensed operation." in text
         assert "explicit task reference" not in text and "see [B" not in text
         assert "    - [T1] blocked (reported) — Verify the operating license. [B1]" in text  # nested under T0
@@ -160,9 +178,7 @@ def test_render_explains_reported_status_and_keeps_original_sources(status, phra
         assert repeated_guidance not in text
     assert "task |" not in text
     assert value == before, "rendering must not rewrite status, beliefs, edges or confidence"
-    assert {0, 1, 3, 6} <= set(ids) and set(tasks) == {"T0", "T1"}
-    # A plan of a task reported complete/cancelled is retired from "Latest plan".
-    assert (4 in ids) == (status not in {"reported_complete", "cancelled"})
+    assert {0, 1, 3, 4, 6} <= set(ids) and set(tasks) == {"T0", "T1", "T4"}
     assert edges == []
     for i in ids:
         original = next(n for n in value["nodes"] if n["id"] == i)
@@ -187,7 +203,7 @@ def test_render_reports_conflicts_without_overriding_claimed_completion():
 
 def test_natural_state_budget_keeps_whole_task_and_status_sources():
     value = snapshot()
-    # One task, no optional path or plan, makes the exact-fit boundary deterministic.
+    # One task makes the exact-fit boundary deterministic.
     value["nodes"] = [value["nodes"][1], value["nodes"][6]]
     value["relations"] = []
     value["task_state"] = build_task_state(value)
@@ -216,7 +232,7 @@ def test_extraction_reuses_one_model_call_and_rejects_unshown_task_ids(monkeypat
             "entities": [], "supporting_sentence_indices": [0], "task_role": "progress",
             "task_ids": [0, 1234], "task_status": "blocked"}], "decisions": []})
     monkeypatch.setattr(extract.llm, "call_model", respond)
-    displayed = task_history([], [node(0, "task"), node(1, "plan", task_ids=[0])], 12000)
+    displayed = task_history([], [node(0, "task"), node(1, "evidence", task_ids=[0])], 12000)
     result = extract.extract_nodes(None, "fixture", role="assistant", mode="sentence",
         sentences=["Verification is blocked."], graph_nodes_str=displayed, task_state_enabled=True)
     assert len(calls) == 1 and "## Task-state annotations" in calls[0]
@@ -299,7 +315,7 @@ def test_empty_first_extraction_does_not_disable_annotations_on_later_user_turns
     monkeypatch.setattr(stream, "extract_nodes", respond)
     builder = stream.StreamingBeliefBuilder(client=None, model="fixture", item_id="empty-first",
         out_dir=tmp_path, options=stream.StreamOptions(task_state_enabled=True, incremental_merge=False))
-    for role, text in [("system", "Preamble."), ("user", "Main task."), ("assistant", "A plan."),
+    for role, text in [("system", "Preamble."), ("user", "Main task."), ("assistant", "A subtask."),
                        ("user", "A later clarification.")]:
         builder.ingest_turn(role, text)
     assert flags == [False, True, True]
@@ -381,7 +397,6 @@ def test_excerpt_without_source_match_cannot_create_task(tmp_path):
 
 @pytest.mark.parametrize("task_role,source", [
     ("task", "Verify the operating license."),
-    ("plan", "Search the licensing authority's registry."),
     ("progress", "License verification is blocked."),
 ])
 def test_task_sources_are_not_lost_to_incremental_merge(tmp_path, monkeypatch, task_role, source):
@@ -403,13 +418,13 @@ def test_task_sources_are_not_lost_to_incremental_merge(tmp_path, monkeypatch, t
     assert excluded == [{0}]
 
 
-def test_demoted_decision_remains_an_intermediate_conclusion(tmp_path):
+def test_demoted_decision_becomes_conclusion(tmp_path):
     builder = stream.StreamingBeliefBuilder(client=None, model="fixture", item_id="decision",
         out_dir=tmp_path, options=stream.StreamOptions(task_state_enabled=True))
     for i in (0, 1):
         builder.graph.add_belief(node(i, "decision", node_type="decision"))
     builder._keep_only_latest_decision()
-    assert builder.graph.beliefs[0]["task_role"] == "intermediate_conclusion"
+    assert builder.graph.beliefs[0]["task_role"] == "conclusion"
     assert builder.graph.beliefs[1]["task_role"] == "decision"
     assert not builder.graph.snapshot()["task_state"]["nodes"]
 
@@ -430,97 +445,71 @@ def test_replay_command_artifacts_and_non_overwrite(tmp_path):
         replay(source, labels, tmp_path / "output")
 
 
-@pytest.mark.parametrize("legacy,current", [("goal", "task"), ("subgoal", "task"), ("next_action", "plan")])
+@pytest.mark.parametrize("legacy,current", [
+    ("goal", "task"),
+    ("subgoal", "task"),
+    ("plan", "task"),
+    ("next_action", "task"),
+    ("intermediate_conclusion", "conclusion"),
+    ("constraint", "other"),
+    ("tool_action", "other"),
+])
 def test_legacy_role_aliases_are_read_as_current_roles(legacy, current):
     assert canonical_task_role(legacy) == current
-    assert clean_annotation({"task_role": legacy})["task_role"] == current
-    value = node(1, text="Verify the operating license for site A.")
-    parent = node(0, "goal", "Verify the operating licenses for site A and site B.")
-    classify_node(value, {"task_role": legacy, "task_ids": [0], "task_refinements": [
-        {"parent_id": 0, "kind": "narrower_scope", "parent_quote": "site B", "child_quote": "site A"}]}, [parent])
-    assert value["task_role"] == current and value["task_ids"] == [0]
+    if current in TASK_ROLES:
+        assert clean_annotation({"task_role": legacy})["task_role"] == current
 
 
-def test_only_tasks_become_records_and_unassigned_plans_stay_beliefs():
-    value = snapshot()
-    value["nodes"].append(node(7, "plan", "Try a different search query."))
-    value["nodes"].append(node(8, "next_action", "Fetch a different page."))
+def test_legacy_plan_and_goal_hierarchy_projects_as_tasks_without_mutating_source():
+    value = {"nodes": [
+        node(0, "goal", "Compare licensing across regions."),
+        node(1, "subgoal", "Check region A.", task_ids=[0]),
+        node(2, "plan", "Fetch region A registry.", task_ids=[1]),
+        node(3, "next_action", "Download registry table.", task_ids=[2]),
+        node(4, "progress", "Table downloaded.", task_ids=[3], task_status="reported_complete"),
+        node(5, "intermediate_conclusion", "Region A requires annual renewal.", task_ids=[1]),
+        node(6, "constraint", "Exclude draft bills."),
+        node(7, "tool_action", "The assistant is using web_fetch."),
+    ], "relations": [], "task_state": {"version": 1}}
     before = copy.deepcopy(value)
     state = build_task_state(value)
-    assert {n["id"] for n in state["nodes"]} == {"T0", "T1"}
-    assert state["unassigned_plan_ids"] == [7, 8]
+    by_id = {t["id"]: t for t in state["nodes"]}
+    assert set(by_id) == {"T0", "T1", "T2", "T3"}
+    assert by_id["T1"]["parent_ids"] == ["T0"]
+    assert by_id["T2"]["parent_ids"] == ["T1"]
+    assert by_id["T3"]["parent_ids"] == ["T2"] and by_id["T3"]["status"] == "reported_complete"
+    assert by_id["T1"]["conclusion_ids"] == [5]
+    text, _, _, tasks = render_task_state(value, None)
+    assert set(tasks) == {"T0", "T1", "T2", "T3"}
+    assert "next_action" not in text and "subgoal" not in text and "intermediate_conclusion" not in text
     assert value == before
-    assert all(link["from_id"] not in {"T4", "T7", "T8"} for link in state["relations"])
 
 
-def test_latest_explicit_plan_is_rendered_under_task_with_budget():
-    value = snapshot()
-    value["nodes"].append(node(7, "plan", "Use the regulator's registry instead.", task_ids=[1]))
-    value["task_state"] = build_task_state(value)
-    text, ids, _, tasks = render_task_state(value, None)
-    assert value["task_state"]["nodes"][1]["plan_ids"] == [4, 7]
-    assert "- [B7] (for [T1]) Use the regulator's registry instead." in text
-    assert 7 in ids and "T7" not in tasks and "[B4]" not in text  # older intention retired
-    value["nodes"][-1]["belief"] = "Oversized plan. " * 1000
-    text, ids, _, tasks = render_task_state(value, 1800)
-    assert len(text) <= 1800 and "T1" in tasks and 7 not in ids
-    assert "latest update [B6]" in text
-
-
-def test_task_coverage_precedes_optional_detail_and_evidence_precedes_plan():
+def test_task_coverage_precedes_optional_detail_under_budget():
     value = snapshot()
     for i in range(10, 14):
         value["nodes"].append(node(i, "task", f"Review the explicitly requested program {i}.", role="user"))
-    value["nodes"][4]["belief"] = "A long recorded plan. " * 80
+    value["nodes"][3]["belief"] = "A long recorded conclusion synthesis. " * 80
     value["task_state"] = build_task_state(value)
     before = copy.deepcopy(value)
     text, ids, edges, tasks = render_task_state(value, 1800)
-    assert set(tasks) == {"T0", "T1", "T10", "T11", "T12", "T13"}
-    assert 3 in ids  # A shorter finding still fits after the oversized plan is skipped.
-    assert 4 not in ids  # Whole items only: an oversized plan cannot displace tasks.
+    assert set(tasks) == {"T0", "T1", "T4", "T10", "T11", "T12", "T13"}
+    assert 3 not in ids  # Whole items only: an oversized finding cannot displace tasks.
     assert edges == [] and len(text) <= 1800
     assert value == before
 
 
-def test_plan_only_history_does_not_create_tasks_or_injected_task_state():
-    value = {"nodes": [node(0, "plan"), node(1, "next_action")], "relations": []}
-    value["task_state"] = build_task_state(value)
-    assert value["task_state"]["nodes"] == []
-    assert value["task_state"]["unassigned_plan_ids"] == [0, 1]
-    assert render_task_state(value, None) == ("", [], [], [])
-
-
-def test_legacy_projection_keeps_hierarchy_without_promoting_plan_completion():
-    value = {"nodes": [
-        node(0, "goal"), node(1, "subgoal", task_ids=[0]),
-        node(2, "plan", task_ids=[1]), node(3, "next_action", task_ids=[2]),
-        node(4, "progress", task_ids=[3], task_status="reported_complete"),
-        node(5, "plan", task_ids=[6]), node(6, "next_action", task_ids=[5]),
-    ], "relations": [], "task_state": {"version": 1, "nodes": [{"id": "T3", "kind": "next_action"}]}}
-    before = copy.deepcopy(value)
-    state = build_task_state(value)
-    task = state["nodes"][1]
-    assert task["parent_ids"] == ["T0"] and task["plan_ids"] == [2, 3]
-    assert task["status"] == "open" and task["status_source_id"] is None
-    assert state["unassigned_progress_ids"] == [4]
-    assert state["unassigned_plan_ids"] == [5, 6]
-    text, _, _, tasks = render_task_state(value, None)
-    assert set(tasks) == {"T0", "T1"} and "- [B3] (for [T1])" in text
-    assert "next_action" not in text and "subgoal" not in text
-    assert value == before
-
-
-def test_history_prioritizes_tasks_not_recent_plans_and_normalizes_labels():
+def test_history_prioritizes_task_anchors_and_normalizes_legacy_labels():
     values = [node(0, "goal"), node(1, "subgoal", task_ids=[0])]
-    values += [node(i, "next_action", task_ids=[1]) for i in range(2, 42)]
+    values += [node(i, "intermediate_conclusion", task_ids=[1]) for i in range(2, 42)]
     before = copy.deepcopy(values)
-    history = json.loads(task_history(values[-2:], values, 12000))
-    assert [row["id"] for row in history] == [0, 1, 40, 41]
-    assert [row["task_role"] for row in history] == ["task", "task", "plan", "plan"]
+    hist = json.loads(task_history(values[-2:], values, 12000))
+    assert [row["id"] for row in hist] == [0, 1, 40, 41]
+    assert [row["task_role"] for row in hist] == ["task", "task", "conclusion", "conclusion"]
     assert values == before
 
 
-def test_new_extraction_can_reference_shown_tasks_but_never_plans(monkeypatch):
+def test_new_extraction_can_reference_shown_tasks_but_never_non_anchors(monkeypatch):
     calls = []
     def respond(client, model, prompt, **kwargs):
         calls.append(prompt)
@@ -528,24 +517,18 @@ def test_new_extraction_can_reference_shown_tasks_but_never_plans(monkeypatch):
             "entities": [], "supporting_sentence_indices": [0], "task_role": "progress",
             "task_ids": [0, 1, 2], "task_status": "blocked"}]})
     monkeypatch.setattr(extract.llm, "call_model", respond)
-    shown = json.dumps([node(0, "goal"), node(1, "plan", task_ids=[0]), node(2, "next_action", task_ids=[0])])
+    shown = json.dumps([node(0, "goal"), node(1, "evidence", task_ids=[0]), node(2, "conclusion", task_ids=[0])])
     out = extract.extract_nodes(None, "fixture", role="assistant", mode="sentence",
         sentences=["The work is blocked."], graph_nodes_str=shown, task_state_enabled=True)
     assert len(calls) == 1
     assert out["nodes"][0]["task_ids"] == [0]
     assert out["nodes"][0]["task_rejected_ids"] == [1, 2]
     assert "Only task creates a task record." in EXTRACTION_GUIDANCE
-    assert "Never reference\na plan as a task." in EXTRACTION_GUIDANCE
     assert "goal/subgoal/plan/next_action" not in EXTRACTION_GUIDANCE
 
 
 def test_long_horizon_filtering_retires_stale_gaps_clusters_blocks_and_drops_process_chatter():
     nodes = [
-        # Repeated constraints on the same excluded paper collapse to the latest complete one.
-        node(5, "constraint", "The assistant must avoid using the excluded Azra Zaimovic 2021 review.",
-             source={"turn_id": 2}),
-        node(25, "constraint", "The assistant must not cite or view the excluded Azra Zaimovic et al. 2021 article.",
-             source={"turn_id": 8}),
         # 10 open gaps across turns: old gap B10 (>8 behind) falls outside active closable horizon;
         # gap B21 is answered by later substantive finding B40; current gap B29 survives.
         *[node(10 + k, "evidence", f"The assistant still needs archival registry metrics for regionR{k}.",
@@ -573,21 +556,21 @@ def test_long_horizon_filtering_retires_stale_gaps_clusters_blocks_and_drops_pro
         node(55, "evidence",
              "The assistant reports that Nepal SSF covers 662,201 formal workers and excludes 85% informal labor.",
              entities=["Nepal", "SSF"], source={"turn_id": 20}),
-        node(56, "intermediate_conclusion",
+        node(56, "conclusion",
              "Informal labor exclusion exceeds 80% across all four South Asian contributory schemes.",
              source={"turn_id": 20}),
-        # Similar blocked web_search calls cluster into one line with (+2 similar).
-        node(60, "tool_action", 'The assistant is using web_search to search for "Pakistan Zakat exclusion ultra-poor 2021".',
+        # Similar blocked web_search calls (task_role="other", rule_tool_call) cluster into one line with (+2 similar).
+        node(60, "other", 'The assistant is using web_search to search for "Pakistan Zakat exclusion ultra-poor 2021".',
              extraction_method="rule_tool_call", tool_call_id="c1", tool_name="web_search", source={"turn_id": 4}),
         node(61, "evidence", "[BLOCKED] source is unavailable for this task",
              role="tool", extraction_method="rule_tool_result", tool_call_id="c1", tool_name="web_search",
              source={"turn_id": 5}),
-        node(62, "tool_action", 'The assistant is using web_search to search for "Pakistan Zakat program ultra-poor exclusion errors".',
+        node(62, "other", 'The assistant is using web_search to search for "Pakistan Zakat program ultra-poor exclusion errors".',
              extraction_method="rule_tool_call", tool_call_id="c2", tool_name="web_search", source={"turn_id": 6}),
         node(63, "evidence", "[BLOCKED] source is unavailable for this task",
              role="tool", extraction_method="rule_tool_result", tool_call_id="c2", tool_name="web_search",
              source={"turn_id": 7}),
-        node(64, "tool_action", 'The assistant is using web_search to search for "Pakistan Zakat social protection ultra-poor exclusion 2023".',
+        node(64, "other", 'The assistant is using web_search to search for "Pakistan Zakat social protection ultra-poor exclusion 2023".',
              extraction_method="rule_tool_call", tool_call_id="c3", tool_name="web_search", source={"turn_id": 9}),
         node(65, "evidence", "[BLOCKED] source is unavailable for this task",
              role="tool", extraction_method="rule_tool_result", tool_call_id="c3", tool_name="web_search",
@@ -597,10 +580,9 @@ def test_long_horizon_filtering_retires_stale_gaps_clusters_blocks_and_drops_pro
     graph["task_state"] = build_task_state(graph)
     text, ids, _, _ = render_task_state(graph, None)
 
-    assert 25 in ids and 5 not in ids  # duplicate constraint collapsed
     assert 40 in ids and 35 not in ids and 36 not in ids  # process chatter excluded, earlier synthesis kept
     assert 52 not in ids and 55 not in ids  # recent 3-turn window evidence omitted (shown in <belief_graph>)
-    assert 56 in ids  # intermediate conclusions remain globally visible even in recent turns
+    assert 56 in ids  # conclusions remain globally visible even in recent turns
     assert 10 not in ids  # stale gap outside 8-gap closable horizon retired
     assert 21 not in ids and 28 not in ids  # gaps covered by later findings (including recent B52) retired
     assert 29 in ids  # unresolved current gap kept

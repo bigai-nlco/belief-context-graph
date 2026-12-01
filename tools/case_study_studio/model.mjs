@@ -575,7 +575,7 @@ export function trajectoryLayout(model) {
 }
 
 const setIndexCache=new WeakMap();
-export const memberLabels=Object.freeze({anchor:'任务定义',evidence:'证据',conclusion:'中间结论',plan:'计划',progress:'进度记录',other:'其他引用'});
+export const memberLabels=Object.freeze({anchor:'任务定义',evidence:'证据',conclusion:'结论',decision:'决策',plan:'计划',progress:'进度记录',other:'其他引用'});
 const byAtlasId=(a,b)=>timelineIds.compare(a.id,b.id);
 
 // Sets are an index on saved workflow relations, never on factual BCG adjacency.
@@ -606,12 +606,12 @@ export function taskSetIndex(model){
     g.rows=[...g.members.values()].sort(byAtlasId);
     // Old snapshots can lack a belief's semantic role. Only use the task's
     // recorded role lists to label an already-linked member, not to add a link.
-    const roleLists=['evidence_ids','intermediate_conclusion_ids','plan_ids','update_ids'].map(key=>new Set(arr(g.node.raw[key]).map(i=>'B'+i)));
+    const roleLists=['evidence_ids','conclusion_ids','intermediate_conclusion_ids','plan_ids','update_ids'].map(key=>new Set(arr(g.node.raw[key]).map(i=>'B'+i)));
     for(const m of g.rows){
       const role=m.node.raw?.task_role,types=new Set(m.edges.map(e=>e.type));
-      m.bucket=types.has('described_by')?'anchor':types.has('updated_by')||role==='progress'||roleLists[3].has(m.id)?'progress':
-        role==='evidence'||roleLists[0].has(m.id)?'evidence':role==='intermediate_conclusion'||roleLists[1].has(m.id)?'conclusion':
-        role==='plan'||role==='next_action'||roleLists[2].has(m.id)?'plan':'other';
+      m.bucket=types.has('described_by')?'anchor':types.has('updated_by')||role==='progress'||roleLists[4].has(m.id)?'progress':
+        role==='evidence'||roleLists[0].has(m.id)?'evidence':role==='conclusion'||role==='intermediate_conclusion'||roleLists[1].has(m.id)||roleLists[2].has(m.id)?'conclusion':
+        role==='decision'?'decision':role==='plan'||role==='next_action'||roleLists[3].has(m.id)?'plan':'other';
       if(!g.buckets.has(m.bucket))g.buckets.set(m.bucket,[]);
       g.buckets.get(m.bucket).push(m);
       if(owners.get(m.id).size>1)g.shared.push(m);

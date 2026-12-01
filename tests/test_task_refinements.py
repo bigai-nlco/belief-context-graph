@@ -108,7 +108,7 @@ def test_identical_unlinked_outcome_is_not_a_second_root_but_an_independent_task
     assert not links and child["task_role"] == "task" and len(state["nodes"]) == 2
 
 
-@pytest.mark.parametrize("history", ["[]", "not JSON", '[{"id":2,"task_role":"plan"}]'])
+@pytest.mark.parametrize("history", ["[]", "not JSON", '[{"id":2,"task_role":"evidence"}]'])
 def test_initial_or_unaddressable_history_needs_no_parent_proof_prompt(history):
     prompt = build_node_extraction_prompt("user", graph_nodes=history, task_state_enabled=True)
     assert "Task-state annotations" in prompt and "task_refinements" not in prompt
