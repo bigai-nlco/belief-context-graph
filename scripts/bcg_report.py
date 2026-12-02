@@ -1003,7 +1003,7 @@ THINKING_BLOCK = re.compile(r"<thinking>\s*(.*?)\s*</thinking>", re.S)
 # Do not mistake numbered search hits within one result node for new nodes.
 SHOWN_LINE = re.compile(r"^(?P<indent>\s*)(?P<bullet>- )?\[B(?P<id>\d+)\] (?P<body>.*)$")
 CONFIDENCE_VALUE = re.compile(r"^confidence (\d*\.?\d+)$", re.I)
-V1_STEP = re.compile(r"^Step t-\d+\s*$")
+V1_STEP = re.compile(r"^Step (?:t-)?\d+\s*$")
 V1_HEADER = re.compile(r"^\s*(Thought|Findings|Context):\s*$")
 # Metadata follows the opening line: (low confidence; depends_on [B27]: ...).
 # Inspect only the first item, since relation notes can themselves contain ().

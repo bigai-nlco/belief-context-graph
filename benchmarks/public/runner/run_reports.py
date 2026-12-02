@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
@@ -19,6 +20,8 @@ import signal
 import sys
 import time
 from collections import Counter
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -31,6 +34,7 @@ from benchmarks.public.reports.prepare import prepare
 from benchmarks.public.reports.report_scoring import ReportScoringContext, score_report_task
 from benchmarks.public.reports.runtime import ReportPolicy, report_policy
 from benchmarks.public.reports.selection import parse_task_ids, select_tasks
+from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES, GRAPH_MODES, REACT_MODES
 
 _ROOT = Path(__file__).resolve().parents[3]
 _PIPELINES = ("stateful-react-agent", "agent_team", "clm")
@@ -47,10 +51,13 @@ def canonicalize(name: str) -> str:
 
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_tasks(args: argparse.Namespace) -> list[BenchmarkTask]:
@@ -118,6 +125,9 @@ def _sum_usage(items: list[dict[str, int | None]]) -> dict[str, int | None]:
 def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
     # Only JSONL llm events, never the duplicate JSON trajectory envelope.
     agent_calls: list[dict[str, int | None]] = []
+    summary_calls: list[dict[str, int | None]] = []
+    quest_calls: list[dict[str, int | None]] = []
+    quest_updates = 0
     fallback_count = 0
     for path in (trial / "agent").rglob("*.jsonl"):
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -127,6 +137,11 @@ def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
                 continue  # abrupt worker termination can leave a partial last line
             if event.get("t") == "llm":
                 agent_calls.append(_token_usage(event.get("usage") or {}))
+            elif event.get("t") == "benchmark_summary":
+                summary_calls.append(_token_usage(event.get("usage") or {}))
+            elif event.get("t") == "quest_condenser":
+                quest_calls.append(_token_usage(event.get("usage") or {}))
+                quest_updates += event.get("status") == "applied"
             if path.name == "requests.jsonl" and event.get("fallback"):
                 fallback_count += 1
     graphs = []
@@ -150,13 +165,26 @@ def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
         _token_usage(g["usage"].get("llm_totals", g["usage"].get("totals", g["usage"])))
         for g in graphs
     ])
-    if mode in {"default", "clm"} and not graphs:
-        # No construction is performed in Default; this is known zero, not
+    if mode in (*GRAPH_FREE_REACT_MODES, "clm") and not graphs:
+        # No construction is performed in these modes; this is known zero, not
         # missing provider usage. Never hide unexpected Graph records.
         graph_usage = {key: 0 for key in ("input_tokens", "output_tokens", "total_tokens")}
-    agent_usage = _sum_usage(agent_calls)
+    agent_usage = _sum_usage([*agent_calls, *summary_calls, *quest_calls])
+    auxiliary = {}
+    if mode == "benchmark_default" or summary_calls:
+        auxiliary = {
+            "compaction_summary_calls": len(summary_calls),
+            "compaction_summary_usage": (
+                _sum_usage(summary_calls) if summary_calls else dict.fromkeys(agent_usage, 0)
+            ),
+        }
+    if mode == "quest" or quest_calls:
+        auxiliary.update(quest_condenser_calls=len(quest_calls), quest_state_updates=quest_updates,
+                         quest_condenser_usage=_sum_usage(quest_calls) if quest_calls else dict.fromkeys(agent_usage, 0),
+                         research_agent_usage=_sum_usage(agent_calls))
     return {
         "agent_model_calls": len(agent_calls),
+        **auxiliary,
         "agent": agent_usage,
         "graph": graph_usage,
         "combined": _sum_usage([agent_usage, graph_usage]),
@@ -312,6 +340,15 @@ def _worker(output: Path, task_id: str) -> None:
 
 
 def summarize(output: Path, task_ids: list[str]) -> dict[str, Any]:
+    # Reports and remote scores now arrive from independent processes. Serialize
+    # the read + publish, not just the rename, so an older snapshot cannot win.
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / ".summary.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _summarize(output, task_ids)
+
+
+def _summarize(output: Path, task_ids: list[str]) -> dict[str, Any]:
     results = []
     by_id: dict[str, dict[str, Any]] = {}
     for task_id in task_ids:
@@ -330,7 +367,10 @@ def summarize(output: Path, task_ids: list[str]) -> dict[str, Any]:
             metrics[key] = sum(values) / len(values)
     sums = {}
     means = {}
-    for kind in ("agent", "graph", "combined"):
+    kinds = ["agent", "graph", "combined"]
+    if any("quest_condenser_usage" in r.get("usage", {}) for r in results):
+        kinds += ["research_agent_usage", "quest_condenser_usage"]
+    for kind in kinds:
         totals = _sum_usage([r.get("usage", {}).get(kind, _token_usage({})) for r in results])
         sums[kind] = totals
         means[kind] = {
@@ -444,13 +484,73 @@ def _update_result(trial: Path, **fields: Any) -> None:
     write_json(path, record)
 
 
+_JUDGE_POLL_SECONDS = 0.5
+
+
+@asynccontextmanager
+async def _judge_writer(output: Path) -> AsyncIterator[None]:
+    # A live follower, a legacy batch's final judge, and a manual retry may
+    # target the same directory. Recheck persisted scores after taking the lock.
+    directory = output / "judge"
+    directory.mkdir(exist_ok=True)
+    with (directory / ".writer.lock").open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(_JUDGE_POLL_SECONDS)
+        yield
+
+
+async def _await_publication(path: Path, producer_done: Callable[[], bool] | None) -> bool:
+    while not path.is_file():
+        if producer_done is None or producer_done():
+            return path.is_file()  # Producer may have published while we checked its lifetime.
+        await asyncio.sleep(_JUDGE_POLL_SECONDS)
+    return True
+
+
+def _report_disposition(trial: Path, force: bool) -> tuple[str, str]:
+    if not (trial / "result.json").is_file():
+        return "awaiting_run", ""
+    record = json.loads((trial / "result.json").read_text())
+    if record.get("status") != "completed":
+        return "not_judged", f"agent status {record.get('status')}"
+    report = trial / "report.md"
+    if not report.is_file() or not report.read_text(encoding="utf-8", errors="ignore").strip():
+        return "not_judged", "empty report"
+    if record.get("scoring_status") == _RUBRIC_SCORED and not force:
+        return "already_scored", ""
+    return "to_judge", ""
+
+
 async def judge_run(
-    args: argparse.Namespace, *, client_factory: Any = None
+    args: argparse.Namespace, *, client_factory: Any = None, producer_done: Callable[[], bool] | None = None,
 ) -> dict[str, Any] | None:
-    """Grade a finished DRB2 run's saved reports; never reruns or touches the Agent."""
+    """Grade committed results, optionally following a live producer, never running the Agent."""
     output = args.out.resolve()
-    if not (output / "run.json").is_file():
+    producer_pid = getattr(args, "follow_pid", None)
+    if producer_pid is not None:
+        if producer_pid <= 0:
+            raise ValueError("--follow-pid must be a positive report-generator PID")
+
+        def producer_exited() -> bool:
+            try:
+                os.kill(producer_pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        producer_done = producer_exited
+    if not await _await_publication(output / "run.json", None if args.dry_run else producer_done):
         raise ValueError(f"{output} has no run.json; pass the --out of a `run`.")
+    async with nullcontext() if args.dry_run else _judge_writer(output):
+        return await _judge_saved(args, output, client_factory, producer_done)
+
+
+async def _judge_saved(args: argparse.Namespace, output: Path, client_factory: Any,
+                       producer_done: Callable[[], bool] | None) -> dict[str, Any] | None:
     config = json.loads((output / "run.json").read_text())
     if config.get("benchmark") != drb2.NAME:
         raise ValueError("LLM judging is implemented only for DeepResearch Bench II (drb2).")
@@ -479,35 +579,15 @@ async def judge_run(
         selected = [task.task_id for task in chosen]
 
     judge_config = drb2_judge.JudgeConfig.from_env()
-    to_judge: list[str] = []
-    not_judged: dict[str, str] = {}
-    already: list[str] = []
-    awaiting_run: list[str] = []
-    for task_id in selected:
-        trial = output / "trials" / task_id
-        if not (trial / "result.json").is_file():
-            awaiting_run.append(task_id)
-            continue
-        record = json.loads((trial / "result.json").read_text())
-        report = trial / "report.md"
-        if record.get("status") != "completed":
-            not_judged[task_id] = f"agent status {record.get('status')}"
-        elif not report.is_file() or not report.read_text(encoding="utf-8", errors="ignore").strip():
-            not_judged[task_id] = "empty report"
-        elif record.get("scoring_status") == _RUBRIC_SCORED and not args.force:
-            already.append(task_id)
-        else:
-            to_judge.append(task_id)
-    plan = {
-        "out": str(output),
-        "data": str(source),
-        "judge": judge_config.public(),
-        "to_judge": to_judge,
-        "already_scored": already,
-        "not_judged": not_judged,
-        "awaiting_run": awaiting_run,
-    }
     if args.dry_run:
+        plan = {"out": str(output), "data": str(source), "judge": judge_config.public(),
+                "to_judge": [], "already_scored": [], "not_judged": {}, "awaiting_run": []}
+        for task_id in selected:
+            kind, reason = _report_disposition(output / "trials" / task_id, args.force)
+            if kind == "not_judged":
+                plan[kind][task_id] = reason
+            else:
+                plan[kind].append(task_id)
         print(json.dumps(plan, ensure_ascii=False, indent=2))
         return None
 
@@ -518,96 +598,118 @@ async def judge_run(
     judge_logger = logging.getLogger(drb2_judge.__name__)
     judge_logger.addHandler(handler)
     judge_logger.setLevel(logging.INFO)
+    async def connect() -> Any:
+        client = (client_factory or drb2_judge.OpenAIChatClient)(judge_config)
+        try:
+            await client.probe()
+        except Exception as exc:
+            raise RuntimeError(
+                f"judge model {judge_config.model!r} is not usable: "
+                f"{type(exc).__name__}: {str(exc)[:300]}"
+            ) from exc
+        return client
+
+    semaphore = asyncio.Semaphore(args.workers)
+    connection: asyncio.Task[Any] | None = None
+
+    async def grade_when_published(task_id: str) -> None:
+        nonlocal connection
+        trial = output / "trials" / task_id
+        # report.md can already exist while generation/diagnostics are incomplete.
+        # Waiting tasks never claim a Judge worker or a local inference slot.
+        if not await _await_publication(trial / "result.json", producer_done):
+            return
+        kind, reason = _report_disposition(trial, args.force)
+        if kind == "not_judged":
+            _update_result(trial, official_score=None, scoring_status=_RUBRIC_NOT_JUDGED,
+                           rubric_scores=None, judge={"reason": reason})
+        elif kind == "to_judge":
+            async with semaphore, _report_permit():
+                if connection is None:
+                    connection = asyncio.create_task(connect())
+                client = await connection
+                print(f"Judging idx={task_id} with {judge_config.model} "
+                      f"(reasoning_effort={judge_config.reasoning_effort})", flush=True)
+                await _grade_report(task_id, trial, contents.get(int(task_id)), client, judge_config)
+        else:
+            return
+        if producer_done is not None:
+            summarize(output, task_ids)
+
+    jobs = [asyncio.create_task(grade_when_published(task_id)) for task_id in selected]
     try:
-        for task_id, reason in not_judged.items():
-            _update_result(
-                output / "trials" / task_id,
-                official_score=None,
-                scoring_status=_RUBRIC_NOT_JUDGED,
-                rubric_scores=None,
-                judge={"reason": reason},
-            )
-        if to_judge:
-            client = (client_factory or drb2_judge.OpenAIChatClient)(judge_config)
-            try:
-                await client.probe()
-            except Exception as exc:
-                raise RuntimeError(
-                    f"judge model {judge_config.model!r} is not usable: "
-                    f"{type(exc).__name__}: {str(exc)[:300]}"
-                ) from exc
-            print(
-                f"Judging {len(to_judge)} report(s) with {judge_config.model} "
-                f"(reasoning_effort={judge_config.reasoning_effort}); log: {log_path}",
-                flush=True,
-            )
-            semaphore = asyncio.Semaphore(args.workers)
-            done = 0
-
-            async def grade(task_id: str) -> None:
-                nonlocal done
-                async with semaphore:
-                    trial = output / "trials" / task_id
-                    report = (trial / "report.md").read_text(encoding="utf-8", errors="ignore")
-                    attempt_record = Path("judge/attempts") / (
-                        datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + f"-{uuid4().hex}.jsonl"
-                    )
-                    started = time.monotonic()
-                    try:
-                        result = await drb2_judge.judge_report(
-                            contents.get(int(task_id)), report, client, judge_config,
-                            label=f"idx={task_id}", attempts_path=trial / attempt_record,
-                        )
-                    except Exception as exc:  # A transport bug must not lose other tasks.
-                        result = {"error": f"{type(exc).__name__}: {exc}"}
-                    error = result.get("error")
-                    scores = None if error else drb2_judge.compute_dimension_averages(result)
-                    write_json(
-                        trial / _JUDGE_RECORD,
-                        {
-                            "benchmark": drb2.NAME,
-                            "task_id": task_id,
-                            "idx": int(task_id),
-                            "status": "judge_error" if error else "scored",
-                            "error": error,
-                            "scores": scores,
-                            "judge": judge_config.public(),
-                            "duration_seconds": round(time.monotonic() - started, 3),
-                            "judged_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                            "attempts": str(attempt_record),
-                            "result": result,
-                        },
-                    )
-                    public = judge_config.public()
-                    _update_result(
-                        trial,
-                        official_score=None if scores is None else scores["total"],
-                        scoring_status=_RUBRIC_ERROR if error else _RUBRIC_SCORED,
-                        rubric_scores=scores,
-                        judge={
-                            key: public[key]
-                            for key in (
-                                "model",
-                                "model_overridden",
-                                "upstream_model",
-                                "reasoning_effort",
-                                "upstream_commit",
-                            )
-                        }
-                        | {"record": str(_JUDGE_RECORD), "error": error},
-                    )
-                    done += 1
-                    outcome = f"error: {error}" if scores is None else f"total={scores['total']}"
-                    print(f"[{done}/{len(to_judge)}] idx={task_id} {outcome}", flush=True)
-
-            await asyncio.gather(*(grade(task_id) for task_id in to_judge))
+        await asyncio.gather(*jobs)
     finally:
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
         judge_logger.removeHandler(handler)
         handler.close()
 
-    # Upstream run_evaluation.py output format, for aggregate_scores.py cross-checks.
+    export_judge_results(output, config)
+    summary = summarize(output, task_ids)
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
+async def _grade_report(task_id: str, trial: Path, rubric: dict | None, client: Any,
+                        judge_config: drb2_judge.JudgeConfig) -> None:
+    report = (trial / "report.md").read_text(encoding="utf-8", errors="ignore")
+    attempt_record = Path("judge/attempts") / (
+        datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + f"-{uuid4().hex}.jsonl"
+    )
+    started = time.monotonic()
+    try:
+        result = await drb2_judge.judge_report(
+            rubric, report, client, judge_config,
+            label=f"idx={task_id}", attempts_path=trial / attempt_record,
+        )
+    except Exception as exc:  # A transport bug must not lose other tasks.
+        result = {"error": f"{type(exc).__name__}: {exc}"}
+    error = result.get("error")
+    scores = None if error else drb2_judge.compute_dimension_averages(result)
+    write_json(
+        trial / _JUDGE_RECORD,
+        {
+            "benchmark": drb2.NAME,
+            "task_id": task_id,
+            "idx": int(task_id),
+            "status": "judge_error" if error else "scored",
+            "error": error,
+            "scores": scores,
+            "judge": judge_config.public(),
+            "duration_seconds": round(time.monotonic() - started, 3),
+            "judged_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "attempts": str(attempt_record),
+            "result": result,
+        },
+    )
+    public = judge_config.public()
+    _update_result(
+        trial,
+        official_score=None if scores is None else scores["total"],
+        scoring_status=_RUBRIC_ERROR if error else _RUBRIC_SCORED,
+        rubric_scores=scores,
+        judge={
+            key: public[key]
+            for key in (
+                "model",
+                "model_overridden",
+                "upstream_model",
+                "reasoning_effort",
+                "upstream_commit",
+            )
+        }
+        | {"record": str(_JUDGE_RECORD), "error": error},
+    )
+    outcome = f"error: {error}" if scores is None else f"total={scores['total']}"
+    print(f"Graded idx={task_id} {outcome}", flush=True)
+
+
+def export_judge_results(output: Path, config: dict[str, Any]) -> None:
+    """Rebuild the upstream-format export from the currently published task scores."""
     lines = []
-    for task_id in task_ids:
+    for task_id in config["task_ids"]:
         path = output / "trials" / task_id / _JUDGE_RECORD
         if path.is_file() and (record := json.loads(path.read_text()))["status"] == "scored":
             lines.append(
@@ -617,10 +719,16 @@ async def judge_run(
                 )
             )
     export = output / "judge" / "drb2_result.jsonl"
+    export.parent.mkdir(parents=True, exist_ok=True)
     export.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
-    summary = summarize(output, task_ids)
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return summary
+
+
+def _report_permit() -> AbstractAsyncContextManager[tuple[int, ...]]:
+    if "BCG_STUDIO_TASK_SLOT_DB" in os.environ:
+        from tools.case_study_studio.task_slots import task_permit
+
+        return task_permit()
+    return nullcontext(())  # Standalone CLI and remote Studio grading do not use report slots.
 
 
 async def run_worker(
@@ -629,7 +737,7 @@ async def run_worker(
     trial = output / "trials" / task_id
     if (trial / "result.json").exists():
         return  # completed/error attempts are all terminal; no silent selective reruns
-    async with sem:
+    async with sem, _report_permit() as slot_fds:
         if trial.exists() and any(trial.iterdir()):
             raise ValueError(
                 f"Interrupted trial {task_id} has artifacts. Use a new output directory; do not mix attempts."
@@ -650,6 +758,7 @@ async def run_worker(
                 stdout=log,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
+                **({"pass_fds": slot_fds} if slot_fds else {}),
             )
             failure = "worker_error"
             try:
@@ -717,6 +826,10 @@ def build_config(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> dict[s
     from workflows.stateful_react_agent.profile import resolve_context_mode
 
     resolved = resolve_profile(args.pipeline, args.profile)
+    if getattr(args, "context_mode", None):
+        if args.pipeline != "stateful-react-agent":
+            raise ValueError("--context-mode requires --pipeline stateful-react-agent")
+        resolved = {**resolved, "agent": {**resolved.get("agent", {}), "context_mode": args.context_mode}}
     agent = resolved.get("agent") or {}
     mode = "clm" if args.pipeline == "clm" else resolve_context_mode(agent)
     if mode != "bcg" and args.pipeline not in {"stateful-react-agent", "clm"}:
@@ -740,14 +853,18 @@ def build_config(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> dict[s
         agent = {**agent, "bcg": {**(agent.get("bcg") or {}), "compaction_task_state_hops": hops}}
         resolved = {**resolved, "agent": agent}
     settings_factory = BCGSettings.from_react_agent if args.pipeline == "stateful-react-agent" else BCGSettings.from_agent
-    settings = settings_factory(agent) if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None
+    settings = settings_factory(agent) if mode in GRAPH_MODES else None
     clm_config = {}
     if mode == "clm":
-        from benchmarks.public.reports.clm import provenance, settings as clm_settings
+        from benchmarks.public.reports.clm import provenance
+        from benchmarks.public.reports.clm import settings as clm_settings
 
         if args.benchmark != drb2.NAME:
             raise ValueError("CLM currently supports DeepResearch Bench II (drb2)")
         clm_config = {"clm_runtime": provenance(), "clm_settings": clm_settings(resolved, args.max_turns)}
+        if resolved["llm"].get("protocol") == "responses":
+            from benchmarks.public.reports.clm.responses import REPLAY_POLICY
+            clm_config["clm_response_replay"] = REPLAY_POLICY
     profile = Path(args.profile)
     # Only non-secret model identifiers are persisted; never keys or full env.
     model = (resolved.get("llm") or {}).get("model", "")
@@ -759,6 +876,7 @@ def build_config(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> dict[s
     }
     return {
         **clm_config,
+        **(quest_manifest(resolved) if mode == "quest" else {}),
         **({"compaction_turns": settings.compaction_turns,
             "compaction_task_state_filter": settings.compaction_task_state_filter,
             "compaction_task_state_hops": settings.compaction_task_state_hops}
@@ -814,6 +932,13 @@ def public_profile(value: Any) -> Any:
     return value
 
 
+def quest_manifest(profile: dict) -> dict:
+    from workflows.stateful_react_agent.quest import UPSTREAM, threshold_for
+
+    return {"quest": {"upstream_revision": UPSTREAM, "policy": "condenser",
+                      "threshold_tokens": threshold_for(profile), "condenser_uses_agent_profile": True}}
+
+
 def resolve_profile(pipeline: str, name: str) -> dict[str, Any]:
     import yaml
 
@@ -825,7 +950,7 @@ def resolve_profile(pipeline: str, name: str) -> dict[str, Any]:
     return loader(name, inline=inline)
 
 
-async def run(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> None:
+async def run(args: argparse.Namespace, tasks: list[BenchmarkTask], *, manifest_ready: asyncio.Event | None = None) -> None:
     config = build_config(args, tasks)
     if args.dry_run:
         print(json.dumps(config, ensure_ascii=False, indent=2))
@@ -838,6 +963,8 @@ async def run(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> None:
             raise ValueError(
                 "Output directory belongs to different settings/data/tasks. Use a new --out."
             )
+        if manifest_ready is not None:
+            manifest_ready.set()
     elif output.exists() and any(output.iterdir()):
         raise ValueError("Output directory is nonempty and has no matching run.json.")
     if all((output / "trials" / task.task_id / "result.json").exists() for task in tasks):
@@ -851,7 +978,7 @@ async def run(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> None:
         await asyncio.to_thread(try_export_batch, output, task_ids=config["task_ids"])
         print(json.dumps(summarize(output, config["task_ids"]), ensure_ascii=False, indent=2))
         return
-    if config["mode"] in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
+    if config["mode"] in GRAPH_MODES:
         # Health only: Default does not depend on any Graph service.
         import httpx
 
@@ -867,6 +994,8 @@ async def run(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> None:
             response.raise_for_status()
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "run.json", config)
+    if manifest_ready is not None:
+        manifest_ready.set()
     cases = output / "_cases"
     cases.mkdir(exist_ok=True, mode=0o700)
     for task in tasks:
@@ -883,13 +1012,28 @@ async def run_with_judge(args: argparse.Namespace, tasks: list[BenchmarkTask]) -
     """Orchestrate the existing runner and judge; do not change the scoring protocol."""
     if args.judge and args.benchmark != drb2.NAME:
         raise ValueError("--judge is supported only for DeepResearch Bench II (drb2).")
-    await run(args, tasks)
     if not args.judge or args.dry_run:
+        await run(args, tasks)
         return
-    summary = await judge_run(argparse.Namespace(
-        out=args.out, data_root=args.data_root, data_file=args.data_file,
-        task_ids=None, workers=args.judge_workers, force=False, dry_run=False,
-    ))
+    ready = asyncio.Event()
+    producer = asyncio.create_task(run(args, tasks, manifest_ready=ready))
+    producer.add_done_callback(lambda _: ready.set())  # wake up on preflight failure, too
+    grader = None
+    try:
+        await ready.wait()
+        if producer.done():
+            await producer  # Never grade an old output if this invocation failed validation.
+        grader = asyncio.create_task(judge_run(argparse.Namespace(
+            out=args.out, data_root=args.data_root, data_file=args.data_file,
+            task_ids=None, workers=args.judge_workers, force=False, dry_run=False,
+        ), producer_done=producer.done))
+        await producer  # A Judge outage does not abort the Agent's remaining reports.
+        summary = await grader
+    finally:
+        handles = [producer] if grader is None else [producer, grader]
+        for handle in handles:
+            handle.cancel()
+        await asyncio.gather(*handles, return_exceptions=True)
     if not summary or not (summary.get("rubric") or {}).get("complete"):
         raise RuntimeError(
             "Report generation finished, but LLM judging is incomplete. Reports are preserved; "
@@ -933,6 +1077,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "run":
             child.add_argument("--pipeline", choices=_PIPELINES, default="agent_team")
             child.add_argument("--profile", default="benchmark")
+            child.add_argument("--context-mode", choices=REACT_MODES, help="Override only the single-agent context policy")
             child.add_argument("--workers", type=int, default=1)
             child.add_argument(
                 "--timeout",
@@ -941,7 +1086,7 @@ def parser() -> argparse.ArgumentParser:
             )
             child.add_argument("--max-turns", type=int)
             child.add_argument("--compaction-turns", metavar="N|all",
-                               help="BCG Compaction only: keep the last N graph-compacted interactions or all of them (default: profile or 5).")
+                               help="BCG Compaction only: keep the last N graph-compacted interactions, or all that fit the model window (oldest first to be evicted; default: profile or 5).")
             child.add_argument("--compaction-task-state-filter", action="store_true", default=None,
                                help="BCG Compaction only: retain only nodes connected within k relation hops of active <task_state> items.")
             child.add_argument("--compaction-task-state-hops", type=int, default=None, metavar="HOPS",
@@ -963,7 +1108,7 @@ def parser() -> argparse.ArgumentParser:
             child.add_argument("--dry-run", action="store_true")
             child.add_argument(
                 "--judge", action="store_true",
-                help="After DRB2 reports finish, run the existing official-protocol LLM Judge.",
+                help="Grade each DRB2 report as it finishes, without blocking report generation.",
             )
             child.add_argument("--judge-workers", type=int, default=10, help="Concurrent report evaluations with --judge.")
     grader = commands.add_parser(
@@ -975,6 +1120,10 @@ def parser() -> argparse.ArgumentParser:
     grader.add_argument("--data-file", type=Path, help="DRB2 JSONL file used by the run.")
     grader.add_argument("--task-ids", help="Grade only these tasks of the run.")
     grader.add_argument("--workers", type=int, default=10, help="Concurrent reports.")
+    grader.add_argument(
+        "--follow-pid", type=int, metavar="REPORT_PID",
+        help="Watch this producer's output and grade each terminal report as soon as it is published.",
+    )
     grader.add_argument(
         "--force", action="store_true", help="Regrade reports that are already scored."
     )

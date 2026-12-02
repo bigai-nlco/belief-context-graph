@@ -71,6 +71,12 @@ def _slice(text: str, offset: int, limit: int) -> str:
 
 
 class TeamGraphMemory(BCGMemory):
+    @property
+    def uses_compaction_window(self) -> bool:
+        # Team context has its own cross-graph projection after prepare().
+        # Single-agent wire budgeting must not bypass that step.
+        return False
+
     context_guide = CONTEXT_GUIDE.replace(
         "All user inputs", "All actual user inputs (not internal agent reports)"
     )

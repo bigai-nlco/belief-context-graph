@@ -7,12 +7,13 @@ export const storedToken = () => {try {return localStorage.getItem(TOKEN_KEY) ||
 export function storeToken(token) {localStorage.setItem(TOKEN_KEY, token);}
 export function logout() {localStorage.removeItem(TOKEN_KEY);}
 export const benchmarkLabel = id => id === 'drb2' ? 'DeepResearch Bench II' : id;
-export const modelLabel = name => name === 'gpt-6-luna' ? 'GPT-6-Luna' : name;
+export const modelLabel = name => RUN_AGENT_OPTIONS.find(option=>option.value===name)?.label ?? name;
 export function contextModeLabel(mode) {
-  return {bcg:'BCG',bcg_no_retrieval:'BCG w/o Retrieval',bcg_compaction:'BCG Compaction',default:'Default',clm:'CLM'}[mode] || mode || 'BCG';
+  return {bcg:'BCG',bcg_no_retrieval:'BCG w/o Retrieval',bcg_compaction:'BCG Compaction',default:'Default',simple_default:'Simple Default',benchmark_default:'FrontierAgent (Single Agent)',quest:'QUEST',clm:'CLM'}[mode] || mode || 'BCG';
 }
+export const usesBeliefGraph = mode => ['bcg','bcg_no_retrieval','bcg_compaction'].includes(mode || 'bcg');
 export function compactionModeLabel(turns, filter=false) {
-  const base = turns === 'all' ? '全部轮次（不淘汰）' : `最近 ${turns ?? 5} 轮`;
+  const base = turns === 'all' ? '全部轮次' : `最近 ${turns ?? 5} 轮`;
   return filter ? `${base} · Task State 筛选` : base;
 }
 export function classificationModeLabel(run) {
@@ -31,15 +32,14 @@ export const RUN_MODE_OPTIONS = Object.freeze([
   Object.freeze({value:'bcg_compaction',label:'BCG Compaction',short:'Compaction'}),
   Object.freeze({value:'bcg',label:'BCG',short:'BCG'}),
   Object.freeze({value:'default',label:'Default',short:'Default'}),
+  Object.freeze({value:'simple_default',label:'Simple Default',short:'Simple Default'}),
+  Object.freeze({value:'benchmark_default',label:'FrontierAgent (Single Agent)',short:'FrontierAgent (Single Agent)'}),
+  Object.freeze({value:'quest',label:'QUEST',short:'QUEST'}),
   Object.freeze({value:'clm',label:'CLM',short:'CLM'}),
 ]);
 export function matchesRunModeOption(run, option) {
   const rawMode = run?.mode || 'bcg';
-  if (option === 'bcg_compaction') return rawMode === 'bcg_compaction';
-  if (option === 'bcg') return rawMode === 'bcg';
-  if (option === 'default') return rawMode === 'default';
-  if (option === 'clm') return rawMode === 'clm';
-  return false;
+  return RUN_MODE_OPTIONS.some(item => item.value === option) && rawMode === option;
 }
 export function runModeFilterSummary(modes=[]) {
   const chosen = RUN_MODE_OPTIONS.filter(opt => modes.includes(opt.value));
@@ -74,12 +74,14 @@ export function runStatusFilterSummary(statuses=[]) {
 export const RUN_AGENT_OPTIONS = Object.freeze([
   Object.freeze({value:'Qwen3.5-9B',label:'Qwen3.5-9B',short:'Qwen3.5-9B'}),
   Object.freeze({value:'gpt-6-luna',label:'GPT-6-Luna',short:'GPT-6-Luna'}),
+  Object.freeze({value:'gpt-6-sol',label:'GPT-6-Sol',short:'GPT-6-Sol'}),
 ]);
 export function normalizeAgentOptionValue(agent) {
   const raw = String(agent || '').trim();
   if (!raw) return '';
   const lower = raw.toLowerCase();
-  if (lower === 'gpt-6-luna' || lower === 'gpt6-luna') return 'gpt-6-luna';
+  const gpt = /^gpt-?6-(luna|sol)$/.exec(lower);
+  if (gpt) return 'gpt-6-'+gpt[1];
   if (lower === 'qwen3.5-9b' || lower === 'qwen35-9b') return 'Qwen3.5-9B';
   return raw;
 }
@@ -157,7 +159,9 @@ export function filterRunsByMode(runs, {modes=[], mode='', agents=[], agent='', 
       rawMode === 'bcg_compaction' ? '压缩 compaction' : '',
       rawMode === 'bcg_no_retrieval' ? '无检索 全图 no retrieval without retrieval' : '',
       rawMode === 'default' ? '默认 基线 baseline' : '',
-      !['default', 'clm'].includes(rawMode) ? classificationModeLabel(run) : '',
+      rawMode === 'simple_default' ? '简单 基线 baseline FrontierAgent' : '',
+      rawMode === 'benchmark_default' ? '分层压缩 摘要 基线 baseline FrontierAgent' : '',
+      usesBeliefGraph(rawMode) ? classificationModeLabel(run) : '',
       run?.graph_classification === 'decision_model' ? 'decision_model 决策分类' : '',
       run?.task_state ? '任务状态 task state' : '',
       run?.task_state_organizer ? 'tsg 编排 organizer 模型编排' : '',

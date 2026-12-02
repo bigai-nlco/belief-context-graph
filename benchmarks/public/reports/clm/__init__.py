@@ -14,6 +14,8 @@ import signal
 import subprocess
 from pathlib import Path
 
+from .responses import REPLAY_POLICY
+
 ROOT = Path(__file__).resolve().parents[4]
 
 
@@ -48,12 +50,29 @@ def provenance() -> dict:
 def settings(profile: dict, max_turns: int | None = None) -> dict:
     llm, agent = profile.get("llm", {}), profile.get("agent", {})
     options = agent.get("clm") or {}
-    budget = int(options.get("context_budget_tokens", 28672))
+    configured = options.get("context_budget_tokens", 28672)
     reserve = int(options.get("context_budget_reserve_tokens", 2048))
     output = int(llm.get("max_tokens", 8192))
+    window = int(agent.get("max_len", 65536))
+    if configured == "agent_input":
+        # BrowseComp-Plus gives CLM the input budget, then the native harness
+        # subtracts its reserve. Do not use another method's compaction trigger.
+        budget = min(int(agent.get("max_input_tokens") or window - output), window - output)
+    elif configured == "match_frontier":
+        from frontier_agent.core.runtime.loop.tiered_compact import compaction_trigger_tokens
+
+        # Legacy opt-in policy; archived profiles must still replay as recorded.
+        target = min(compaction_trigger_tokens(window), window - output - reserve)
+        input_cap = int(agent.get("max_input_tokens") or 0)
+        if input_cap > 0:
+            target = min(target, input_cap)
+        budget = target + reserve
+    else:
+        # Fixed profiles and archives without a CLM block retain their old policy.
+        budget = int(configured)
     if not 0 <= reserve < budget or budget - reserve < 4096:
         raise ValueError("CLM context budget must leave at least 4096 effective input tokens")
-    if budget + output > int(agent.get("max_len", 65536)):
+    if budget + output > window:
         raise ValueError("CLM context budget plus output cap exceeds the selected model context window")
     cap = int(max_turns or agent.get("main_max_turns", 200))
     if cap < 1:
@@ -83,6 +102,8 @@ async def run_clm(policy, profile: dict, config: dict, trial: Path) -> dict:
     if config.get("clm_settings") and effective != config["clm_settings"]:
         raise RuntimeError("CLM settings changed after the run was created")
     save(out / "manifest.json", {"settings": effective, "clm_commit": info.get("commit"),
+                                **({"clm_response_replay": REPLAY_POLICY} if profile["llm"].get("protocol") == "responses" else {}),
+                                "upstream_protocol": profile["llm"].get("protocol", "chat_completions"),
                                 "limits": {"search_calls": config["search_calls"], "fetch_calls": config["fetch_calls"]},
                                 "clm_harness_sha256": info.get("harness_sha256"),
                                 "reasoning_effort": profile.get("llm", {}).get("effort")

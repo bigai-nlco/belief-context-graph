@@ -49,8 +49,8 @@ async def test_roles_window_internal_edges_global_state_and_unchanged_format(tmp
     assert "last 3 interactions" in result[0]["content"]
     assert "user-role <belief_graph> blocks supplied by the framework" in result[0]["content"]
     assert event["system_memory"] == memory.context_guide
-    assert result[2] == event["task_state_message"]
-    assert "[T11]" in result[2]["content"]  # Initial goal outside recent window.
+    assert result[-1] == event["task_state_message"]
+    assert "[T11]" in result[-1]["content"]  # Initial goal outside recent window.
     assert event["task_state"]["scope"] == "full_graph"
     assert event["retained_indices"] == [0, 1]
     assert len(memory.acknowledged) == 22  # All ten steps + initial user + marker.
@@ -58,10 +58,11 @@ async def test_roles_window_internal_edges_global_state_and_unchanged_format(tmp
     assert event["selected_relation_ids"] == list(range(14, 19))
     assert event["selector_result"]["agent_step_numbers"] == [8, 9, 10]
     assert not backend.selections and memory._pcst_selector is None
-    assert all(set(m) == {"role", "content"} for m in result[3:])
+    graph_messages = result[2:-1]
+    assert all(set(m) == {"role", "content"} for m in graph_messages)
     blocks = event["compacted_messages"]
     edges = {e["id"]: e for e in memory.snapshot["relations"]}
-    for block, sent in zip(blocks, result[3:], strict=True):
+    for block, sent in zip(blocks, graph_messages, strict=True):
         assert block["role"] == sent["role"] == "user"
         assert sent["content"] == block["content"]
         expected, *_ = render_graph(memory.snapshot, {"node_ids": block["node_ids"], "relation_ids": []},
@@ -70,12 +71,12 @@ async def test_roles_window_internal_edges_global_state_and_unchanged_format(tmp
             relation_line(edges[rid]) + "\n" for rid in block["relation_ids"]) + "</belief_graph>"
         assert block["content"] == expected
         assert all(edges[rid]["from_id"] in block["node_ids"] for rid in block["relation_ids"])
-    text = "\n".join(m["content"] for m in result[3:])
+    text = "\n".join(m["content"] for m in graph_messages)
     for rid in event["selected_relation_ids"]:
         edge = edges[rid]
         assert edge["from_id"] in event["selected_node_ids"] and edge["to_id"] in event["selected_node_ids"]
         assert text.count(relation_line(edge)) == 1
-    assert "[B27] depends_on [B28]" in result[3]["content"]  # Cross-step edge retained.
+    assert "[B27] depends_on [B28]" in graph_messages[0]["content"]  # Cross-step edge retained.
     assert "[B25]" not in text  # Old endpoint excluded.
     assert await memory.prepare(original) == result
     assert len(backend.pushes) == 1
@@ -118,8 +119,10 @@ async def test_retention_changes_only_the_visible_step_window(tmp_path):
             steps = list(range(first, done + 1))
             blocks = event["compacted_messages"]
             assert [b["agent_step"] for b in blocks] == event["selector_result"]["agent_step_numbers"] == steps
-            assert sent[1:3] == [messages[1], event["task_state_message"]]
-            assert sent[3:] == [{"role": "user", "content": b["content"]} for b in blocks]
+            assert sent[1] == messages[1] and sent[-1] == event["task_state_message"]
+            assert sent[2:-1] == [{"role": "user", "content": b["content"]} for b in blocks]
+            for block in blocks:
+                assert f"Step {block['agent_step']}" in block["content"].splitlines()
             assert len({nid for b in blocks for nid in b["node_ids"]}) == sum(len(b["node_ids"]) for b in blocks)
             visible = set(event["selected_node_ids"])
             internal = {e["id"] for e in memories[0].snapshot["relations"]
@@ -153,7 +156,7 @@ async def test_parallel_batch_is_one_step_and_all_user_inputs_stay_in_place(tmp_
     result = await memory.prepare(messages)
     assert not memory.last_event["fallback"]
     assert [m["role"] for m in result] == ["system", *["user"] * 5]
-    assert result[1] == messages[1] and result[3] == followup
+    assert result[1:3] == [messages[1], followup]
     blocks = memory.last_event["compacted_messages"]
     assert [x["agent_step"] for x in blocks] == [2, 3]
     assert [len(x["graph_turn_ids"]) for x in blocks] == [2, 1]
@@ -231,7 +234,7 @@ async def test_selected_window_is_not_truncated_to_legacy_budget(tmp_path):
     messages[-1]["content"] = "Long external observation. " * 500
     result = await memory.prepare(messages)
     assert not memory.last_event["fallback"]
-    assert len(result[-1]["content"]) > 6600
+    assert len(result[2]["content"]) > 6600
     assert memory.last_event["selected_node_ids"] == [12, 13]
     await memory.close()
 
@@ -336,20 +339,20 @@ def test_task_state_filter_orthogonal_khop_pairing_blocking_latest_step_and_skip
 
     expected_steps = [1, 3, 4, 5, 7] if window == "all" else [3, 4, 5, 7]
     assert projected[1] == messages[1]
-    assert projected[2] == audit["task_state_message"]
-    assert projected[3:] == [{"role": "user", "content": b["content"]} for b in audit["compacted_messages"]]
+    assert projected[-1] == audit["task_state_message"]
+    assert projected[2:-1] == [{"role": "user", "content": b["content"]} for b in audit["compacted_messages"]]
     expected_nodes = {30, 31, 40, 50, 52, 70} | ({10} if window == "all" else set())
     assert [b["agent_step"] for b in audit["compacted_messages"]] == expected_steps
     assert audit["selector_result"]["agent_step_numbers"] == expected_steps
     assert set(audit["selected_node_ids"]) == expected_nodes
     assert 41 not in audit["selected_node_ids"] and 60 not in audit["selected_node_ids"]
-    # Step 2 (both modes) and Step 6 (hops=2) skipped; true Step t-n distance preserved!
+    # Skipping Steps 2 and 6 must not renumber the remaining interactions.
     blocks_by_step = {b["agent_step"]: b for b in audit["compacted_messages"]}
-    assert "Step t-5" in blocks_by_step[3]["content"]
-    assert "Step t-4" in blocks_by_step[4]["content"] and "→ BLOCKED" in blocks_by_step[4]["content"]
+    assert "Step 3" in blocks_by_step[3]["content"]
+    assert "Step 4" in blocks_by_step[4]["content"] and "→ BLOCKED" in blocks_by_step[4]["content"]
     assert "[B41]" not in blocks_by_step[4]["content"]
-    assert "Step t-3" in blocks_by_step[5]["content"] and "[B50] depends_on [B31]" in blocks_by_step[5]["content"]
-    assert "Step t-1" in blocks_by_step[7]["content"]
+    assert "Step 5" in blocks_by_step[5]["content"] and "[B50] depends_on [B31]" in blocks_by_step[5]["content"]
+    assert "Step 7" in blocks_by_step[7]["content"]
     assert blocks_by_step[3]["node_ids"] == [30, 31]
 
     # hops=3 pulls in B60 (step 6).

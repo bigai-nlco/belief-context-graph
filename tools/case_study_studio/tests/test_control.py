@@ -61,6 +61,46 @@ def request_config(**changes: object) -> dict:
             "tasks": {"drb2": ["2"]}, **changes}
 
 
+def test_context_window_selection(control, monkeypatch):
+    from benchmarks.public.reports import clm
+
+    monkeypatch.setattr(clm, "installation", lambda: {"available": True, "reason": ""})
+    monkeypatch.delenv("AGENT_COMPACTION_TRIGGER_RATIO", raising=False)
+    profiles = {p["id"]: p["context_windows"] for p in control.settings()["profiles"]}
+    assert [w["tokens"] for w in profiles["qwen35-9b"]] == [65536]
+    assert profiles["qwen35-9b"][0] == profiles["gpt6-luna"][1]
+    for key in ("gpt6-luna", "gpt6-sol"):
+        assert [(w["tokens"], w["max_input_tokens"], w["max_output_tokens"], w["clm_threshold_tokens"],
+                 w["frontier_threshold_tokens"], w["quest_threshold_tokens"]) for w in profiles[key]] == [
+            (262144, 229376, 32768, 227328, 209715, 80000),
+            (65536, 57344, 8192, 55296, 52428, 45875)]
+    user = control.register("window")["user"]
+    for preset, value in [("qwen35-9b", 262144), ("gpt6-luna", 128000), ("gpt6-luna", "65536"),
+                          ("gpt6-sol", True), ("gpt6-sol", 65536.0)]:
+        with pytest.raises(APIError, match="窗口"):
+            control.create_run(request_config(profile=preset, context_window=value), user)
+    for preset, window in [("qwen35-9b", 65536), ("gpt6-luna", 262144)]:
+        assert control.create_run(request_config(profile=preset), user)["context_window"] == window
+
+
+@pytest.mark.parametrize(("preset", "selection", "expected"), [
+    ("gpt6-luna", {}, "low"), ("gpt6-luna", {"agent_reasoning_effort": "high"}, "high"),
+    ("gpt6-sol", {}, "low"), ("gpt6-sol", {"agent_reasoning_effort": "medium"}, "medium"),
+    ("qwen35-9b", {}, "on"), ("qwen35-9b", {"agent_reasoning_effort": "off"}, "off"),
+])
+def test_agent_effort_is_validated_and_saved_at_launch(control, preset, selection, expected):
+    user = control.register("effort-operator")["user"]
+    options = {p["id"]: p for p in control.settings()["profiles"]}
+    assert options["gpt6-luna"]["effort_options"] == ["none", "low", "medium", "high"]
+    assert options["qwen35-9b"]["effort_options"] == ["on", "off"]
+    for invalid in (None, True, [], "high" if preset == "qwen35-9b" else "off"):
+        with pytest.raises(APIError, match="思考强度"):
+            control.create_run(request_config(profile=preset, agent_reasoning_effort=invalid), user)
+    run = control.create_run(request_config(profile=preset, **selection), user)
+    assert run["agent_reasoning_effort"] == expected
+    assert json.loads(control.row(run["id"])["config"])["agent_reasoning_effort"] == expected
+
+
 def test_graph_classification_selection(control: Control) -> None:
     user = control.register("ablation")["user"]
     assert control.settings()["graph_classifications"] == ["graph_model", "decision_model"]
@@ -73,8 +113,8 @@ def test_graph_classification_selection(control: Control) -> None:
             control.create_run(request_config(**changes), user)
 
 
-@pytest.mark.parametrize("agent", ["gpt6-luna", "qwen35-9b"])
-@pytest.mark.parametrize("graph, model", [("gpt6-luna", "gpt-6-luna"), ("qwen35-9b", "Qwen3.5-9B")])
+@pytest.mark.parametrize("agent", ["gpt6-luna", "gpt6-sol", "qwen35-9b"])
+@pytest.mark.parametrize("graph, model", [("gpt6-luna", "gpt-6-luna"), ("gpt6-sol", "gpt-6-sol"), ("qwen35-9b", "Qwen3.5-9B")])
 def test_graph_model_is_selected_independently(control: Control, agent: str, graph: str, model: str) -> None:
     user = control.register("model-selector")["user"]
     run = control.create_run(request_config(profile=agent, graph_profile=graph), user)
@@ -90,24 +130,49 @@ def test_graph_model_choices_default_limits_and_no_graph_mode(control: Control) 
     settings = control.settings()
     assert settings["default_graph_profile"] == "gpt6-luna"
     choices = {p["id"]: p for p in settings["graph_profiles"]}
-    assert set(choices) == {"gpt6-luna", "qwen35-9b"}
+    assert set(choices) == {"gpt6-luna", "gpt6-sol", "qwen35-9b"}
+    assert set(choices) == {p["id"] for p in settings["profiles"]} == {p["id"] for p in settings["tsg_profiles"]}
     assert choices["qwen35-9b"]["thinking"] is True
     assert choices["qwen35-9b"]["max_workers"] == 1
     agent = next(p for p in settings["profiles"] if p["id"] == "qwen35-9b")
-    assert agent["max_workers"] == 2 and agent["max_workers_without_graph"] == 1
+    assert agent["max_workers"] == 2 and agent["max_workers_by_mode"] == {"clm": 1}
     assert choices["gpt6-luna"]["reasoning_effort"] == "none"
     assert all("api_key_env" not in p and "base_url" not in p for p in choices.values())
+    assert settings["global_task_limit"] == 8
+    assert settings["task_pool_limits"] == {"local": 2, "remote": 6}
+    with pytest.raises(APIError, match="并发"):
+        control.create_run(request_config(profile="gpt6-luna", workers=7), user)
     run = control.create_run(request_config(profile="gpt6-luna", workers=6), user)
-    assert run["graph"] == "gpt-6-luna"
+    assert run["graph"] == "gpt-6-luna" and run["generation_pool"] == "remote"
     assert json.loads(control.row(run["id"])["config"])["graph_profile"] == "gpt6-luna"
     with pytest.raises(APIError, match="并发"):
         control.create_run(request_config(profile="gpt6-luna", graph_profile="qwen35-9b", workers=2), user)
     run = control.create_run(request_config(profile="gpt6-luna", graph_profile="qwen35-9b", workers=6, mode="default"), user)
-    assert run["graph"] is None
+    assert run["graph"] is None and run["generation_pool"] == "remote"
     assert "graph_profile" not in json.loads(control.row(run["id"])["config"])
     request = request_config()
     request.pop("workers")
     assert control.create_run(request, user)["workers"] == 1
+
+
+def test_explicit_local_judge_routes_whole_run_to_local_pool(control: Control, monkeypatch) -> None:
+    monkeypatch.setenv("JUDGE_BASE_URL", "http://127.0.0.1:8001/v1")
+    user = control.register("local-judge")["user"]
+    assert control.settings()["judge_uses_local_vllm"] is True
+    req = request_config(profile="gpt6-luna", mode="benchmark_default", generation_pool="remote")
+    with pytest.raises(APIError, match="1–2"):
+        control.create_run({**req, "workers": 3}, user)
+    assert control.create_run({**req, "workers": 2}, user)["generation_pool"] == "local"
+
+
+def test_full_local_queue_does_not_block_cloud_submissions(control: Control) -> None:
+    user = control.register("queues")["user"]
+    for _ in range(5):
+        control.create_run(request_config(), user)
+    with pytest.raises(APIError, match="队列已满"):
+        control.create_run(request_config(), user)
+    for _ in range(6):
+        assert control.create_run(request_config(profile="gpt6-luna"), user)["generation_pool"] == "remote"
 
 
 @pytest.mark.parametrize("mode", ["bcg", "bcg_compaction", "bcg_no_retrieval"])
@@ -122,14 +187,19 @@ def test_local_agent_remote_graph_allows_two_tasks(control: Control, mode: str) 
         control.create_run({**request, "graph_profile": "qwen35-9b"}, user)
 
 
-@pytest.mark.parametrize("mode", ["default", "clm"])
-def test_local_agent_without_graph_keeps_one_worker(control: Control, mode: str, monkeypatch) -> None:
+@pytest.mark.parametrize(("mode", "limit"), [("default", 2), ("clm", 1)])
+def test_local_agent_without_graph_worker_limits(control: Control, mode: str, limit: int, monkeypatch) -> None:
     from benchmarks.public.reports import clm
 
     monkeypatch.setattr(clm, "installation", lambda: {"available": True})
     user = control.register("no-graph")["user"]
-    with pytest.raises(APIError, match="1–1"):
-        control.create_run(request_config(mode=mode, workers=2), user)
+    request = request_config(mode=mode, graph_profile="qwen35-9b", tasks={"drb2": ["2", "5"]})
+    request.pop("workers")
+    assert control.create_run(request, user)["workers"] == 1
+    run = control.create_run({**request, "workers": limit}, user)
+    assert run["workers"] == limit and run["graph"] is None
+    with pytest.raises(APIError, match=f"1–{limit}"):
+        control.create_run({**request, "workers": limit + 1}, user)
 
 
 @pytest.mark.parametrize("graph", ["invalid", "../graph.yaml", "", None, {}, ["qwen35-9b"]])
@@ -403,7 +473,21 @@ def test_context_mode_is_validated_saved_and_displayed(control: Control) -> None
     assert result["mode"] == "bcg_no_retrieval" and result["graph"] == "gpt-6-luna"
     assert json.loads(control.row(result["id"])["config"])["mode"] == "bcg_no_retrieval"
     assert result["judge"]["enabled"]
-    assert control.settings()["context_modes"] == ["bcg", "bcg_no_retrieval", "bcg_compaction", "default", "clm"]
+    assert control.settings()["context_modes"] == ["bcg", "bcg_no_retrieval", "bcg_compaction", "default", "simple_default", "benchmark_default", "quest", "clm"]
+
+
+@pytest.mark.parametrize("mode", ["simple_default", "benchmark_default"])
+def test_frontier_baselines_have_no_graph_or_task_state(control: Control, mode: str) -> None:
+    user = control.register("simple-operator")["user"]
+    for option in ({"task_state": True}, {"task_state_organizer": True},
+                   {"graph_classification": "decision_model"}, {"compaction_task_state_filter": True}):
+        with pytest.raises(APIError):
+            control.create_run(request_config(mode=mode, **option), user)
+    run = control.create_run(request_config(mode=mode, workers=2), user)
+    saved = json.loads(control.row(run["id"])["config"])
+    assert run["mode"] == saved["mode"] == mode
+    assert run["graph"] is None and not run["task_state"] and saved["judge_reports"]
+    assert all(t["graph_input"] == t["graph_output"] == t["graph_tokens"] == 0 for t in run["tasks"])
 
 
 def test_compaction_launch_saves_window_and_forces_global_state(control: Control) -> None:
@@ -513,7 +597,7 @@ def test_obsolete_admin_file_does_not_gate_operations(control: Control) -> None:
 def test_queue_serializes_runs_and_does_not_retry_dead_job(control: Control) -> None:
     user = control.register("operator")["user"]
     for _ in range(2):
-        control.create_run(request_config(), user)
+        control.create_run(request_config(workers=2, tasks={"drb2": ["2", "5"]}), user)
     with patch("tools.case_study_studio.control.subprocess.Popen", return_value=SimpleNamespace(pid=12345)) as spawn:
         control.tick()
         assert control.row(2)["status"] == "starting"
@@ -529,6 +613,105 @@ def test_queue_serializes_runs_and_does_not_retry_dead_job(control: Control) -> 
         args = spawn.call_args.args[0]
         assert isinstance(args, list) and args[-1] == "3"
         assert spawn.call_args.kwargs.get("shell") is None
+
+
+def test_prefer_next_run_preserves_active_worker_and_remaining_fifo(control: Control) -> None:
+    user = control.register("queue-operator")["user"]
+    config = request_config(workers=2, tasks={"drb2": ["2", "5"]})
+    active, first, second, preferred = [control.create_run(config, user)["id"] for _ in range(4)]
+    with patch("tools.case_study_studio.control.subprocess.Popen", return_value=SimpleNamespace(pid=54321)) as spawn:
+        control.tick()
+        control.prefer_next_run(preferred)
+        reopened = Control(control.root, control.state)
+        with patch("tools.case_study_studio.control.alive", return_value=True):
+            reopened.tick()
+        assert spawn.call_count == 1 and reopened.row(active)["status"] == "starting"
+        for done, expected in [(active, preferred), (preferred, first), (first, second)]:
+            with reopened.connect() as db:
+                db.execute("UPDATE runs SET status='finished',pid=NULL WHERE id=?", (done,))
+            reopened.tick()
+            assert spawn.call_args.args[0][-1] == str(expected)
+            with reopened.connect() as db:
+                assert not db.execute("SELECT 1 FROM run_queue_next").fetchone()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_remote_scoring_releases_slot_only_for_next_generator(control: Control, legacy: bool) -> None:
+    user = control.register("grading-queue")["user"]
+    config = request_config(workers=2, tasks={"drb2": ["2", "5"]})
+    grading, waiting, preferred = [control.create_run(config, user)["id"] for _ in range(3)]
+    directory = control.directory(control.row(grading))
+    metadata = {"studio_run_number": control.label(grading), "status": "running", "phase": "judging",
+                "judge": {"enabled": True, "started_at": "now", "model": "gpt-6-luna", "model_overridden": False}}
+    if not legacy:
+        metadata.update(report_slot_released=True, graph_stopped=True)
+    with control.connect() as db:
+        db.execute("UPDATE runs SET status='running',pid=12345 WHERE id=?", (grading,))
+    control.prefer_next_run(preferred)
+    with patch("tools.case_study_studio.control.subprocess.Popen", return_value=SimpleNamespace(pid=54321)) as spawn:
+        with patch("tools.case_study_studio.control.alive", return_value=True):
+            for blocked in ({"phase": "reports"}, {"report_slot_released": False}, {"graph_stopped": False, "report_slot_released": True}):
+                write(directory, "batch.json", {**metadata, **blocked})
+                control.tick()
+                spawn.assert_not_called()
+            write(directory, "batch.json", metadata)
+            control.tick()
+            assert control.row(grading)["status"] == "judging"
+            assert control.row(preferred)["status"] == "starting"
+            assert not control.detail(grading)["can_delete"]
+            assert control.row(waiting)["status"] == "queued"
+            Control(control.root, control.state).tick()
+            assert spawn.call_count == 1  # Restart does not duplicate the judge or the report worker.
+        # A dead judge is reaped even when a different report worker is alive.
+        with patch("tools.case_study_studio.control.alive", side_effect=lambda pid, _: pid == 54321):
+            control.tick()
+        assert control.row(grading)["status"] == "finished_with_judge_errors"
+        assert control.row(preferred)["status"] == "starting"
+        assert control.row(waiting)["status"] == "queued"
+        assert spawn.call_count == 1
+
+
+def test_cancelling_judge_does_not_stop_other_generator(control: Control) -> None:
+    user = control.register("grading-cancel")["user"]
+    judging, generating = [control.create_run(request_config(), user)["id"] for _ in range(2)]
+    with control.connect() as db:
+        db.execute("UPDATE runs SET status='judging' WHERE id=?", (judging,))
+        db.execute("UPDATE runs SET status='running' WHERE id=?", (generating,))
+    assert control.cancel_run(judging, user)["cancel_requested"]
+    assert not control.row(generating)["cancel"]
+    assert control.row(generating)["status"] == "running"
+
+
+def test_multiple_judges_do_not_consume_generation_queue_capacity(control: Control) -> None:
+    user = control.register("parallel-grading")["user"]
+    first, second, *waiting = [control.create_run(request_config(), user)["id"] for _ in range(5)]
+    with control.connect() as db:
+        db.execute("UPDATE runs SET status='judging',pid=42424 WHERE id IN (?,?)", (first, second))
+    for _ in range(2):
+        control.create_run(request_config(), user)
+    with pytest.raises(APIError):
+        control.create_run(request_config(), user)  # Five generation slots queued, irrespective of the judges.
+    with patch("tools.case_study_studio.control.subprocess.Popen", return_value=SimpleNamespace(pid=54321)) as spawn, \
+         patch("tools.case_study_studio.control.alive", return_value=True):
+        control.tick()
+        control.tick()
+        control.tick()
+        assert [int(call.args[0][-1]) for call in spawn.call_args_list] == waiting[:2]
+        assert [control.row(i)["status"] for i in (first, second)] == ["judging", "judging"]
+
+
+def test_cancelling_preferred_run_clears_reservation(control: Control) -> None:
+    user = control.register("queue-operator")["user"]
+    first, preferred = [control.create_run(request_config(), user)["id"] for _ in range(2)]
+    control.prefer_next_run(preferred)
+    control.cancel_run(preferred, user)
+    with pytest.raises(APIError):
+        control.prefer_next_run(preferred)
+    with control.connect() as db:
+        assert not db.execute("SELECT 1 FROM run_queue_next").fetchone()
+    with patch("tools.case_study_studio.control.subprocess.Popen", return_value=SimpleNamespace(pid=54321)) as spawn:
+        control.tick()
+        assert spawn.call_args.args[0][-1] == str(first)
 
 
 def test_path_boundary_and_unfinished_evidence(control: Control, tmp_path: Path) -> None:

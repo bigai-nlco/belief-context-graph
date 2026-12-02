@@ -31,3 +31,11 @@ test('messages retain roles and empty input is handled',()=>{
   for(const text of ['system','user','assistant','tool','Pinned rules','Pinned task','Thinking','Observed'])assert(html.includes(text));
   assert(messagesHTML(null).includes('没有 messages'));
 });
+
+test('Responses records show summaries, commands and tool results, not opaque ciphertext',()=>{
+  const html=messagesHTML([{type:'reasoning',summary:[{type:'summary_text',text:'A short summary'}],encrypted_content:'opaque_fixture'},
+    {type:'function_call',name:'bash',arguments:'{"command":"pwd"}'},
+    {type:'function_call_output',output:'/workspace'},{type:'message',role:'assistant',content:[{type:'output_text',text:'Done'}]}]);
+  for(const text of ['推理摘要','A short summary','pwd','/workspace','Done'])assert(html.includes(text));
+  assert(!html.includes('opaque_fixture'));
+});

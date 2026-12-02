@@ -3,6 +3,10 @@ import {renderMarkdown} from './markdown.mjs';
 export const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export const parseJSON = value => {try{return JSON.parse(value || 'null');}catch{return null;}};
 export const formatNumber = value => Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
+function outputBreakdown(usage) {
+  const reasoning=usage.output_tokens_details?.reasoning_tokens??usage.completion_tokens_details?.reasoning_tokens??usage.reasoning_tokens;
+  return 'Output '+formatNumber(usage.output_tokens??usage.completion_tokens)+(Number.isFinite(reasoning)?'（其中 Thinking '+formatNumber(reasoning)+'）':'');
+}
 export const duration = value => Number.isFinite(value) ? `${Math.floor(Math.round(value)/60)} 分 ${Math.round(value)%60} 秒` : '—';
 export function turnLabel(turn) {
   if(turn.edited) return 'Context 编辑';
@@ -36,6 +40,12 @@ function toolCalls(message) {
   }).join('');
 }
 export function messageHTML(message) {
+  if(message.type==='reasoning'){
+    const summary=(message.summary||[]).map(s=>s.text).filter(Boolean).join('\n');
+    return (summary?block('推理摘要',markdown(summary)):'')+(message.encrypted_content?block('加密推理','仅用于接续工具调用，不是可读文本。'):'');
+  }
+  if(message.type==='function_call')return toolCalls({tool_calls:[{function:message}]});
+  if(message.type==='function_call_output')return block('工具结果',markdown(messageText(message.output)));
   const thought=reasoning(message), text=messageText(message.content);
   return (thought?block('Thinking（原始返回）',markdown(thought)):'')+(text?block(message.role==='tool'?'工具结果':'正文',markdown(text)):'')+toolCalls(message);
 }
@@ -43,7 +53,7 @@ export function messagesHTML(messages) {
   if(!Array.isArray(messages)||!messages.length)return empty('没有 messages 记录。');
   return messages.map((m,i)=>{
     const text=messageText(m.content),preview=text.replace(/\s+/g,' ').slice(0,75);
-    return `<details class="clm-message"${i>=messages.length-3?' open':''}><summary>${i+1} · ${escape(m.role||'message')}<span class="clm-message-preview">${escape(preview)}</span></summary><div class="clm-message-content">${messageHTML(m)||empty('空消息')}</div></details>`;
+    return `<details class="clm-message"${i>=messages.length-3?' open':''}><summary>${i+1} · ${escape(m.role||m.type||'message')}<span class="clm-message-preview">${escape(preview)}</span></summary><div class="clm-message-content">${messageHTML(m)||empty('空消息')}</div></details>`;
   }).join('');
 }
 
@@ -87,10 +97,10 @@ async function start() {
     all('[data-model]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.model===state.model)));
     let html;
     if(state.model.startsWith('raw-'))html=raw!=null?code(raw):empty('记录尚未保存。');
-    else if(state.model==='input')html=messagesHTML(data?.messages)+(data?.tools?.length?`<details class="clm-message"><summary>工具定义 · ${data.tools.length} 个</summary><div class="clm-message-content">${code(JSON.stringify(data.tools,null,2))}</div></details>`:'');
+    else if(state.model==='input')html=messagesHTML(data?.input??data?.messages)+(data?.tools?.length?`<details class="clm-message"><summary>工具定义 · ${data.tools.length} 个</summary><div class="clm-message-content">${code(JSON.stringify(data.tools,null,2))}</div></details>`:'');
     else {
       const choices=data?.choices||[],step=parseJSON(files['step.json']);
-      html=choices.map(c=>messageHTML(c.message||{})).join('')||empty('没有输出记录。');
+      html=(data?.output??choices.map(c=>c.message||{})).map(messageHTML).join('')||empty('没有输出记录。');
       if(step)html+=block('命令执行结果',code(`${step.stdout||''}${step.stderr?'\n'+step.stderr:''}\n(exit_code=${step.return_code})`));
       if(step?.notes)html+=block('CLM 编辑回执',code(step.notes.trim()));
     }
@@ -102,7 +112,7 @@ async function start() {
     const item=state.detail.turns.find(t=>t.number===Number(number));if(!item)return;
     state.number=item.number;state.turn=null;url();turnList();const ticket=++state.ticket;
     $('#clm-turn-title').textContent=`第 ${item.number} 次模型调用 · ${turnLabel(item)}`;
-    $('#clm-turn-meta').textContent=`Input ${formatNumber(item.usage.prompt_tokens)} · Output ${formatNumber(item.usage.completion_tokens)} · Total ${formatNumber(item.usage.total_tokens)} tokens`;
+    $('#clm-turn-meta').textContent=`Input ${formatNumber(item.usage.input_tokens??item.usage.prompt_tokens)} · ${outputBreakdown(item.usage)} · Total ${formatNumber(item.usage.total_tokens)} tokens`;
     $('#clm-panels').setAttribute('aria-busy','true');
     for(const pane of ['#clm-context','#clm-model'])$(pane).innerHTML='<div class="clm-loading" role="status"><i class="clm-spinner"></i>正在读取这一轮…</div>';
     all('[data-download]').forEach(b=>b.disabled=true);
@@ -116,6 +126,7 @@ async function start() {
   function settings() {
     const d=state.detail,s=d.settings;
     const rows=[['Agent model',s.model_name],['Thinking',d.reasoning_effort||(s.enable_thinking?'开启':'关闭')],['CLM 有效 context 预算',`${formatNumber(s.context_budget_tokens-s.context_budget_reserve_tokens)} tokens`],['最大输出',`${formatNumber(s.max_tokens)} tokens`],['Temperature / top-p',`${s.temperature??'默认'} / ${s.top_p??'默认'}`],['Context 编辑规则',s.allow_edit_growth==='shrink'?'shrink · 只接受缩短历史的编辑':s.allow_edit_growth],['搜索 / 抓取上限',`${d.limits?.search_calls??50} / ${d.limits?.fetch_calls??50}`],['模型调用上限',s.lm_call_cap],['CLM commit',d.clm_commit],['本次状态',d.status==='submitted'?'已提交报告':d.status]];
+    if(d.upstream_protocol)rows.splice(1,0,['模型接口',d.upstream_protocol==='responses'?'Responses':'Chat Completions']);
     $('#clm-settings-section').innerHTML=`<h2>运行设置</h2><dl class="clm-settings-grid">${rows.map(([k,v])=>`<div><dt>${escape(k)}</dt><dd>${escape(v??'—')}</dd></div>`).join('')}</dl><p class="clm-settings-note">使用官方 CLM 推理框架与所选 Agent 模型，没有使用论文训练权重。System 和初始用户任务固定保留，其余历史由模型编辑文件后交给 CLM 解析。界面只读取原始记录，不重新调用模型。${d.managed?'报告评分可在运行中心查看。':''}</p><p class="clm-settings-note">Output 使用服务端的总输出 Token 口径，包含 Thinking。</p>`;
   }
   async function section(name) {
@@ -137,7 +148,7 @@ async function start() {
     try{
       const data=await get(endpoint());if(ticket!==state.runTicket)return;state.detail=data;
       $('#run-subtitle').textContent=`DeepResearch Bench II · ${data.task_id} · ${(data.settings.model_name||'').replace(/^openai\//,'')} · ${data.status==='submitted'?'已提交报告':data.status}`;
-      const stats=[['模型调用',data.turns.length,'每一轮均可查看原始 I/O'],['Context 编辑',data.accepted_edits,'已被 CLM 接受的文件修改'],['运行用时',duration(data.wall_seconds),data.started_at?new Date(data.started_at).toLocaleString('zh-CN',{hour12:false}):''],['Total tokens',formatNumber(data.usage.total_tokens),`Input ${formatNumber(data.usage.prompt_tokens)} · Output ${formatNumber(data.usage.completion_tokens)}`]];
+      const stats=[['模型调用',data.turns.length,'每一轮均可查看原始 I/O'],['Context 编辑',data.accepted_edits,'已被 CLM 接受的文件修改'],['运行用时',duration(data.wall_seconds),data.started_at?new Date(data.started_at).toLocaleString('zh-CN',{hour12:false}):''],['Total tokens',formatNumber(data.usage.total_tokens),`Input ${formatNumber(data.usage.prompt_tokens)} · ${outputBreakdown(data.usage)}`]];
       $('#clm-stats').innerHTML=stats.map(([k,v,sub])=>`<div class="clm-stat"><small>${escape(k)}</small><strong>${escape(v)}</strong><span>${escape(sub)}</span></div>`).join('');
       $('#edits-only').checked=false;await selectTurn(data.turns.some(t=>t.number===Number(number))?number:data.turns[0]?.number);await section(state.section);
     }catch(error){fail(error);}

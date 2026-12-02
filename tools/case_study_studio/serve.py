@@ -28,6 +28,7 @@ ASSETS = {"index.html", "styles.css", "retrieval.css", "retrieval.mjs", "app.mjs
           "review-pipeline-data.mjs", "review-pipeline-contract.json",
           "evidence-loader.mjs", "evidence-worker.mjs", "evidence-cache.mjs", "task-picker.mjs", "score-details.mjs",
           "annotation-stats.html", "annotation-stats.css", "annotation-stats.mjs",
+          "task-state-examples.html", "task-state-examples.css", "task-state-examples.mjs", "task-state-examples.json",
           "clm.html", "clm.css", "clm.mjs"}
 
 
@@ -206,6 +207,9 @@ class Handler(SimpleHTTPRequestHandler):
             if parts[3:] == ["cancel"] and method == "POST":
                 self._body()
                 return self._json(control.cancel_run(run_id, user))
+            if parts[3:] == ["retry-failed"] and method == "POST":
+                from tools.case_study_studio.run_retry import enqueue
+                return self._json(enqueue(control, run_id, user, self._body()), 202)
             if len(parts) == 7 and parts[3] == "tasks":
                 benchmark, task_id, action = parts[4:]
                 if action == "score" and method == "GET":

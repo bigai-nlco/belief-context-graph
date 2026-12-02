@@ -328,7 +328,6 @@
 .launch-dialog-body{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;padding:18px 20px 26px 26px;scrollbar-gutter:stable}
 .launch-dialog-body>.launch-name-fields{margin-top:2px}
 @media(max-width:480px){.launch-dialog .dialog-header{padding:16px 18px 14px}.launch-dialog-body{padding:14px 12px 20px 18px}}
-.launch-context-mode{grid-column:1/-1}
 #launch-compaction-field:has(+#launch-compaction-count-field[hidden]){grid-column:1/-1}
 .launch-name-fields .field{min-width:0}
 #launch-graph-profile:disabled,#launch-tsg-profile:disabled,#launch-tsg-mode:disabled{opacity:.55;cursor:not-allowed}

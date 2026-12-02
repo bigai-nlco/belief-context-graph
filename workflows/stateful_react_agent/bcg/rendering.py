@@ -253,7 +253,7 @@ def _v1_turn(node: dict[str, Any]) -> int | None:
 
 def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
                     edges: list[dict[str, Any]], *, allow_external_edges: bool = False,
-                    step_distance: int | None = None) -> tuple[str, list[int]]:
+                    absolute_step: int | None = None) -> tuple[str, list[int]]:
     """Chronological step -> assistant thought -> calls -> paired tool findings.
 
     Match result to call by explicit tool_call_id first, then depends_on edge,
@@ -342,7 +342,7 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
         members = [i for i in visible if step_for(i) == index]
         if not members:
             continue
-        lines.append(f"Step t-{step_distance if step_distance is not None else len(assistant_turns) - index}")
+        lines.append(f"Step {absolute_step}" if absolute_step is not None else f"Step t-{len(assistant_turns) - index}")
         if any(i in members for i in context_ids):
             lines.append("  Context:")
             for i in context_ids:

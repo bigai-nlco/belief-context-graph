@@ -34,6 +34,13 @@ class ServerTests(unittest.TestCase):
             self.assertIn(name, server.ASSETS)
         self.assertNotIn("build_review_pipeline.py", server.ASSETS)
 
+    def test_task_state_gallery_is_linked_without_exposing_exporter_or_run_files(self) -> None:
+        self.assertIn('href="./task-state-examples.html"', (ROOT / "runs.html").read_text())
+        for suffix in ("html", "css", "mjs", "json"):
+            self.assertIn(f"task-state-examples.{suffix}", server.ASSETS)
+        self.assertNotIn("build_task_state_examples.py", server.ASSETS)
+        self.assertNotIn("graph_snapshots.jsonl", server.ASSETS)
+
     def test_shared_run_list_has_no_local_draft_entry(self) -> None:
         html = (ROOT / "runs.html").read_text()
         self.assertIn('id="run-list"', html)

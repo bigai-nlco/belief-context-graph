@@ -29,9 +29,21 @@ handling, and final-answer recovery. A no-tool assistant response is terminal.
 
 ## Context modes
 
-Single-agent ReAct supports `agent.context_mode: bcg` (the default for existing
-profiles) and `agent.context_mode: default`. The Studio launch dialog exposes
-this as **上下文模式** independently of the Agent model.
+Single-agent ReAct offers graph-backed modes and three graph-free baselines,
+**Default**, **Simple Default**, and **FrontierAgent (Single Agent)**. Existing profiles still default to BCG.
+Select the context mode independently of the Agent model in the Studio launch dialog.
+
+**Simple Default** (`agent.context_mode: simple_default`, or the named profile
+`simple_default`) uses [FrontierAgent's single-agent `simple` retention](https://github.com/ApodexAI/FrontierAgent/blob/2251856f88a4fbbfe0dcaa6a3a54e8dc1d2bcdc7/workflows/stateful_react_agent/profiles/simple.yaml).
+At each completed tool step AgentCore keeps the latest **five tool results** verbatim,
+counting parallel results separately. It replaces older tool bodies with its native
+short call/source card only when smaller. Tool call IDs, order, user messages
+and assistant messages (including replayable reasoning) are retained. This is
+not a five-turn window or a token-limit trigger: no Graph, spill, LLM summary,
+or extra answer-retry prompt is used within a task. The model can still hit its
+context limit. The benchmark's tools, report instructions and Judge are unchanged.
+
+**FrontierAgent (Single Agent)** (`agent.context_mode: benchmark_default`, or `--profile benchmark_default`) uses the [upstream single-agent benchmark policy](https://github.com/ApodexAI/FrontierAgent/blob/2251856f88a4fbbfe0dcaa6a3a54e8dc1d2bcdc7/workflows/stateful_react_agent/profiles/benchmark.yaml). AgentCore estimates the next input against the selected model's window using actual provider usage when available. At the default 80% threshold it first attempts deterministic tool-result compaction (five most recent results in tier 1). If still above the 60% relief target, it can summarize the older middle with the same Agent model, keeping the original question and a recent tail (15 messages by default, aligned to tool exchanges). No Graph service is used. The Agent token total includes any summary calls; the turn count does not. `--profile benchmark` retains its existing BCG meaning.
 
 **Default** sends the chronological system instructions, user messages, assistant
 replies and tool results through the normal provider history handling. It does

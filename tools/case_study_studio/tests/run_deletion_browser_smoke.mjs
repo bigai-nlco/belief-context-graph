@@ -36,6 +36,11 @@ try{
   };
   const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   const fill=(selector,value)=>evaluate(`{const field=document.querySelector(${JSON.stringify(selector)});field.value=${JSON.stringify(value)};field.dispatchEvent(new Event('input',{bubbles:true}));}`);
+  const tab=async(shift=false)=>{
+    const key={key:'Tab',code:'Tab',windowsVirtualKeyCode:9,modifiers:shift?8:0};
+    await command('Input.dispatchKeyEvent',{type:'rawKeyDown',...key});
+    await command('Input.dispatchKeyEvent',{type:'keyUp',...key});
+  };
   await until(()=>evaluate('document.querySelector("#identity-dialog")?.open'),'identity dialog');
   await fill('#identity-form [name=name]','delete-fixture-'+Date.now());
   await click('#identity-form [type=submit]');
@@ -50,9 +55,25 @@ try{
   await click('#delete-run');
   assert(await evaluate('document.querySelector("#delete-dialog").open'));
   assert(await evaluate('document.querySelector("#delete-submit").disabled'));
+  assert.equal(await evaluate('document.activeElement.id'),'delete-confirmation');
+  await tab(true);await tab();
+  assert.equal(await evaluate('document.activeElement.id'),'delete-confirmation','Shift+Tab and Tab navigate normally');
+  assert.equal(await evaluate('document.activeElement.value'),'','backward navigation does not fill the field');
+  await tab();
+  assert.equal(await evaluate('document.activeElement.id'),'delete-confirmation','completion leaves the input focused');
+  assert.equal(await evaluate('document.activeElement.value'),'RUN-0001');
+  assert.equal(await evaluate('document.querySelector("#delete-submit").disabled'),false);
+  assert.equal((await api('runs')).runs.length,1,'completion alone does not delete');
+  await tab();
+  assert(await evaluate('document.activeElement.matches("#delete-dialog .delete-actions [data-close]")'),'Tab navigates after completion');
+  await tab(true);
   await fill('#delete-confirmation','RUN-0002');
+  await tab();
+  assert.equal(await evaluate('document.querySelector("#delete-confirmation").value'),'RUN-0002','a conflicting number is not overwritten');
   assert(await evaluate('document.querySelector("#delete-submit").disabled'));
-  await fill('#delete-confirmation','RUN-0001');
+  await tab(true);
+  await fill('#delete-confirmation','run-00');await tab();
+  assert.equal(await evaluate('document.activeElement.value'),'RUN-0001','a matching prefix can be completed');
   assert.equal(await evaluate('document.querySelector("#delete-submit").disabled'),false);
   for(const width of [1440,430,320]){
     await command('Emulation.setDeviceMetricsOverride',{width,height:900,deviceScaleFactor:1,mobile:false});
@@ -78,7 +99,9 @@ try{
   await api(`runs/${queued.id}/cancel`,'POST',{});
   await evaluate('document.dispatchEvent(new Event("visibilitychange"))');
   await until(()=>evaluate('!document.querySelector("#delete-run").disabled'),'stopped run deletable');
-  await click('#delete-run');await fill('#delete-confirmation',queued.number);await click('#delete-submit');
+  await click('#delete-run');await tab();
+  assert.equal(await evaluate('document.activeElement.value'),queued.number,'completion uses the newly opened run');
+  await click('#delete-submit');
   await until(()=>evaluate('!document.querySelector("#delete-dialog").open && document.querySelector("#delete-run")?.dataset.runId==="1"'),'deleted selection falls back');
   assert.equal(await evaluate('location.search'),'?run=1');
   assert.deepEqual((await api('runs')).runs.map(run=>run.id),[1]);

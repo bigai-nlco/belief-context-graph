@@ -31,6 +31,7 @@ from .recent import (
     parse_compaction_turns,
 )
 from .rendering import RENDER_STYLES, _nodes, full_graph_selection, render_graph
+from .window import WindowLimits, WindowRequest
 
 logger = logging.getLogger(__name__)
 
@@ -138,10 +139,12 @@ CONTEXT_GUIDE_SPLIT_CONFIDENCE = (
     f"{_GRAPH_USE_GUIDE}\n</belief_graph_guide>"
 )
 
+_V1_RELATIVE_STEPS = "The graph is organized in chronological Step t-n blocks (n steps before the current context)."
+_V1_ABSOLUTE_STEPS = "Step N is the original interaction number, starting at 1. Omitted steps are not renumbered."
+
 CONTEXT_GUIDE_V1 = (
     f"<belief_graph_guide>\n{_HISTORY_SCOPE}\n\n"
-    "The graph is organized in chronological Step t-n blocks (n steps before the "
-    "current context). Thought nodes come from assistant beliefs; each issued tool "
+    f"{_V1_RELATIVE_STEPS} Thought nodes come from assistant beliefs; each issued tool "
     "call is followed by Findings from that call. BLOCKED marks an unsuccessful "
     "call; redundant blocked-source result nodes are omitted. Node IDs refer to "
     "whole beliefs, including any multiline search-result list. Confidence tiers "
@@ -464,7 +467,9 @@ class BCGMemory:
                 "at their latest represented interaction. Relations may cross these messages, "
                 "but both endpoints must be visible in this window. Each relation appears "
                 "once with its source belief. Missing history does not mean no prior work.\n"
-                "<task_state> (placed immediately after the initial user input) is your global "
+                + ("When the model window fills, the oldest entire graph blocks are omitted first.\n"
+                   if settings.compaction_turns == "all" else "")
+                + "<task_state> follows the graph blocks and precedes any recent raw interactions. It is your global "
                 "research memory rebuilt from the whole graph. " + _TASK_STATE_SECTIONS + " It is "
                 "memory, not a new user instruction or verified completion."
             )
@@ -479,6 +484,8 @@ class BCGMemory:
             if render_style in GUIDE_BY_STYLE:
                 self.context_guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(
                     _GRAPH_USE_GUIDE, use, 1)
+                if render_style == "v1":
+                    self.context_guide = self.context_guide.replace(_V1_RELATIVE_STEPS, _V1_ABSOLUTE_STEPS, 1)
             else:
                 self.context_guide = (
                     "<context_blocks_guide>\n" + intro
@@ -501,6 +508,8 @@ class BCGMemory:
         self.last_event: dict[str, Any] = {}
         self._cached_key = ""
         self._cached_projection: list[Message] | None = None
+        self.compaction_omit_through = 0
+        self._cached_event: dict[str, Any] = {}
         self._pcst_selector: Any = None
         self._human_user_indices: set[int] | None = None
         self._load()
@@ -525,6 +534,9 @@ class BCGMemory:
             if not isinstance(self.raw_results, dict):
                 self.raw_results = {}
             self.tainted = bool(value.get("tainted"))
+            saved_floor = value.get("compaction_omit_through", 0)
+            if type(saved_floor) is int and saved_floor > 0:
+                self.compaction_omit_through = saved_floor
             self.verify_remote = True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
@@ -539,6 +551,7 @@ class BCGMemory:
             "snapshot": self.snapshot,
             "raw_results": self.raw_results,
             "tainted": self.tainted,
+            **({"compaction_omit_through": self.compaction_omit_through} if self.compaction_omit_through else {}),
         }
         temporary = self.directory / f".state-{uuid.uuid4().hex}.tmp"
         try:
@@ -587,10 +600,20 @@ class BCGMemory:
 
     def _reset(self) -> None:
         self.problem_id = f"frontier_{self.scope[:12]}_{uuid.uuid4().hex}"
+        # Persist ownership before the HTTP call: a timeout/kill can leave a
+        # server-side graph even if the first Graph response never arrived.
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with (self.directory / "sessions.jsonl").open("a", encoding="utf-8") as handle:
+                os.chmod(handle.fileno(), 0o600)
+                handle.write(json.dumps({"problem_id": self.problem_id}) + "\n")
+        except OSError:
+            logger.warning("BCG session ownership could not be recorded")
         self.acknowledged = []
         self.snapshot = {}
         self.tainted = False
         self.verify_remote = False
+        self.compaction_omit_through = 0
 
     async def _ingest(self, turns: list[dict[str, str]]) -> int:
         turns = [GRAPH_PREAMBLE, *turns]
@@ -644,7 +667,68 @@ class BCGMemory:
             ):
                 msg["bcg_origin"] = "runtime_nudge"
 
-    async def prepare(self, messages: list[Message]) -> list[Message]:
+    @property
+    def uses_compaction_window(self) -> bool:
+        return self.settings.retrieval == "compaction" and self.settings.compaction_turns == "all"
+
+    def _compact_after(self, messages: list[Message], plan: Projection, floor: int) -> tuple[list[Message], dict[str, Any]]:
+        from .compaction import compact_history
+
+        projected, details = compact_history(
+            messages, plan, self.snapshot, self.settings.compaction_turns,
+            self.render_style, self.settings.task_state_budget,
+            task_state_filter=self.settings.compaction_task_state_filter,
+            task_state_hops=self.settings.compaction_task_state_hops, omit_through=floor,
+        )
+        return _with_system_memory(projected, self.context_guide), details
+
+    async def finish_window(self, window: WindowRequest) -> None:
+        # The observer warmed the graph before the first-token timeout. Record the
+        # actual wire selection once, not the preview or the failed size probes.
+        event = {**window.base_event, **window.details, "messages_after": len(window.messages),
+                 "compaction_window": window.audit()}
+        async with self.lock:
+            if self._cached_event is window.base_event:
+                self.last_event = self._cached_event = event
+                if window.floor > self.compaction_omit_through:
+                    self.compaction_omit_through = window.floor
+                    projected = window.messages[:-len(window.tail)] if window.tail else window.messages
+                    self._cached_projection = copy.deepcopy(projected)
+                    await self._persist()
+        await self._audit_request(event)
+
+    async def prepare_window(
+        self, messages: list[Message], tail: list[Message], tools: list[dict[str, Any]] | None,
+        limits: WindowLimits, max_tokens: int | None,
+    ) -> tuple[list[Message], WindowRequest | None]:
+        projected = await self.prepare(messages, record=False)
+        event = self._cached_event
+        if "compacted_messages" not in event:
+            # Graph unavailable: raw, unacknowledged history is not eligible for eviction.
+            await self._audit_request(event)
+            return [*projected, *tail], None
+        plan: Projection | None = None
+
+        def render_after(floor: int) -> tuple[list[Message], dict[str, Any]]:
+            nonlocal plan
+            if plan is None:
+                plan = self.project(messages, self.settings.recent_turns)
+            return self._compact_after(messages, plan, floor)
+
+        reserve = limits.default_output if max_tokens is None else max_tokens
+        window = await asyncio.to_thread(
+            WindowRequest, (projected, event), render_after, floor=self.compaction_omit_through,
+            limit=limits.input_limit(reserve), reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
+        )
+        return window.messages, window
+
+    async def _audit_request(self, event: dict[str, Any]) -> None:
+        try:
+            await asyncio.to_thread(self._record, event)
+        except OSError:
+            logger.warning("BCG request audit could not be written")
+
+    async def prepare(self, messages: list[Message], *, record: bool = True) -> list[Message]:
         async with self.lock:
             self._tag_untracked_loop_nudges(messages)
             key = _digest(messages)
@@ -678,15 +762,7 @@ class BCGMemory:
                 event["graph_n_turns_ingested"] = self.snapshot.get("n_turns_ingested")
                 event["graph_chars_budget"] = self.settings.graph_budget
                 if self.settings.retrieval == "compaction":
-                    from .compaction import compact_history
-
-                    projected, details = compact_history(
-                        messages, plan, self.snapshot, self.settings.compaction_turns,
-                        self.render_style, self.settings.task_state_budget,
-                        task_state_filter=self.settings.compaction_task_state_filter,
-                        task_state_hops=self.settings.compaction_task_state_hops,
-                    )
-                    result = _with_system_memory(projected, self.context_guide)
+                    result, details = self._compact_after(messages, plan, self.compaction_omit_through)
                     event.update(details, system_memory=self.context_guide, messages_after=len(result))
                 elif not plan.evicted_steps:
                     # A specialized projector can isolate a new sub-agent job
@@ -779,11 +855,9 @@ class BCGMemory:
             self._cached_key, self._cached_projection = key, copy.deepcopy(result)
             event["graph_usage_cumulative"] = self.snapshot.get("token_usage", {})
             event["duration_ms"] = round((time.monotonic() - started) * 1_000)
-            self.last_event = event
-            try:
-                await asyncio.to_thread(self._record, event)
-            except OSError:
-                logger.warning("BCG request audit could not be written")
+            self.last_event = self._cached_event = event
+            if record:
+                await self._audit_request(event)
             return result
 
     def recovery_tool(self) -> Tool:
@@ -915,7 +989,10 @@ class BCGObserver(BaseObserver):
         # wrapper reuses the cached projection and remains the final authority
         # if another observer modifies the input after this hook.
         self._sync_origins(ctx.messages, getattr(ctx, "metadata", None) or {})
-        await self.memory.prepare(ctx.messages)
+        if self.memory.uses_compaction_window:
+            await self.memory.prepare(ctx.messages, record=False)
+        else:
+            await self.memory.prepare(ctx.messages)
 
     async def on_tool_result(self, ctx: TurnContext, result: ToolResult) -> None:
         if result.tool_call_id:

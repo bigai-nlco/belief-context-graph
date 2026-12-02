@@ -237,6 +237,8 @@ For existing records, run `python -m workflows._shared.case_study /path/to/task-
 
 ## Run Deep Research benchmarks
 
+Studio offers several graph-free baselines. **Default** keeps full history. **Simple Default** shortens old tool results after every tool step, keeping the latest five. **FrontierAgent (Single Agent)** uses FrontierAgent's single-agent `benchmark` policy: keep full history until the next input approaches the model's context limit, then shorten old tool results and, if needed, summarize older exchanges with the Agent model. For CLI runs use `--pipeline stateful-react-agent --profile benchmark_default` (or `simple_default`), or set `agent.context_mode` in your model profile. **QUEST** compares the [structured research-state condenser](benchmarks/public/reports/README.md#quest-context-policy) on the same Agent and tools; it does not switch to QUEST-trained weights.
+
 The report runner supports **DeepResearch Bench II** (`drb2`) and the local-file **DRBench L1 variant** (`drbench`) with the same BCG workflows. Run these commands from the Agent checkout after configuring and starting the Graph server:
 
 ```bash

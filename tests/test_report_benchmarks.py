@@ -666,15 +666,16 @@ def test_reimporting_prepared_data_never_removes_its_own_source(datasets):
 
 
 @pytest.mark.asyncio
-async def test_default_report_mode_needs_no_graph_and_records_zero_graph_usage(datasets, tmp_path, monkeypatch):
-    profile = _write(tmp_path / "default.yaml", "llm:\n  model: offline-fixture\nagent:\n  context_mode: default\n  bcg:\n    url: invalid-unused-url\n")
+@pytest.mark.parametrize("mode", ["default", "simple_default", "benchmark_default", "quest"])
+async def test_default_report_mode_needs_no_graph_and_records_zero_graph_usage(datasets, tmp_path, monkeypatch, mode):
+    profile = _write(tmp_path / "default.yaml", f"llm:\n  model: offline-fixture\nagent:\n  context_mode: {mode}\n  max_input_tokens: 57344\n  bcg:\n    url: invalid-unused-url\n")
     args = run_reports.parser().parse_args([
         "run", "drb2", "--data-root", str(datasets), "--pipeline", "stateful-react-agent",
         "--profile", str(profile), "--out", str(tmp_path / "default-out"),
     ])
     tasks = run_reports.load_tasks(args)
     config = run_reports.build_config(args, tasks)
-    assert config["mode"] == "default" and config["graph_url"] is None
+    assert config["mode"] == mode and config["graph_url"] is None
     assert config["recent_turns"] is None and config["graph_chars"] == 0
 
     class Session:
@@ -685,7 +686,7 @@ async def test_default_report_mode_needs_no_graph_and_records_zero_graph_usage(d
             pass
 
         async def run(self, instruction, **kwargs):
-            assert kwargs["meta"]["profile_overrides"]["agent"]["context_mode"] == "default"
+            assert kwargs["meta"]["profile_overrides"]["agent"]["context_mode"] == mode
             return {"final_answer": "# Report\nEvidence-based answer.\n## References\nhttps://example.org/source"}
 
     async def worker(task_id, actual, output, sem):
@@ -705,11 +706,11 @@ async def test_default_report_mode_needs_no_graph_and_records_zero_graph_usage(d
     for task in tasks:
         trial = args.out / "trials" / task.task_id
         result = json.loads((trial / "result.json").read_text())
-        assert result["mode"] == "default" and result["graph_records"] is None
+        assert result["mode"] == mode and result["graph_records"] is None
         assert result["usage"]["graph"] == {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         assert result["usage"]["combined"] == result["usage"]["agent"]
         bundle = read_bundle(trial / CASE_NAME)["cases"][0]
-        assert bundle["mode"] == "default"
+        assert bundle["mode"] == mode
         assert not any("Graph" in warning for warning in bundle["warnings"])
     args.pipeline = "agent_team"
     with pytest.raises(ValueError, match="only by stateful-react-agent"):
@@ -1535,11 +1536,13 @@ def test_run_judge_forwards_source_and_surfaces_partial_grading(datasets, tmp_pa
     )
     calls = []
 
-    async def run(args, tasks):
+    async def run(args, tasks, *, manifest_ready):
         calls.append("reports")
+        manifest_ready.set()
 
-    async def judge(actual):
+    async def judge(actual, *, producer_done):
         assert calls == ["reports"]
+        assert producer_done()
         assert actual.data_root == args.data_root and actual.data_file == args.data_file
         assert actual.out == args.out and actual.workers == 3
         assert actual.task_ids is None and actual.force is False  # Uses the run's selection.
@@ -1554,6 +1557,118 @@ def test_run_judge_forwards_source_and_surfaces_partial_grading(datasets, tmp_pa
     with pytest.raises(ValueError, match=r"only.*drb2"):
         asyncio.run(run_reports.run_with_judge(args, []))
     assert calls == []
+
+
+def test_run_scores_first_published_report_before_second_finishes(datasets, tmp_path, monkeypatch):
+    output = tmp_path / "live"
+    args = run_reports.parser().parse_args(["run", "drb2", "--data-root", str(datasets), "--out", str(output),
+                                            "--judge", "--workers", "1", "--judge-workers", "1"])
+    tasks = run_reports.load_tasks(args)
+    clients = []
+    manifest = run_reports.build_config(args, tasks)
+
+    async def produce(args, tasks, *, manifest_ready):
+        run_reports.write_json(output / "run.json", manifest)
+        manifest_ready.set()
+        first, second = (output / "trials" / t.task_id for t in tasks)
+        _write(first / "report.md", "completed first report")
+        _write(second / "report.md", "draft, not yet an eligible report")
+        await asyncio.sleep(0.03)
+        assert not clients  # no probe or score for an unfinished report
+        run_reports.write_json(first / "result.json", {"status": "completed", "duration_seconds": 1})
+        async with asyncio.timeout(4):
+            while json.loads((first / "result.json").read_text()).get("official_score") is None:
+                await asyncio.sleep(0.01)
+        assert json.loads((output / "summary.json").read_text())["rubric"]["counts"]["awaiting_run"] == 1
+        assert len(clients) == 1 and not (second / "judge/drb2_rubric.json").exists()
+        _write(second / "report.md", "completed second report")
+        run_reports.write_json(second / "result.json", {"status": "completed", "duration_seconds": 2})
+
+    def factory(config):
+        clients.append(ScriptedJudge(config))
+        return clients[-1]
+
+    monkeypatch.setattr(run_reports, "run", produce)
+    monkeypatch.setattr(run_reports, "_JUDGE_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(run_reports.drb2_judge, "OpenAIChatClient", factory)
+    asyncio.run(run_reports.run_with_judge(args, tasks))
+    assert len(clients) == 1 and clients[0].probes == 1 and len(clients[0].prompts) == 2
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["rubric"]["complete"] and summary["rubric"]["counts"]["scored"] == 2
+
+
+def test_follow_and_legacy_batch_judge_do_not_double_score(datasets, tmp_path, monkeypatch):
+    output = tmp_path / "live"
+    args = run_reports.parser().parse_args(["run", "drb2", "--data-root", str(datasets), "--out", str(output)])
+    run_reports.write_json(output / "run.json", run_reports.build_config(args, run_reports.load_tasks(args)))
+    first, second = (output / "trials" / k for k in ("1", "2"))
+    _write(first / "report.md", "first report")
+    run_reports.write_json(first / "result.json", {"status": "completed", "duration_seconds": 1})
+    monkeypatch.setattr(run_reports, "_JUDGE_POLL_SECONDS", 0.005)
+    judges = []
+    def factory(config):
+        judges.append(ScriptedJudge(config))
+        return judges[-1]
+
+    async def overlap():
+        args = _judge_args(datasets, output)
+        live = asyncio.create_task(run_reports.judge_run(args, client_factory=factory, producer_done=lambda: False))
+        async with asyncio.timeout(4):
+            while not (first / "judge/drb2_rubric.json").is_file():
+                await asyncio.sleep(0.01)
+            legacy = asyncio.create_task(run_reports.judge_run(args, client_factory=factory))
+            await asyncio.sleep(0.03)
+            assert not legacy.done() and not live.done()
+            run_reports.write_json(second / "result.json", {"status": "timeout", "duration_seconds": 1})
+            results = await asyncio.gather(live, legacy)
+        assert all(result["rubric"]["complete"] for result in results)
+    asyncio.run(overlap())
+    assert len(judges) == 1 and len(judges[0].prompts) == 1 and judges[0].probes == 1
+    assert json.loads((second / "result.json").read_text())["scoring_status"] == "not_judged"
+
+
+def test_live_judge_does_not_wait_forever_for_interrupted_producer(datasets, tmp_path):
+    output = tmp_path / "interrupted"
+    args = run_reports.parser().parse_args(["run", "drb2", "--data-root", str(datasets), "--out", str(output)])
+    run_reports.write_json(output / "run.json", run_reports.build_config(args, run_reports.load_tasks(args)))
+    def unexpected_client(*args):
+        raise AssertionError("No valid reports: must not call the Judge")
+    result = asyncio.run(run_reports.judge_run(_judge_args(datasets, output), client_factory=unexpected_client,
+                                               producer_done=lambda: True))
+    assert result["finished"] == 0 and not result.get("rubric")
+
+
+def test_grading_failure_does_not_cancel_generation(datasets, tmp_path, monkeypatch):
+    args = run_reports.parser().parse_args(["run", "drb2", "--data-root", str(datasets), "--out",
+                                             str(tmp_path / "out"), "--judge"])
+    judge_failed = asyncio.Event()
+    generated = []
+    async def produce(args, tasks, *, manifest_ready):
+        generated.append("first")
+        manifest_ready.set()
+        await judge_failed.wait()
+        generated.append("last")
+    async def grade(*args, **kwargs):
+        judge_failed.set()
+        raise RuntimeError("unavailable Judge")
+    monkeypatch.setattr(run_reports, "run", produce)
+    monkeypatch.setattr(run_reports, "judge_run", grade)
+    with pytest.raises(RuntimeError, match="unavailable Judge"):
+        asyncio.run(run_reports.run_with_judge(args, []))
+    assert generated == ["first", "last"]
+
+
+def test_run_with_judge_rejects_stale_manifest_before_any_grading(datasets, tmp_path, monkeypatch):
+    output = tmp_path / "old"
+    run_reports.write_json(output / "run.json", {"fingerprint": "belongs to a different run"})
+    args = run_reports.parser().parse_args(["run", "drb2", "--data-root", str(datasets), "--out",
+                                             str(output), "--judge"])
+    async def never_grade(*args, **kwargs):
+        pytest.fail("must not start a Judge on the existing mismatched run")
+    monkeypatch.setattr(run_reports, "judge_run", never_grade)
+    with pytest.raises(ValueError, match="different settings"):
+        asyncio.run(run_reports.run_with_judge(args, run_reports.load_tasks(args)))
+    assert not (output / "judge").exists()
 
 
 def test_judge_fails_closed_and_retries_errors(datasets, tmp_path, monkeypatch):

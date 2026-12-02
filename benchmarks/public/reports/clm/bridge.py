@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from .responses import ResponsesTransport
+
 
 def save(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -36,6 +38,7 @@ class Bridge:
         self.rpc_root = None
         self.started = False
         self.closing = False
+        self.responses = ResponsesTransport() if llm.get("protocol") == "responses" else None
         self.trace = trial / "agent/trajectories/react_agent.jsonl"
 
     def event(self, event: dict) -> None:
@@ -142,6 +145,8 @@ class Bridge:
         if op == "status":
             return self.status()
         if op == "step":
+            if self.responses is not None and request["context_edit_applied"]:
+                self.responses.accepted_edit()
             self.event({"t": "tool", "turn": self.call, "name": "bash",
                         "args": {"command": request["command"]}, "result": request["tool_message"],
                         "context_edit_applied": request["context_edit_applied"]})
@@ -187,7 +192,7 @@ class Bridge:
         payload.pop("max_completion_tokens", None)
         key = "max_completion_tokens" if self.llm["model"].lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")) else "max_tokens"
         payload[key] = int(self.llm.get("max_tokens", 8192))
-        return payload
+        return self.responses.payload(payload) if self.responses else payload
 
     async def proxy(self, reader, writer):
         import httpx
@@ -212,7 +217,8 @@ class Bridge:
                 length = int(fields.get("content-length", "0"))
                 if not 0 < length <= 16 * 1024 * 1024:
                     raise ValueError("Invalid request size")
-                payload = self.payload(json.loads(await reader.readexactly(length)))
+                incoming = json.loads(await reader.readexactly(length))
+                payload = self.payload(incoming)
                 body = json.dumps(payload, ensure_ascii=False).encode()
                 self.attempt += 1
                 turn = self.out / "turns" / f"{call:04d}"
@@ -223,11 +229,11 @@ class Bridge:
                 if not self.started:
                     self.started = True
                     self.event({"t": "start", "task_id": self.policy.task.task_id, "role_id": "clm",
-                                "model_name": self.llm["model"], "system_prompt": payload["messages"][0]["content"],
+                                "model_name": self.llm["model"], "system_prompt": incoming["messages"][0]["content"],
                                 "user_message": self.policy.task.question, "tool_names": ["bash"]})
                 url = self.llm["base_url"].rstrip("/")
-                if not url.endswith("/chat/completions"):
-                    url += "/chat/completions"
+                endpoint = "/responses" if self.responses else "/chat/completions"
+                url = url.removesuffix("/chat/completions").removesuffix("/responses") + endpoint
                 # Credentials are never put in request/response recording files.
                 upstream_headers = {"Content-Type": "application/json"}
                 if self.llm.get("api_key"):
@@ -240,21 +246,25 @@ class Bridge:
                 save(turn / f"{stem}.timing.json", {"seconds": time.time() - started, "http_status": code})
                 if code == 200:
                     data = response.json()
+                    if self.responses:
+                        data = self.responses.for_harness(data)
+                        result = json.dumps(data, ensure_ascii=False).encode()
                     choice = (data.get("choices") or [{}])[0]
                     message = choice.get("message") or {}
                     calls = []
-                    for call in message.get("tool_calls") or []:
-                        function = call.get("function") or {}
+                    for tc in message.get("tool_calls") or []:
+                        function = tc.get("function") or {}
                         args = function.get("arguments", "{}")
                         with contextlib.suppress(ValueError):
                             args = json.loads(args) if isinstance(args, str) else args
-                        calls.append({"id": call.get("id"), "name": function.get("name"), "args": args})
+                        calls.append({"id": tc.get("id"), "name": function.get("name"), "args": args})
                     self.event({"t": "llm", "turn": call, "content": message.get("content"),
                                 "thinking": message.get("reasoning_content") or message.get("reasoning") or "",
                                 "tool_calls": calls, "usage": data.get("usage") or {},
                                 "finish_reason": choice.get("finish_reason")})
             except Exception as exc:
                 # Never echo HTTP exceptions containing private request headers.
+                code = 502 if code == 200 else code
                 result = json.dumps({"error": {"message": type(exc).__name__, "type": "clm_adapter_error"}}).encode()
                 if turn:
                     save(turn / "proxy_error.json", {"error": type(exc).__name__})

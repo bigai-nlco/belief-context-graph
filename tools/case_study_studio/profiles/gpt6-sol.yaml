@@ -1,0 +1,28 @@
+llm:
+  protocol: responses
+  model: gpt-6-sol
+  api_key: ${OPENAI_API_KEY}
+  base_url: https://litellm.mybigai.ac.cn/
+  temperature: 1.0
+  max_tokens: 32768
+  effort: low
+agent:
+  main_max_turns: 200
+  tool_timeout_s: 900
+  llm_timeout_s: 600
+  logical_call_timeout_s: 900
+  thinking_in_history: true
+  max_len: 262144
+  max_input_tokens: 229376
+  clm:
+    context_budget_tokens: agent_input
+  reporter: false
+  agent_tools: [web_search, web_fetch, bash, download_file, grep_search, glob_search, recover_result]
+  web_search_impl: original
+  web_fetch_impl: original
+  bcg:
+    url: http://127.0.0.1:8852
+    recent_turns: 2
+    graph_recent_turns: 3
+    graph_chars: 6600
+    timeout: 180

@@ -98,8 +98,14 @@ class CLMRecords:
                 summary["status"] = "interrupted"
             observed = self.control._read_progress(root.parent / "agent/trajectories/react_agent.jsonl", "trace")
             if observed.get("calls"):
-                summary["usage"] = {"prompt_tokens": observed["input"], "completion_tokens": observed["output"],
-                                    "total_tokens": observed["input"] + observed["output"]}
+                usage = dict(summary.get("usage") or {})
+                usage.update(prompt_tokens=observed["input"], completion_tokens=observed["output"],
+                             total_tokens=observed["input"] + observed["output"])
+                if observed.get("reasoning_calls") == observed["calls"]:
+                    usage["reasoning_tokens"] = observed["reasoning"]
+                elif not usage.get("reasoning_tokens"):
+                    usage.pop("reasoning_tokens", None)  # missing provider detail is not known zero
+                summary["usage"] = usage
         return {"id": run, "task_id": summary.get("task_id", "drb2:2"),
                 "status": summary.get("status", "unknown"), "started_at": summary.get("started_at"),
                 "wall_seconds": summary.get("wall_seconds"), "usage": summary.get("usage", {}),
@@ -108,6 +114,7 @@ class CLMRecords:
                 "substantial_edits": summary.get("substantial_edits", 0),
                 "settings": {k: settings[k] for k in SETTINGS if k in settings},
                 "clm_commit": manifest.get("clm_commit"), "tools": summary.get("tools", {}),
+                "upstream_protocol": manifest.get("upstream_protocol", "chat_completions"),
                 "reasoning_effort": manifest.get("reasoning_effort"),
                 "limits": manifest.get("limits", {"search_calls": 50, "fetch_calls": 50}),
                 "managed": row is not None}

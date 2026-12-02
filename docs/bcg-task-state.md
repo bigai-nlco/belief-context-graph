@@ -73,7 +73,7 @@ Assistant 直接建立一级子任务时也要提交 `root_refinement`：引用�
 
 ## Agent 如何使用
 
-BCG Compaction 在原始 User 输入之后以 user role 放置 `<task_state>`；无内容时不发送空消息。最近 5 轮和全部轮次策略使用相同的全局 Task State（默认不设字符上限），这个选择只改变逐轮 `<belief_graph>`。两者均可正交开启 `compaction_task_state_filter`（环境变量 `BCG_COMPACTION_TASK_STATE_FILTER`、CLI `--compaction-task-state-filter`，默认关闭）：以当前活跃 Task State 节点（未完成的 T 任务、整体任务最新进展/未解决缺口/活跃下一步及未归属缺口，排除已报告完成/取消或已回应关闭的条目）为种子，在全图真实关系上做无额外模型调用的 k 跳扩展（`compaction_task_state_hops`，默认 2），按轮次交集筛选每轮保留节点并自动补带对应工具调用；最近 1 个已结束轮次无条件完整保留，筛选后为空的历史轮次跳过不发空块，关系仍要求两端均入选且所有节点保持原本所属轮次与 `v1` 格式不变。前端根任务和子任务的详情也可查看缺口、下一步和进展来源。
+BCG Compaction 保留原始 User 输入，按原始交互轮号（v1 显示为固定的 `Step N`，从 1 开始）排列压缩块，在最后一个压缩块和最近的原始交互之间以 user role 放置 `<task_state>`；无内容时不发送空消息。最近 5 轮和全部轮次策略使用相同的全局 Task State（默认不设字符上限），这个选择只改变逐轮 `<belief_graph>`。两者均可正交开启 `compaction_task_state_filter`（环境变量 `BCG_COMPACTION_TASK_STATE_FILTER`、CLI `--compaction-task-state-filter`，默认关闭）：以当前活跃 Task State 节点（未完成的 T 任务、整体任务最新进展/未解决缺口/活跃下一步及未归属缺口，排除已报告完成/取消或已回应关闭的条目）为种子，在全图真实关系上做无额外模型调用的 k 跳扩展（`compaction_task_state_hops`，默认 2），按轮次交集筛选每轮保留节点并自动补带对应工具调用；最近 1 个已结束轮次无条件完整保留，筛选后为空的历史轮次跳过不发空块，关系仍要求两端均入选且所有节点保持原本所属轮次与 `v1` 格式不变。前端根任务和子任务的详情也可查看缺口、下一步和进展来源。
 
 普通 BCG（非 Compaction）维持既有的原始交互保留策略，将全局 Task State 放在 `<belief_graph>` 中；Compaction 使用上文所述的独立 user 消息。两者共享同一任务状态投影。
 

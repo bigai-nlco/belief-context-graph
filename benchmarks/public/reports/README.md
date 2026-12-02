@@ -101,6 +101,33 @@ records `mode: default` and zero Graph tokens, and uses the same tools, guards
 and Judge as BCG. It still obeys the model context-size limit. An absent
 `context_mode` means BCG; `agent_team` supports BCG only.
 
+For the upstream FrontierAgent `simple` **retention** baseline, select
+`agent.context_mode: simple_default` in the same model profile, or run
+`--pipeline stateful-react-agent --profile simple_default` using the configured
+endpoint. It keeps the latest five tool **results** intact, shortens older long
+results deterministically, and uses no Graph or summary calls. Results are
+recorded separately as `simple_default`.
+
+For FrontierAgent's upstream threshold-triggered `benchmark` context policy, choose `agent.context_mode: benchmark_default` or `--pipeline stateful-react-agent --profile benchmark_default`. It needs no Graph server. The selected model's window sets the trigger (80% by default); this baseline can call the Agent model to summarize older history. In `result.json`, `usage.compaction_summary_usage` is a subset of `usage.agent`, not an additional charge; `compaction_summary_calls` is separate from research turns.
+
+### QUEST context policy
+
+Select **QUEST** in Studio, or run the same CLI twice with separate output directories:
+
+```sh
+for mode in default quest; do
+  .venv/bin/python -m benchmarks.public.runner.run_reports run drb2 \
+    --pipeline stateful-react-agent --profile tools/case_study_studio/profiles/gpt6-luna.yaml \
+    --context-mode "$mode" --task-ids drb2:2 --workers 1 --judge --out "results/drb2-$mode"
+done
+```
+
+This is a context-policy comparison, not a reproduction of the QUEST checkpoint's leaderboard score. Both arms use the same research prompt, model, effort, protocol, tools, sandbox, task IDs, turn/search/fetch/time limits, report format and Judge configuration. Only QUEST enables an automatic tool-free condenser using the same Agent model and generation profile. No Graph service, trained QUEST weights, separate search backend, or benchmark answers are used.
+
+After a tool batch crosses the threshold, the condenser merges the current events and prior state into `dr_state`: search queries, visited sources, and trusted/untrusted/uncertain claims with evidence or outstanding needs. The original question gets the updated state as a suffix; the summarized exchanges are removed. An invalid update leaves history intact. The upstream visit-enabled condenser prompt is from [QUEST revision 536acd47](https://github.com/OSU-NLP-Group/QUEST/tree/536acd47c83d5c1f6f5003b606aa0b8a2400a13f/inference). The adapter translates native tool events and supplies the prior state once. For different model windows, the default threshold is the smaller of the upstream DRB launcher's 80,000 tokens and 80% of the selected input budget. The trigger uses the shared token estimator calibrated by actual input usage. Large states use a deterministic 1.35× backoff capped at the input budget. Set `agent.quest_threshold_tokens` in a profile to pin an explicit threshold.
+
+`run.json` records the threshold and upstream revision. Each trial records updates and failures in `agent/trajectories/quest_condenser.jsonl`. In `result.json`, `usage.research_agent_usage` and `usage.quest_condenser_usage` are separate; **Agent and combined totals already include both**. Research turns and condenser calls are counted separately. The batch summary includes both token breakdowns and per-task means. Check `quest_state_updates`: zero means the task never received a condensed state, not evidence that compaction helped.
+
 `--workers` is concurrent **questions**, not the number of sub-agents. Each worker
 is a separate process. Tool limits are shared across the whole team per question:
 `--search-calls 20`, `--fetch-calls 30`, `--fetch-chars 20000` by default. The outer
@@ -150,7 +177,7 @@ explicitly configured isolated deployment).
 
 ## DRB2 rubric judging
 
-Add `--judge` to a CLI DRB2 run to call the existing Judge after all reports finish:
+Add `--judge` to a CLI DRB2 run to grade each finished report while the Agent generates the remaining reports:
 
 ```bash
 uv run python -m benchmarks.public.runner.run_reports run drb2 \
@@ -158,7 +185,7 @@ uv run python -m benchmarks.public.runner.run_reports run drb2 \
   --workers 3 --out results/drb2-react --judge --judge-workers 3
 ```
 
-Without `--judge`, CLI report generation remains unchanged. `--dry-run` never calls the Judge. The grading step reuses the exact dataset and selection saved for the run, skips already scored reports, and does not rerun the Agent. An incomplete automatic evaluation exits with an error while keeping all reports and partial scores. Retry only grading with the `judge` command below. Shared Studio launches enable this final grading stage automatically for new runs; existing historical runs are not automatically graded.
+Grading starts once a task publishes its terminal `result.json` and has a completed, nonempty report. `--judge-workers` limits concurrent evaluations independently of report workers. Each score is written to the task and the run summary immediately; generation does not wait for the Judge. The existing rubric, model settings and dataset checks are unchanged. Without `--judge`, CLI report generation remains unchanged; `--dry-run` never calls the Judge. Incomplete automatic evaluation exits with an error while keeping the reports and partial scores. Retry only grading with the `judge` command below; already scored reports are skipped by default. Studio enables per-report judging for new launches. Historical runs are not automatically graded.
 
 `judge` grades a finished DRB2 run's saved reports with the official evaluator's
 protocol, ported in [`drb2_judge.py`](drb2_judge.py) from

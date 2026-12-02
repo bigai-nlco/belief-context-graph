@@ -491,6 +491,14 @@ class TaskRunnerMixin:
         is_bcg_workflow = profile.workflow in {
             "stateful-react-agent", "agent_team", "agent_team_report", "agent-team", "agent-team-report",
         }
+        if profile.workflow == "stateful-react-agent":
+            from workflows._shared.context_modes import FRONTIER_BASELINES
+            from workflows.stateful_react_agent.profile import load_react_profile, resolve_context_mode
+
+            # Upstream FrontierAgent renders the prior session turns into the task,
+            # instead of replaying the BCG terminal's raw session_messages.
+            react_cfg = load_react_profile(workflow_profile).get("agent") or {}
+            is_bcg_workflow = resolve_context_mode(react_cfg) not in FRONTIER_BASELINES
         extra_input: dict[str, Any] = {"current_query": current_query}
         if is_bcg_workflow:
             # BCG owns the request projection. Do not summarize the session

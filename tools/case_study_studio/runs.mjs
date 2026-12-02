@@ -1,4 +1,4 @@
-import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, collectRunAgentOptions, matchesRunAgentOption, runAgentFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
+import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, usesBeliefGraph, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, collectRunAgentOptions, matchesRunAgentOption, runAgentFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
 import {mountTaskPicker} from './task-picker.mjs';
 import {mountScoreDetails} from './score-details.mjs';
 import {renderVersion, versionLabel} from './run-version.mjs';
@@ -8,11 +8,16 @@ const escape=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>'
 const num=x=>typeof x==='number'?x.toLocaleString('en-US'):'—';
 const time=x=>x?new Date(x).toLocaleString('zh-CN',{hour12:false}):'—';
 const names={queued:'排队中',starting:'正在启动',running:'运行中',finished:'已结束',finished_with_task_errors:'已结束 · 有失败',completed:'已产出报告',timeout:'超时',cancelled:'已停止',interrupted:'已中断',failed:'启动 / 执行失败',not_run:'未执行',agent_error:'Agent 错误',worker_error:'执行错误',empty_report:'无报告',graph_fallback:'Graph 回退',score_error:'评分错误'};
+const effortLabel=value=>({on:'开启',off:'关闭',none:'none（关闭）'}[value]||value);
+const draftEfforts=new Map();
+const draftWindows=new Map();
+const windowLabel=tokens=>`${tokens/1024}K`;
 Object.assign(names,{judging:'报告评分中',finished_with_judge_errors:'已结束 · 评分未完成'});
 const badge=status=>`<span class="run-status ${escape(status)}">${escape(names[status]||status)}</span>`;
 let user=null,settings=null,selected=Number(new URLSearchParams(location.search).get('run'))||0,refreshTask=null,cancelTarget=0,noticeTimer,refreshFeedbackTimer;
 let suggestedRunTitle='';
 let deleteTarget=null,deletingRun=false;
+let retryTarget=null;
 let taskPicker=null;
 let cachedRuns=[];
 const pendingReviews=new Set();
@@ -153,22 +158,24 @@ function renderList(runs=cachedRuns){
     ?'<div class="run-filter-empty" data-live-key="filter-empty"><p class="muted">没有匹配的运行记录。</p><button type="button" class="button subtle" data-clear-run-filter="true">清除筛选</button></div>'
     :'<p class="muted">暂无测试。点击右上角启动测试。</p>';
   renderLive($('#run-list'),visible.length?visible.map(run=>{
-    const usesGraph=!['default','clm'].includes(run.mode);
+    const usesGraph=usesBeliefGraph(run.mode);
     const tsgTag=usesGraph?(run.task_state_organizer?` · TSG(${escape(modelLabel(run.tsg||'gpt-6-luna'))})`:run.task_state?' · 纯规则 TS':''):'';
     return `<button class="run-item ${run.id===selected?'selected':''}" data-run="${run.id}" data-live-key="run-${run.id}"><div><strong>${escape(run.number)}</strong>${badge(runDisplayStatus(run))}</div><p class="run-name">${escape(run.title)}</p><small class="run-mode-label">${escape(runModeLabel(run))}${run.graph_classification==='decision_model'?' · Decision Model':''}${tsgTag}</small><div><small>${run.ended} / ${run.total} 已结束</small><small>${run.reports} 份报告</small></div><small class="run-version-label">${escape(versionLabel(run))}</small></button>`;
   }).join(''):empty);
 }
 function renderRunConfigChips(run){
-  const usesGraph=!['default','clm'].includes(run.mode);
+  const usesGraph=usesBeliefGraph(run.mode);
   const interval=run.tsg_interval_turns||4;
   const chips=[
     ['上下文模式',contextModeLabel(run.mode)],
     ['Agent 模型',modelLabel(run.agent)||'待启动'],
   ];
+  if(run.agent_reasoning_effort)chips.push(['Agent 思考强度',effortLabel(run.agent_reasoning_effort)]);
+  if(run.context_window)chips.push(['Agent Context Window',windowLabel(run.context_window)]);
   if(usesGraph){
     chips.push(['BCG 模型',modelLabel(run.graph)||'GPT-6-Luna']);
     if(run.mode==='bcg_compaction'){
-      chips.push(['压缩保留',run.compaction_turns==='all'?'全部轮次（不淘汰）':`最近 ${run.compaction_turns??5} 轮`]);
+      chips.push(['压缩保留',run.compaction_turns==='all'?'全部轮次':`最近 ${run.compaction_turns??5} 轮`]);
       chips.push(['TS 节点筛选',run.compaction_task_state_filter?`开启（${run.compaction_task_state_hops??2} 跳）`:'关闭']);
     }
     if(run.task_state===false){
@@ -186,7 +193,9 @@ function renderRunConfigChips(run){
     chips.push(['BCG / TSG','不启用']);
   }
   const limits=[
-    run.workers?`并发 ${run.workers}`:'',
+    run.generation_pool==='remote'?'纯远程池':run.generation_pool==='local'?'本地 vLLM 池':'',
+    run.workers?`并发上限 ${run.workers}`:'',
+    run.allocated_workers!=null?`已分配 ${run.allocated_workers} 个任务位`:'',
     run.max_turns?`上限 ${run.max_turns} 轮`:'',
     run.timeout?`${run.timeout}s`:'',
     run.search_calls!=null||run.fetch_calls!=null?`搜索 ${run.search_calls??'—'} / 抓取 ${run.fetch_calls??'—'}`:'',
@@ -202,17 +211,20 @@ function renderRun(run){
   const scores=runScoreSummary(run.tasks);
   const scoreTotal=scores.points===null?'—':scores.points.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1});
   const annotationText=annotations.total?`已标注 ${annotations.completed} / ${annotations.total} 题`:'暂无可标注任务';
-  const seconds=run.started_at?Math.max(0,(new Date(run.finished_at||Date.now())-new Date(run.started_at))/1000):0;
+  const seconds=run.active_seconds??(run.started_at?Math.max(0,(new Date(run.finished_at||Date.now())-new Date(run.started_at))/1000):0);
+  const failedIds=run.retry_task_ids||[];
+  const retryButton=run.managed&&failedIds.length?`<button type="button" class="button" id="retry-failed" data-run-id="${run.id}" data-number="${escape(run.number)}" data-ids="${escape(failedIds.join(','))}" data-revision="${escape(run.finished_at)}" ${run.can_retry_failed?'':'disabled'} title="只重跑执行失败的题目，不重跑已出报告但评分失败的题目">重跑失败题目（${failedIds.length}）</button>`:'';
   renderLive(current,`<section class="run-heading" data-live-key="heading">
     <span class="eyebrow">${escape(run.number)}</span>
     <div class="run-heading-row">
       <h1>${escape(run.title)}</h1>
-      <div class="run-heading-actions"><a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${run.managed&&['queued','starting','running'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
+      <div class="run-heading-actions"><a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${retryButton}${run.managed&&['queued','starting','running','judging'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':runDisplayStatus(run)==='judging'?'停止评分':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
     </div>
     ${renderRunConfigChips(run)}
     <p>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
     ${run.judge?.enabled?`<p>Report 评分：${run.tasks.filter(t=>t.scoring_status==='official_protocol_scored').length} / ${run.tasks.filter(t=>t.status==='completed').length} 份报告${run.judge.model?` · Judge ${escape(modelLabel(run.judge.model))}`:''}</p>`:''}
     ${renderVersion(run)}
+    ${run.retrying_ids?.length?`<p data-live-key="retry-progress">本次重跑题号：${escape(run.retrying_ids.join('、'))}</p>`:run.last_retry?`<p data-live-key="retry-complete">最近替换：${escape(run.last_retry.task_ids.join('、'))} · ${time(run.last_retry.finished_at)}${run.last_retry.code_version?` · 重跑版本：${escape(versionLabel(run.last_retry))}`:''}</p>`:''}
     </section>
     ${run.error?`<div class="notice amber" data-live-key="run-error">${escape(run.error)}</div>`:''}
     <section class="run-stats" data-live-key="stats">
@@ -230,7 +242,7 @@ function renderRun(run){
     <section class="run-table-wrap" data-live-key="task-table"><table class="run-table"><colgroup><col class="run-col-task"><col class="run-col-status"><col class="run-col-score"><col class="run-col-calls"><col class="run-col-search"><col class="run-col-agent"><col class="run-col-graph"><col class="run-col-reviews"><col class="run-col-result"></colgroup><thead><tr><th>Benchmark / Task</th><th>运行状态</th><th title="LLM Judge 对最终 Report 的评分，满分 100 分">分数</th><th>模型调用 / 轮次</th><th>搜索 / 抓取</th><th>Agent Token</th><th>Graph Token</th><th class="review-names">标注情况</th><th>结果</th></tr></thead><tbody>${run.tasks.map(task=>{
       const mine=task.reviews.find(r=>r.mine);
       const scoreButton=task.score_details_available?`<button type="button" class="button score-view-button" data-score-task="${escape(task.id)}" data-score-benchmark="${escape(task.benchmark)}" data-score-run="${run.id}" data-score-number="${escape(run.number)}" aria-label="查看 Task ${escape(task.id)} 的 Report 评分详情">查看</button>`:'';
-      return `<tr data-live-key="${escape(task.benchmark)}:${escape(task.id)}"><td><strong>${escape(benchmarkLabel(task.benchmark))}</strong><small>${escape(task.id)}</small></td><td class="task-status">${badge(task.status)}${task.duration?`<small>${(task.duration/60).toFixed(1)} 分钟</small>`:''}</td><td class="task-score" data-scoring-status="${escape(task.scoring_status||'official_pending')}"><span class="report-score">${escape(reportScoreLabel(task))}</span>${scoreButton}</td><td>${num(task.calls)} 次<small>第 ${num(task.turn)} 轮</small></td><td>${num(task.searches)} / ${num(task.fetches)}${task.blocked?`<small>${task.blocked} 次来源拦截</small>`:''}</td><td class="task-agent-tokens"><span class="token-total">${num(task.agent_tokens)}</span><small class="token-breakdown"><span>输入 ${num(task.agent_input)}</span><span>输出 ${num(task.agent_output)}</span></small></td><td class="task-graph-tokens"><span class="token-total">${num(task.graph_tokens)}</span><small class="token-breakdown"><span>输入 ${num(task.graph_input)}</span><span>输出 ${num(task.graph_output)}</span></small></td><td class="review-names">${annotationStatus(task)}</td><td><div class="task-review-actions">${canAnnotateTask(task)?`<a class="button ${mine?'':'primary'}" href="${escape(caseLink(run.id,task.benchmark,task.id))}">人工标注</a>`:'<button class="button" disabled title="仅正常完成的任务可以标注">人工标注</button>'}${reviewAction(run,task)}</div></td></tr>`;
+      return `<tr data-live-key="${escape(task.benchmark)}:${escape(task.id)}"><td><strong>${escape(benchmarkLabel(task.benchmark))}</strong><small>${escape(task.id)}</small></td><td class="task-status">${badge(task.status)}${task.duration?`<small>${(task.duration/60).toFixed(1)} 分钟</small>`:''}</td><td class="task-score" data-scoring-status="${escape(task.scoring_status||'official_pending')}"><span class="report-score">${escape(reportScoreLabel(task))}</span>${scoreButton}</td><td>${num(task.calls)} 次<small>第 ${num(task.turn)} 轮</small>${run.mode==='quest'?`<small>归纳 ${num(task.quest_condenser_calls)} 次</small>`:''}</td><td>${num(task.searches)} / ${num(task.fetches)}${task.blocked?`<small>${task.blocked} 次来源拦截</small>`:''}</td><td class="task-agent-tokens" title="${run.mode==='quest'?`含归纳 ${num(task.quest_condenser_tokens)} Token`:'Agent Token'}"><span class="token-total">${num(task.agent_tokens)}</span><small class="token-breakdown"><span>输入 ${num(task.agent_input)}</span><span>输出 ${num(task.agent_output)}</span></small></td><td class="task-graph-tokens"><span class="token-total">${num(task.graph_tokens)}</span><small class="token-breakdown"><span>输入 ${num(task.graph_input)}</span><span>输出 ${num(task.graph_output)}</span></small></td><td class="review-names">${annotationStatus(task)}</td><td><div class="task-review-actions">${canAnnotateTask(task)?`<a class="button ${mine?'':'primary'}" href="${escape(caseLink(run.id,task.benchmark,task.id))}">人工标注</a>`:'<button class="button" disabled title="仅正常完成的任务可以标注">人工标注</button>'}${reviewAction(run,task)}</div></td></tr>`;
     }).join('')}</tbody></table></section>`,{reset:current.dataset.liveRun!==String(run.id)});
   current.dataset.liveRun=String(run.id);
 }
@@ -276,6 +288,13 @@ async function manualRefresh(){
   refreshFeedbackTimer=setTimeout(()=>setState('idle'),1600);
 }
 document.addEventListener('click',async event=>{
+  const retry=event.target.closest('#retry-failed');
+  if(retry&&!retry.disabled){
+    const {runId,number,ids,revision}=retry.dataset;
+    retryTarget={id:Number(runId),confirmation:number,task_ids:ids.split(','),revision:revision||null};
+    $('#retry-description').textContent=`${number} · ${retryTarget.task_ids.length} 道题：${retryTarget.task_ids.join('、')}`;
+    $('#retry-error').textContent='';$('#retry-dialog').showModal();return;
+  }
   const remove=event.target.closest('#delete-run');
   if(remove&&!remove.disabled){
     deleteTarget={id:Number(remove.dataset.runId),number:remove.dataset.runNumber};
@@ -371,10 +390,29 @@ $('#launch-button').addEventListener('click',()=>{
 function updateLaunchModels(){
   const mode=$('#launch-mode').value;
   const profile=settings?.profiles?.find(p=>p.id===$('#launch-profile').value);
+  const effort=$('#launch-agent-effort'),options=profile?.effort_options||[];
+  if(effort.dataset.profile!==(profile?.id||'')){
+    if(effort.dataset.profile&&effort.value)draftEfforts.set(effort.dataset.profile,effort.value);
+    effort.replaceChildren(...options.map(value=>new Option(effortLabel(value),value)));
+    effort.dataset.profile=profile?.id||'';
+    const previous=draftEfforts.get(profile?.id);
+    effort.value=options.includes(previous)?previous:(profile?.default_effort||'');
+  }
+  effort.disabled=!options.length;
+  const selectWindow=$('#launch-context-window'),windows=profile?.context_windows||[];
+  if(selectWindow.dataset.profile!==(profile?.id||'')){
+    if(selectWindow.dataset.profile&&selectWindow.value)draftWindows.set(selectWindow.dataset.profile,selectWindow.value);
+    selectWindow.replaceChildren(...windows.map(w=>new Option(windowLabel(w.tokens),String(w.tokens))));
+    selectWindow.dataset.profile=profile?.id||'';
+    const prior=draftWindows.get(profile?.id);
+    if(windows.some(w=>String(w.tokens)===prior))selectWindow.value=prior;
+  }
+  const windowSpec=windows.find(w=>w.tokens===Number(selectWindow.value));
+  $('#window-hint').textContent=windowSpec?`输入 ${windowSpec.max_input_tokens.toLocaleString('en-US')} · 输出 ${windowSpec.max_output_tokens.toLocaleString('en-US')} tokens`:'';
   const graph=settings?.graph_profiles?.find(p=>p.id===$('#launch-graph-profile').value);
   const tsgList=settings?.tsg_profiles||settings?.graph_profiles||[];
   const tsg=tsgList.find(p=>p.id===$('#launch-tsg-profile').value);
-  const usesGraph=['bcg','bcg_no_retrieval','bcg_compaction'].includes(mode);
+  const usesGraph=usesBeliefGraph(mode);
   const compaction=mode==='bcg_compaction';
   const retainAll=$('#launch-compaction-policy').value==='all';
   const tsFilter=compaction&&$('#launch-compaction-task-state-filter').checked;
@@ -397,6 +435,11 @@ function updateLaunchModels(){
     const agentLimit=profile.max_workers_by_mode?.[mode]??profile.max_workers;
     let max=usesGraph&&graph?Math.min(agentLimit,graph.max_workers):agentLimit;
     if(tsgOn&&tsg)max=Math.min(max,tsg.max_workers);
+    const routes=[profile,...(usesGraph?[graph]:[]),...(tsgOn?[tsg]:[])];
+    const pool=!settings.judge_uses_local_vllm&&routes.every(p=>p?.provider==='litellm')?'remote':'local';
+    const poolLimit=settings.task_pool_limits?.[pool]??settings.global_task_limit??2;
+    max=Math.min(max,poolLimit);
+    $('#launch-pool-note').textContent=`${pool==='remote'?'纯远程池':'本地 vLLM 池'}共享 ${poolLimit} 个任务位，本次最多 ${max}。`;
     const workers=$('#launch-form').elements.workers;
     workers.max=max;workers.value=Math.min(Number(workers.value),max);
   }
@@ -409,13 +452,28 @@ function updateLaunchModels(){
     :'从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。';
   $('#launch-context-info').innerHTML=mode==='default'
     ?'单 Agent Default · 按顺序保留系统提示、用户输入、Assistant 回复和工具结果<br>不建图、不注入 Graph、不按最近两轮裁剪；仍受模型上下文长度限制<br>报告生成后自动进行同一套 LLM Judge 评分'
+    :mode==='simple_default'
+    ?'FrontierAgent simple · 最近 5 条工具结果保留原文，并行结果分别计数；较早的长结果改为简短记录。<br>保留原始问题和 Assistant 交互，不建图，不调用模型生成摘要。'
+    :mode==='benchmark_default'
+    ?`FrontierAgent (Single Agent) · 预计下次输入达到阈值${windowSpec?.frontier_threshold_tokens?'（'+windowSpec.frontier_threshold_tokens.toLocaleString('en-US')+' tokens）':''}时启动分层压缩。<br>先缩短旧工具结果；仍超过目标${windowSpec?.frontier_relief_tokens?'（'+windowSpec.frontier_relief_tokens.toLocaleString('en-US')+' tokens）':''}时，由同一个 Agent 模型摘要较早的交互。不建图。`
+    :mode==='quest'
+    ?`QUEST 上下文策略 · 阈值前保留正常交互，达到阈值${windowSpec?.quest_threshold_tokens?'（'+windowSpec.quest_threshold_tokens.toLocaleString('en-US')+' tokens）':''}后由同一模型归纳搜索、来源和已核验或待核验证据。<br>状态附在原始问题后，替换旧交互；不建图。压缩消耗计入 Agent Token。`
     :mode==='clm'
-    ?'单 Agent CLM · 固定保留 System 和初始用户任务<br>模型通过 Bash 编辑历史 Context 文件，自行整理任务状态和证据；有效输入预算 26,624 tokens，不建图<br>逐轮保存编辑前后 Context 与模型 I/O；报告生成后自动进行同一套 LLM Judge 评分'
+    ?`单 Agent CLM · 固定保留 System 和初始用户任务<br>模型可主动编辑历史 Context 文件。回退阈值：${windowSpec?.clm_threshold_tokens?windowSpec.clm_threshold_tokens.toLocaleString('en-US')+' tokens':'以运行时配置为准'}；超过才回退最近交互，预算提醒本身不触发自动压缩。<br>逐轮保存编辑前后 Context 与模型 I/O；报告生成后自动进行同一套 LLM Judge 评分`
     :compaction
-    ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块；最近 2 轮完整保留原始交互（含工具原文）。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮完整保留，空轮跳过。':retainAll?'历史持续累积，仍受 Agent 模型上下文上限约束。':''}<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>${graphInfo} · 报告生成后进行 LLM Judge 评分`
+    ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块；最近 2 轮完整保留原始交互（含工具原文）。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮不做节点筛选，空轮跳过。':''}${retainAll?'超过模型可用输入窗口时，从最旧的完整轮次开始移除。':''}<br>保留原始用户输入。压缩块使用 User 角色，按原始轮号排列；全局 Task State 位于压缩块之后、最近原始交互之前。只展示两端均在保留范围内的关系。<br>${graphInfo} · 报告生成后进行 LLM Judge 评分`
     :`单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>${graphInfo} · 报告生成后自动进行 LLM Judge 评分`;
 }
-for(const selector of ['#launch-profile','#launch-graph-profile','#launch-mode','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
+$('#launch-profile').addEventListener('change',event=>{
+  // Also preselect disabled components, without enabling them. Other changes preserve manual overrides.
+  const id=event.currentTarget.value;
+  for(const select of [$('#launch-graph-profile'),$('#launch-tsg-profile')]){
+    if([...select.options].some(option=>option.value===id))select.value=id;
+  }
+  updateLaunchModels();
+});
+$('#launch-context-window').addEventListener('change',updateLaunchModels);
+for(const selector of ['#launch-graph-profile','#launch-mode','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
 $('#launch-compaction-turns').addEventListener('input',updateLaunchModels);
 $('#launch-form').addEventListener('submit',async event=>{
   event.preventDefault();const button=event.submitter;button.disabled=true;$('#launch-error').textContent='';
@@ -425,6 +483,8 @@ $('#launch-form').addEventListener('submit',async event=>{
     const ids=taskPicker.value();
     const tasks={drb2:ids};
     const body={title:form.get('title'),profile:form.get('profile'),mode:form.get('mode'),tasks,task_state:['bcg','bcg_compaction'].includes(form.get('mode'))||form.has('task_state')};
+    if(form.has('agent_reasoning_effort'))body.agent_reasoning_effort=form.get('agent_reasoning_effort');
+    body.context_window=Number(form.get('context_window'));
     if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&form.get('graph_profile')){
       body.graph_profile=form.get('graph_profile');
       body.graph_classification='graph_model';
@@ -446,8 +506,24 @@ $('#cancel-form').addEventListener('submit',async event=>{
   try{await api(`runs/${cancelTarget}/cancel`,{method:'POST',body:{}});event.target.reset();$('#cancel-dialog').close();notice('已请求停止；正在保留记录并关闭本次专用 Graph 服务');await refresh();}
   catch(error){$('#cancel-error').textContent=error.message;}finally{event.submitter.disabled=false;}
 });
+$('#retry-form').addEventListener('submit',async event=>{
+  event.preventDefault();const button=$('#retry-submit');if(!retryTarget||button.disabled)return;
+  button.disabled=true;const {id,...body}=retryTarget;$('#retry-error').textContent='';
+  const closers=$('#retry-form').querySelectorAll('[data-close]');for(const el of closers)el.disabled=true;
+  try{const r=await api(`runs/${id}/retry-failed`,{method:'POST',body});$('#retry-dialog').close();notice(`${r.number} 的 ${r.task_ids.length} 道失败题已加入队列`);await refresh();}
+  catch(error){$('#retry-error').textContent=error.message;}finally{button.disabled=false;for(const el of closers)el.disabled=false;}
+});
+$('#retry-dialog').addEventListener('cancel',event=>{if($('#retry-submit').disabled)event.preventDefault();});
 $('#delete-confirmation').addEventListener('input',()=>{
   $('#delete-submit').disabled=deletingRun||$('#delete-confirmation').value.trim()!==deleteTarget?.number;
+});
+$('#delete-confirmation').addEventListener('keydown',event=>{
+  if(event.key!=='Tab'||event.shiftKey||event.altKey||event.ctrlKey||event.metaKey||event.isComposing)return;
+  const field=event.currentTarget,number=deleteTarget?.number;
+  if(!number||deletingRun||!$('#delete-dialog').open||field.value===number||!number.startsWith(field.value.toUpperCase()))return;
+  event.preventDefault();
+  field.value=number;
+  field.dispatchEvent(new Event('input',{bubbles:true}));
 });
 $('#delete-dialog').addEventListener('cancel',event=>{if(deletingRun)event.preventDefault();});
 $('#delete-form').addEventListener('submit',async event=>{

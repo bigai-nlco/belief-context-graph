@@ -44,6 +44,10 @@ from frontier_agent.core.runtime.loop.agent_loop import run_agent_loop
 from frontier_agent.core.runtime.loop.budget_consistency import (
     check_context_budget,
 )
+from frontier_agent.core.runtime.loop.compact import KeepLastNToolResultsCompactor
+from frontier_agent.core.runtime.loop.tiered_compact import (
+    InputTokenGauge, InputTokenThresholdPolicy, TieredCompactor, compaction_trigger_tokens,
+)
 from frontier_agent.core.runtime.loop.llm_client import bind_temperature, extract_model_name
 from frontier_agent.core.runtime.loop.model_profile import (
     ModelProfile,
@@ -79,6 +83,7 @@ from plugins.tools._sandbox import (
     set_task_sandbox,
 )
 from plugins.tools.task_board import build_task_board_observer, clear_board
+from workflows._shared.context_modes import FRONTIER_BASELINES, GRAPH_MODES
 from workflows.stateful_react_agent._runtime import (
     ReactToolResultPostProcessor,
     _minimal_best_effort_answer,
@@ -647,11 +652,15 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
         reasoning_only_max_tokens,
         logical_call_timeout_s,
     ) = _resolve_runaway_guardrails(agent_cfg)
-    history_policy = resolve_history_policy(agent_cfg)
     max_input_tokens = int(agent_cfg.get("max_input_tokens", 0) or 0)
     context_mode = resolve_context_mode(agent_cfg)
-    bcg_settings = BCGSettings.from_react_agent(agent_cfg) if context_mode != "default" else None
+    frontier_baseline = context_mode in FRONTIER_BASELINES
+    tiered = context_mode == "benchmark_default"
+    history_policy = resolve_history_policy({"thinking_in_history": True} if frontier_baseline else agent_cfg)
+    bcg_settings = BCGSettings.from_react_agent(agent_cfg) if context_mode in GRAPH_MODES else None
     max_len = int(agent_cfg.get("max_len", 0) or 0)
+    if tiered and max_len <= 0:
+        raise ValueError("FrontierAgent (Single Agent) requires a positive agent.max_len (the served model's context window)")
     # See the sibling call in agent_team: the sglang doctor covers the compose
     # path only, and nothing checked the values the loop is actually built from.
     check_context_budget(
@@ -900,8 +909,8 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
             "refusing unisolated host fallback"
         )
 
-    # All modes keep the transcript. Both BCG modes project the model request;
-    # Default sends ordinary chronological history directly to the provider.
+    # Only graph modes wrap the provider; the FrontierAgent baselines manage
+    # history inside AgentCore's native loop.
     session_root = os.environ.get("APODEX_RUN_DIR", "").strip()
     trajectory_dir = _resolve_trajectory_dir(state, ctx.task_id)
     task_record_dir = (
@@ -921,13 +930,21 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
         if not direct:
             tools.append(memory.recovery_tool())
             tool_names.append("bcg_recover")
-        request_llm = BCGClient(llm, memory)
+        if memory.uses_compaction_window:
+            from workflows.stateful_react_agent.bcg.window import WindowLimits, local_chat_counter
+
+            llm_cfg = (profile or {}).get("llm") or {}
+            request_llm = BCGClient(llm, memory, limits=WindowLimits(
+                context=max_len or int(llm_cfg.get("context_window") or 0), max_input=max_input_tokens,
+                default_output=int(llm_cfg.get("max_tokens") or getattr(llm, "max_completion_tokens", 0) or 0),
+                counter=local_chat_counter(llm_cfg),
+            ))
+        else:
+            request_llm = BCGClient(llm, memory)
 
     event_store = registry.get_optional(EventStore)
     model_name = extract_model_name(llm)
-    answer_guard = VisibleAnswerGuard(graph_compaction=context_mode == "bcg_compaction")
     observers: list[Any] = [
-        answer_guard,
         LeakedToolCallRetryObserver(tool_names=tool_names),
         RichConsoleObserver(),
         TrajectoryFileObserver(
@@ -940,6 +957,32 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
         ),
         ReactStepTracker(),
     ]
+    context_options: dict[str, Any]
+    if tiered:
+        # The gauge and compactor are attached after the other observers below.
+        context_options = {
+            "compact_after_turns": int(agent_cfg.get("compact_after_turns", 0)),
+            "context_token_limit": int(agent_cfg.get("context_token_limit", 180_000)),
+            "keep_recent": max(6, 3 * int(agent_cfg.get("keep_recent_turns", 5))),
+        }
+    elif frontier_baseline:
+        context_options = {
+            "compactor": KeepLastNToolResultsCompactor(keep_tool_result=5),
+            "compaction_policy": None,
+            "compact_after_turns": 0,
+            "context_token_limit": 180_000,
+            "keep_recent": 15,
+        }
+    else:
+        answer_guard = VisibleAnswerGuard(graph_compaction=context_mode == "bcg_compaction")
+        observers.insert(0, answer_guard)
+        retention = PreserveTranscriptPolicy()
+        context_options = {
+            "system_addendum_per_call": answer_guard.retry_instruction,
+            "system_addendum_per_call_role": "user",
+            "compactor": retention,
+            "compaction_policy": retention,
+        }
     if memory is not None:
         observers.append(BCGObserver(memory))
     if not direct:
@@ -961,9 +1004,12 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
         # The reserved turns above are tool-enabled so artifacts can still be
         # completed.  Strip tools only for the actual landing turn.
         observers.append(LastTurnForcer(terminal_tool=""))
-    if max_input_tokens > 0:
+    # All-history Compaction checks the projected wire request itself; the generic
+    # observer would terminate a recoverable run on the previous turn's usage.
+    if max_input_tokens > 0 and not (memory is not None and memory.uses_compaction_window):
         observers.append(ContextSizeGuard(
             max_input_tokens=max_input_tokens,
+            force_compaction_first=tiered,
         ))
     # Stop-loss, both no-ops unless the profile opts in (see above).
     if stuck_hint_after > 0 and not direct:
@@ -1058,6 +1104,33 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     if extra_observers:
         observers.extend(list(extra_observers))
 
+    if context_mode == "quest":
+        from workflows.stateful_react_agent.quest import QuestCondenser
+
+        gauge = InputTokenGauge()
+        observers.append(gauge)
+        condenser = QuestCondenser(llm, trajectory_dir, profile, gauge, llm_timeout)
+        context_options.update(compactor=condenser, compaction_policy=condenser)
+    elif tiered:
+        # Same gauge, ordering, trigger, relief target and summary client as
+        # FrontierAgent benchmark (2251856). A fresh gauge belongs to each loop.
+        from plugins.tools._overflow import default_compaction_spill
+        from workflows.stateful_react_agent.benchmark_summary import SummaryUsageRecorder
+
+        gauge = InputTokenGauge()
+        observers.append(gauge)
+        context_options.update(
+            compaction_policy=InputTokenThresholdPolicy(gauge, compaction_trigger_tokens(max_len)),
+            compactor=TieredCompactor(
+                keep_tool_result=int(agent_cfg.get("tier1_keep_tool_result", 5)),
+                summary_llm=SummaryUsageRecorder(llm, trajectory_dir),
+                relief_target=int(max_len * 0.6),
+                gauge=gauge,
+                spill=default_compaction_spill() if _flag(agent_cfg.get("compaction_spill"), default=False) else None,
+                summary_retry_timeout_s=llm_timeout,
+            ),
+        )
+
     sandbox = None
     sb_token = None
     if not direct:
@@ -1071,8 +1144,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     # of the required bwrap isolation.
     # Overridable via BASH_ALLOWLIST_MODE (env wins in resolve_mode()).
     policy_token = set_policy_mode("enforce")
-    retention = PreserveTranscriptPolicy()
-    initial_messages = state.get("session_messages")
+    initial_messages = None if frontier_baseline else state.get("session_messages")
     if initial_messages:
         # Refresh workflow/environment instructions, preserving prior user and
         # provider messages verbatim rather than flattening them into a prompt.
@@ -1103,12 +1175,8 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
                 reasoning_only_max_tokens=reasoning_only_max_tokens,
                 logical_call_timeout_s=logical_call_timeout_s,
                 loop_policy=_loop_policy(),
-                # This addendum exists only on the retry request, not in the transcript.
-                system_addendum_per_call=answer_guard.retry_instruction,
-                system_addendum_per_call_role="user",
-                compactor=retention,
-                compaction_policy=retention,
                 tool_result_post_processor=ReactToolResultPostProcessor(),
+                **context_options,
             ),
             model_profile=model_profile,
             history_policy=history_policy,

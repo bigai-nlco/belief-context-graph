@@ -8,7 +8,7 @@
   <script type="module" src="./runs.mjs"></script>
 </head>
 <body class="runs-page">
-  <header class="runs-header"><a class="runs-brand" href="./"><img src="./icon.svg" width="32" height="32" alt=""><strong>BCG</strong><span class="runs-brand-label">RUNS &amp; ANNOTATIONS</span></a><div class="runs-actions"><span id="connection" role="status">正在连接…</span><a class="button" href="./clm.html">CLM 实验</a><a class="button" href="./review-pipeline.html">AI Review 方法</a><button class="button" id="identity-button">标注身份</button><button class="button primary" id="launch-button">＋ 启动测试</button></div></header>
+  <header class="runs-header"><a class="runs-brand" href="./"><img src="./icon.svg" width="32" height="32" alt=""><strong>BCG</strong><span class="runs-brand-label">RUNS &amp; ANNOTATIONS</span></a><div class="runs-actions"><span id="connection" role="status">正在连接…</span><a class="button" href="./task-state-examples.html">Task State 示例</a><a class="button" href="./review-pipeline.html">AI Review 方法</a><button class="button" id="identity-button">标注身份</button><button class="button primary" id="launch-button">＋ 启动测试</button></div></header>
   <div class="runs-layout"><aside class="runs-sidebar" aria-labelledby="runs-list-title" tabindex="0">
     <header class="runs-sidebar-head"><div class="runs-sidebar-title"><h2 id="runs-list-title">测试运行</h2><button id="refresh-button" class="button ghost refresh-button" type="button" data-state="idle" aria-busy="false">
     <svg class="refresh-symbol refresh-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5"/></svg>
@@ -28,6 +28,9 @@
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg_compaction"><span>BCG Compaction</span><small data-mode-count="bcg_compaction">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="bcg"><span>BCG</span><small data-mode-count="bcg">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="default"><span>Default</span><small data-mode-count="default">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="simple_default"><span>Simple Default</span><small data-mode-count="simple_default">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="benchmark_default"><span>FrontierAgent (Single Agent)</span><small data-mode-count="benchmark_default">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="quest"><span>QUEST</span><small data-mode-count="quest">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-mode-option" value="clm"><span>CLM</span><small data-mode-count="clm">0</small></label>
           </div>
         </details>
@@ -38,6 +41,7 @@
           <div class="runs-mode-menu" id="run-agent-menu" role="group" aria-label="选择 Agent 模型（可多选）">
             <label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="Qwen3.5-9B"><span>Qwen3.5-9B</span><small data-agent-count="Qwen3.5-9B">0</small></label>
             <label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="gpt-6-luna"><span>GPT-6-Luna</span><small data-agent-count="gpt-6-luna">0</small></label>
+            <label class="runs-mode-option"><input type="checkbox" name="run-agent-option" value="gpt-6-sol"><span>GPT-6-Sol</span><small data-agent-count="gpt-6-sol">0</small></label>
           </div>
         </details>
       </div>
@@ -98,17 +102,19 @@
       <div class="launch-dialog-body">
         <div class="launch-grid launch-name-fields">
           <label class="field"><span>测试名称</span><input name="title" required maxlength="100" autocomplete="off"></label>
-          <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile"></select></label>
+          <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile" aria-describedby="agent-model-hint"></select><small id="agent-model-hint">切换时同步选择 BCG 和 TSG 模型，之后可分别调整。</small></label>
+          <label class="field"><span>Agent 思考强度</span><select name="agent_reasoning_effort" id="launch-agent-effort" required disabled></select></label>
+          <label class="field"><span>Agent Context Window</span><select name="context_window" id="launch-context-window" aria-describedby="window-hint" required></select><small id="window-hint"></small></label>
+          <label class="field"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg_compaction" selected>BCG Compaction</option><option value="bcg">BCG</option><option value="default" disabled>Default</option><option value="simple_default" disabled>Simple Default</option><option value="benchmark_default" disabled>FrontierAgent (Single Agent)</option><option value="quest" disabled>QUEST</option><option value="clm" disabled>CLM</option></select></label>
           <label class="field"><span>BCG 模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
-          <label class="field launch-context-mode"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg_compaction" selected>BCG Compaction</option><option value="bcg">BCG</option><option value="default" disabled>Default</option><option value="clm" disabled>CLM</option></select></label>
-          <label class="field" id="launch-compaction-field"><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy"><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（不淘汰）</option></select></label>
+          <label class="field" id="launch-compaction-field"><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy"><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（超窗时移除最旧轮次）</option></select></label>
           <label class="field" id="launch-compaction-count-field"><span>保留轮数</span><input name="compaction_turns" id="launch-compaction-turns" type="number" required min="1" max="300" value="5"></label>
           <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">纯规则投影（不调 TSG 模型）</option><option value="on">TSG 模型周期编排（每 4 轮）</option></select></label>
           <label class="field" id="launch-tsg-field"><span>TSG 模型</span><select name="tsg_profile" id="launch-tsg-profile" disabled></select></label>
         </div>
         <label class="field task-state-setting" id="launch-compaction-filter-field"><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter"> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
         <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
-        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块；最近 2 轮完整保留原始交互（含工具原文）。<br>保留原始用户输入；全局 Task State 紧随初始问题，压缩块使用 User 角色。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
+        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块；最近 2 轮完整保留原始交互（含工具原文）。<br>保留原始用户输入。压缩块使用 User 角色，按原始轮号排列；全局 Task State 位于压缩块之后、最近原始交互之前。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
         <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
           <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
           <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
@@ -125,7 +131,7 @@
           </details>
         </section>
         <div class="launch-grid">
-          <label class="field"><span>任务并发</span><input name="workers" type="number" required min="1" max="1" value="1"></label>
+          <label class="field"><span>任务并发</span><input name="workers" type="number" aria-describedby="launch-pool-note" required min="1" max="1" value="1"><small id="launch-pool-note"></small></label>
           <label class="field"><span>单题时间上限（秒）</span><input name="timeout" type="number" required min="60" max="14400" value="3600"></label>
           <label class="field"><span>单题最大轮数</span><input name="max_turns" type="number" required min="1" max="300" value="200"></label>
           <label class="field"><span>搜索次数上限（0 不限制）</span><input name="search_calls" type="number" required min="0" max="2000" value="50"></label>
@@ -136,12 +142,21 @@
       </div>
     </form>
   </dialog>
-  <dialog id="cancel-dialog" class="studio-dialog"><form id="cancel-form"><div class="dialog-header"><h2>停止这次测试</h2><button type="button" class="icon-button" data-close="cancel-dialog" aria-label="关闭"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p>保留已有结果和轨迹。只停止本次任务与专用建图服务，不关闭共用的 vLLM。</p><p id="cancel-error" class="form-error" role="alert"></p><button class="button primary" type="submit">确认停止</button></form></dialog>
+  <dialog id="cancel-dialog" class="studio-dialog"><form id="cancel-form"><div class="dialog-header"><h2>停止这次测试</h2><button type="button" class="icon-button" data-close="cancel-dialog" aria-label="关闭"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p>只停止这次运行的报告生成或评分，保留已有报告、评分和轨迹。不影响其他运行或共享 vLLM。</p><p id="cancel-error" class="form-error" role="alert"></p><button class="button primary" type="submit">确认停止</button></form></dialog>
+  <dialog id="retry-dialog" class="studio-dialog" aria-labelledby="retry-title" aria-describedby="retry-description">
+    <form id="retry-form">
+      <div class="dialog-header"><h2 id="retry-title">重跑失败题目</h2><button type="button" class="icon-button" data-close="retry-dialog" aria-label="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p id="retry-description"></p>
+      <p>沿用原配置重跑，仅对新产出的有效报告评分。新结果覆盖原题记录，并永久删除该题的旧轨迹、Graph 和标注。没有产出新结果时保留原记录。其他题目不变，整批统计重新汇总。如果标注或题目状态发生变化，需重新生成整批 AI 总结。</p>
+      <p id="retry-error" class="form-error" role="alert"></p>
+      <div class="delete-actions"><button type="button" class="button" data-close="retry-dialog">取消</button><button type="submit" class="button primary" id="retry-submit">确认重跑</button></div>
+    </form>
+  </dialog>
   <dialog id="delete-dialog" class="studio-dialog delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
     <form id="delete-form">
       <div class="dialog-header"><h2 id="delete-title">删除运行</h2><button type="button" class="icon-button" data-close="delete-dialog" aria-label="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <p id="delete-description">将永久删除 <strong id="delete-number"></strong> 的结果、轨迹、Graph 记录，以及所有人的人工标注、AI 标注和总结。此操作无法撤销，不影响其他运行。</p>
-      <label class="field"><span>输入运行编号确认删除</span><input id="delete-confirmation" name="confirmation" type="text" autocomplete="off" spellcheck="false" required aria-describedby="delete-error"></label>
+      <label class="field"><span>输入运行编号确认删除 <small class="muted">（按 <kbd>Tab</kbd> 补全）</small></span><input id="delete-confirmation" name="confirmation" type="text" autocomplete="off" spellcheck="false" required aria-describedby="delete-error"></label>
       <p id="delete-error" class="form-error" role="alert"></p>
       <div class="delete-actions"><button type="button" class="button" data-close="delete-dialog">取消</button><button id="delete-submit" type="submit" class="button delete-confirm" disabled>永久删除</button></div>
     </form>

@@ -28,7 +28,7 @@ export function renderVersion(run){
       ${item('记录时间',escape(v.captured_at||'未记录'))}
       ${hashRow('运行源码 / 配置指纹',v.source_sha256)}
       ${hashRow('Agent 源码指纹',v.agent_sha256)}
-      ${run.mode==='default'?'':hashRow('Graph 源码指纹',v.graph_sha256)}
+      ${['default','simple_default','benchmark_default','quest'].includes(run.mode)?'':hashRow('Graph 源码指纹',v.graph_sha256)}
       ${hashRow('依赖锁文件 uv.lock',v.lock_sha256)}
     </dl><p class="version-note">记录启动时的本地代码，未校验是否已推送到 GitHub。指纹用于区分代码内容，不代替源码备份；运行中修改代码不会更新此记录。</p>
     ${v.fingerprint_complete===false?'<p class="version-warning">部分源码无法读取，指纹不完整。</p>':''}</div>

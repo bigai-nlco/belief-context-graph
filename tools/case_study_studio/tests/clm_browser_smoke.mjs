@@ -63,7 +63,8 @@ try{
     await shot('context-output-'+width+'.png');
   }
   await cmd('Page.navigate',{url:origin+'/'});
-  await until(()=>evaluate('!!document.querySelector(\'a[href="./clm.html"]\')'),'run center link');
+  await until(()=>evaluate('!!document.querySelector(".runs-header #launch-button")'),'run center header');
+  assert.equal(await evaluate('!!document.querySelector(\'.runs-header a[href="./clm.html"]\')'),false,'no standalone CLM link in the run center header');
   assert(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'run center mobile width');
   await shot('run-center-mobile.png');
   assert.deepEqual(errors,[]);

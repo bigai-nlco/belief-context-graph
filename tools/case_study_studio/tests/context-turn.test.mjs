@@ -153,6 +153,8 @@ for (const role of ['user','assistant']) test(`compaction evidence preserves the
   const before=structuredClone(c),context=c.contexts[0];
   const expected=`### Task State · user\n\n[T11] Goal in progress\n\n### 第 2 轮压缩交互 · ${role}\n\n[B12] Earlier evidence\n\n### 第 3 轮压缩交互 · ${role}\n\n[B14] Updated claim\n[B14] depends_on [B12]`;
   assert.equal(contextBeliefText(context),expected);
+  const current={...context,raw:{...context.raw,task_state:{placement:'after_graph_before_raw'}}};
+  assert.equal(contextBeliefText(current),expected.slice(expected.indexOf('### 第'))+'\n\n### Task State · user\n\n[T11] Goal in progress');
   const turn=contextTurn(c,context);
   assert.equal(turn.status,'matched');
   assert.equal(eventBeliefContext(c,eventFromTrajectory(c,'record:'+turn.assistant.id)).text,expected);

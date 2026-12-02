@@ -591,9 +591,12 @@ def test_real_agent_loop_four_tool_steps_then_answer(tmp_path):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", [None, "bcg", "bcg_no_retrieval", "bcg_compaction", "default"])
+@pytest.mark.parametrize("mode", [None, "bcg", "bcg_no_retrieval", "bcg_compaction", "bcg_compaction_all", "default", "simple_default", "benchmark_default"])
 @pytest.mark.parametrize("report_tools", [False, True])
 def test_production_react_node_selects_context_mode(tmp_path, monkeypatch, mode, report_tools):
+    all_steps = mode == "bcg_compaction_all"
+    if all_steps:
+        mode = "bcg_compaction"
     # A stale retrieval env must not override single-agent recent-step selection.
     monkeypatch.setenv("BCG_RETRIEVAL", "focused")
     from contextlib import nullcontext
@@ -626,7 +629,7 @@ def test_production_react_node_selects_context_mode(tmp_path, monkeypatch, mode,
             self.inputs.append(copy.deepcopy(messages))
             n = len(self.inputs)
             names = [t["function"]["name"] for t in kwargs.get("tools") or []]
-            assert ("bcg_recover" in names) == (mode != "default")
+            assert ("bcg_recover" in names) == (mode not in ("default", "simple_default", "benchmark_default"))
             if report_tools:
                 assert set(names) - {"bcg_recover"} == {
                     "web_search", "web_fetch", "read_source", "find_in_source", "run_python_code",
@@ -675,9 +678,18 @@ def test_production_react_node_selects_context_mode(tmp_path, monkeypatch, mode,
     }
     if mode is not None:
         profile["agent"]["context_mode"] = mode
+    if mode == "benchmark_default":
+        profile["agent"]["max_len"] = 65536
     if mode == "bcg_compaction":
-        profile["agent"]["bcg"] = {"compaction_turns": 3}
-    if mode == "default":
+        profile["agent"]["bcg"] = {"compaction_turns": "all" if all_steps else 3}
+    if all_steps:
+        from workflows.stateful_react_agent.bcg import window
+
+        profile["agent"].update(max_len=1500, max_input_tokens=1400)
+        profile["llm"] = {"max_tokens": 200}
+        monkeypatch.setattr(window, "local_chat_counter", lambda _: lambda msgs, tools:
+                            1000 + 100 * sum(str(m.get("content")).startswith("<belief_graph>") for m in msgs))
+    if mode in ("default", "simple_default", "benchmark_default"):
         profile["agent"]["bcg"] = {"url": "not-a-graph-url"}
         def no_memory(*args, **kwargs):
             raise AssertionError("Default must not construct BCGMemory")
@@ -720,7 +732,7 @@ def test_production_react_node_selects_context_mode(tmp_path, monkeypatch, mode,
         assert "READ-ONLY approved source text" in provider.inputs[0][0]["content"]
         assert "pip install" not in provider.inputs[0][0]["content"]
         assert {e["tool"] for e in policy.trace} == {"read_source"}
-    if mode == "default":
+    if mode in ("default", "simple_default", "benchmark_default"):
         assert [len(request) for request in provider.inputs] == [2, 4, 6, 8, 10]
         for request in provider.inputs:
             assert request[0]["role"] == "system"
@@ -745,6 +757,9 @@ def test_production_react_node_selects_context_mode(tmp_path, monkeypatch, mode,
         assert [len(request) for request in provider.inputs] == [3, 4, 5, 6, 6]
         assert result["bcg"]["retrieval_strategy"] == "compaction"
         assert result["bcg"]["selector_result"]["agent_step_numbers"] == [2, 3, 4]
+        if all_steps:
+            audit = result["bcg"]["compaction_window"]
+            assert (audit["input_limit_tokens"], audit["omitted_through_step"], audit["provider_overflow_retries"]) == (1300, 1, 0)
         for request in provider.inputs:
             assert [m["role"] for m in request[:3]] == ["system", "user", "user"]
             assert "<task_state>" in request[2]["content"]

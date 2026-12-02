@@ -12,7 +12,7 @@ from tools.case_study_studio.control import APIError, alive, read_json, safe_chi
 if TYPE_CHECKING:
     from tools.case_study_studio.control import Control
 
-ACTIVE = {"queued", "starting", "running"}
+ACTIVE = {"queued", "starting", "running", "judging"}
 
 
 def blocked_reason(status: str, ai_statuses: list[str], summary_statuses: list[str]) -> str:
@@ -59,6 +59,8 @@ def delete_run(control: Control, run_id: int, user: dict, confirmation: object) 
                 row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
                 if row is None:
                     raise APIError(404, "找不到这个运行编号")
+                if db.execute("SELECT 1 FROM run_retries WHERE run_id=?", (run_id,)).fetchone():
+                    raise APIError(409, "请等待重跑及文件清理结束后再删除")
                 root = _directory(control.results, row["source"])
                 if root == control.results / "studio":
                     raise APIError(409, "不能删除运行的公共目录")

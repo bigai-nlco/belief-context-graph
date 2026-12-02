@@ -116,13 +116,6 @@ def injected_graph_text(audit: dict) -> str | None:
         if not isinstance(messages, list):
             return None
         parts = []
-        task = audit.get("task_state_message") or {}
-        if task.get("role") == "user" and isinstance(task.get("content"), str):
-            match = re.fullmatch(r"<task_state>\s*([\s\S]*?)\s*</task_state>", task["content"])
-            if not match:
-                return None
-            if match[1]:
-                parts.append("### Task State · user\n\n" + match[1])
         for message in messages:
             if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
                     or not isinstance(message.get("content"), str)
@@ -132,6 +125,17 @@ def injected_graph_text(audit: dict) -> str | None:
             if not match:
                 return None
             parts.append(f"### 第 {message['agent_step']} 轮压缩交互 · {message['role']}\n\n" + match[1])
+        task = audit.get("task_state_message") or {}
+        if task.get("role") == "user" and isinstance(task.get("content"), str):
+            match = re.fullmatch(r"<task_state>\s*([\s\S]*?)\s*</task_state>", task["content"])
+            if not match:
+                return None
+            if match[1]:
+                section = "### Task State · user\n\n" + match[1]
+                if (audit.get("task_state") or {}).get("placement") == "after_graph_before_raw":
+                    parts.append(section)
+                else:
+                    parts.insert(0, section)
         return "\n\n".join(parts)
     blocks = re.findall(r"<belief_graph>([\s\S]*?)</belief_graph>", audit.get("system_memory", ""))
     return blocks[0].strip() if len(blocks) == 1 else None
@@ -163,8 +167,9 @@ def prepare_case(source: Path) -> dict[str, Any]:
                 continue
             call = row.get("turn")
             matches = injections.get((owner(name), str(call)), [])
-            unique = {json.dumps({k: m.get(k) for k in ("system_memory", "graph_chars", "fallback",
-                       "context_mode", "compacted_messages", "task_state_message")}, sort_keys=True)
+            unique = {(json.dumps({k: m.get(k) for k in ("system_memory", "graph_chars", "fallback",
+                       "context_mode", "compacted_messages", "task_state_message")}, sort_keys=True),
+                       (m.get("task_state") or {}).get("placement") == "after_graph_before_raw")
                       for m in matches}
             match = matches[0] if len(unique) == 1 else None
             graph_text, status = "", "missing" if not matches else "ambiguous"

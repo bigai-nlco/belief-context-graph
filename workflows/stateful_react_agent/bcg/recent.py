@@ -8,7 +8,6 @@ from .client import GraphError
 from .messages import Projection
 from .rendering import _nodes, full_graph_selection
 
-
 CompactionTurns = int | Literal["all"]
 
 
@@ -53,6 +52,7 @@ def recent_step_selection(
 
 def step_window_selection(
     snapshot: dict[str, Any], plan: Projection, count: CompactionTurns, *, turn_offset: int = 1,
+    omit_through: int = 0,
 ) -> tuple[dict[str, Any], dict[int, int]]:
     """Select complete interactions and map each node to its latest owning step.
 
@@ -64,7 +64,7 @@ def step_window_selection(
     if ((count != "all" and (type(count) is not int or count < 1))
             or len(plan.evicted_step_turn_indices) != plan.evicted_steps):
         raise GraphError("invalid_recent_graph_step_window")
-    first = 0 if count == "all" else max(0, plan.evicted_steps - count)
+    first = min(omit_through, plan.evicted_steps) if count == "all" else max(0, plan.evicted_steps - count)
     turn_steps = {turn + turn_offset: step for step in range(first, plan.evicted_steps)
                   for turn in plan.evicted_step_turn_indices[step]}
     nodes = _nodes(snapshot)

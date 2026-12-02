@@ -74,7 +74,7 @@ def test_requires_exact_confirmation(control: Control, confirmation: object) -> 
     assert control.directory(control.row(1)).is_dir()
 
 
-@pytest.mark.parametrize("status", ["queued", "starting", "running"])
+@pytest.mark.parametrize("status", ["queued", "starting", "running", "judging"])
 def test_running_or_queued_test_cannot_be_deleted(control: Control, status: str) -> None:
     user = control.register("user")["user"]
     with control.connect() as db:

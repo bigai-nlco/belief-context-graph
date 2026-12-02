@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from apodex.agent_tools import RISK_SAFE, assess_tool_risk
 from apodex.config import ModelConfig
 from apodex.render import Renderer
@@ -88,5 +90,42 @@ def test_react_passes_verbatim_history_and_checkpoints_each_step(tmp_path, monke
             "Second follow-up",
         ]
         assert session._inbox is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["simple_default", "benchmark_default"])
+def test_frontier_default_followup_uses_frontier_session_history(tmp_path, monkeypatch, mode):
+    from frontier_agent.core.runtime.session_history import render_session_history
+
+    monkeypatch.chdir(tmp_path)
+    questions = []
+
+    class Runtime:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def run(self, task, *, meta, pipeline_id, extra_input):
+            assert pipeline_id == "stateful-react-agent"
+            assert "_bcg_checkpoint" not in meta and "_bcg_terminal_session" not in meta
+            assert "session_messages" not in extra_input
+            questions.append(task)
+            return {"final_answer": "Saved answer.", "answer_status": "complete", "stopped_by": "no_tool"}
+
+    monkeypatch.setattr("benchmarks.public.core.kernel_adapter.BenchmarkSession", Runtime)
+    session = TerminalSession(cfg=ModelConfig(model="offline", api_key="test-only", base_url=None),
+                              cwd=str(tmp_path), renderer=Renderer(theme="mono"), auto_approve=False,
+                              max_turns=5, interactive=False, mode="react")
+    session.tui_mode = True
+    profile = SimpleNamespace(workflow="stateful-react-agent", workflow_profile=mode)
+
+    async def run():
+        await session._run_native_workflow("Original question", profile)
+        expected = render_session_history(session.workflow_turns, "Follow-up")
+        await session._run_native_workflow("Follow-up", profile)
+        assert questions[-1] == expected and "Original question" in expected and "Saved answer." in expected
 
     asyncio.run(run())

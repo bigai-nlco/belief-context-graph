@@ -123,6 +123,8 @@ class RunSummaries:
         key = input_key(context)
         with self.control.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM run_retries WHERE run_id=?", (run_id,)).fetchone():
+                raise APIError(409, "请在失败题重跑结束后生成本次运行的总结")
             row = db.execute("SELECT * FROM run_summaries WHERE run_id=? AND input_key=?", (run_id, key)).fetchone()
             if row and (row["status"] in {"queued", "running", "completed"} or not retry):
                 return self.public(dict(row))

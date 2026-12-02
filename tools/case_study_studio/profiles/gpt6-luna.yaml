@@ -14,6 +14,8 @@ agent:
   thinking_in_history: true
   max_len: 262144
   max_input_tokens: 229376
+  clm:
+    context_budget_tokens: agent_input
   reporter: false
   agent_tools: [web_search, web_fetch, bash, download_file, grep_search, glob_search, recover_result]
   web_search_impl: original

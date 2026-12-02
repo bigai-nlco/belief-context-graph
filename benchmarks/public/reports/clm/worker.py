@@ -24,6 +24,33 @@ def save(path: Path, value):
     temporary.replace(path)
 
 
+def reasoning_count(usage):
+    """Read a reported output-token subset, never infer it from the model's text."""
+    def field(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    for obj in (field(usage, "completion_tokens_details"), field(usage, "output_tokens_details"), usage):
+        value = field(obj, "reasoning_tokens")
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
+def track_reasoning_usage(agent):
+    # Keep the original harness responsible for every other counter. Replace
+    # just this turn's reasoning delta, including if upstream already counted it.
+    original = agent._accumulate_usage
+
+    def accumulate(response, totals):
+        previous = totals["reasoning_tokens"]
+        original(response, totals)
+        count = reasoning_count(getattr(response, "usage", None))
+        if count is not None:
+            totals["reasoning_tokens"] = previous + count
+
+    agent._accumulate_usage = accumulate
+
+
 class Environment:
     def __init__(self, socket: str):
         self.socket = socket
@@ -91,6 +118,7 @@ async def main(args):
                "started_at": datetime.now().astimezone().isoformat()}
     save(out / "summary.json", summary)
     agent = ClmAgent(logs_dir=out / "agent", api_base=args.api_base, **settings)
+    track_reasoning_usage(agent)
     (out / "agent").mkdir(exist_ok=True)
     query_original = agent._query_with_retry
 

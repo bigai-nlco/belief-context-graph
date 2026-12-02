@@ -12,7 +12,7 @@ from bcg.construct.unified.llm import call_model
 from tools.case_study_studio.control import Control
 
 
-@pytest.mark.parametrize("profile", ["gpt6-luna", "qwen35-9b"])
+@pytest.mark.parametrize("profile", ["gpt6-luna", "gpt6-sol", "qwen35-9b"])
 def test_studio_graph_thinking_request(profile: str) -> None:
     spec = Control.graph_profiles()[profile]
     requests = []

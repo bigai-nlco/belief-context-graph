@@ -121,7 +121,7 @@ def _pair_tool_action(
 def compact_history(
     messages: list[Message], plan: Projection, snapshot: dict[str, Any], count: CompactionTurns,
     style: str, task_budget: int | None,
-    *, task_state_filter: bool = False, task_state_hops: int = 2,
+    *, task_state_filter: bool = False, task_state_hops: int = 2, omit_through: int = 0,
 ) -> tuple[list[Message], dict[str, Any]]:
     """Render each window node once; no retrieval, synthetic facts or raw history.
 
@@ -139,7 +139,7 @@ def compact_history(
     if task_state_filter and (type(task_state_hops) is not int or task_state_hops < 0):
         raise GraphError("invalid_compaction_task_state_hops")
     task_text, task_nodes, task_edges, task_ids = render_task_state(snapshot, task_budget)
-    selection, owners = step_window_selection(snapshot, plan, count)
+    selection, owners = step_window_selection(snapshot, plan, count, omit_through=omit_through)
     window_steps = list(selection["agent_step_numbers"])
     if task_state_filter:
         all_nodes = _nodes(snapshot)
@@ -232,7 +232,7 @@ def compact_history(
             block, _ = render_v1_block(nodes, render_ids,
                                        [edges[rid] for rid in owned_edges],
                                        allow_external_edges=True,
-                                       step_distance=plan.evicted_steps - index)
+                                       absolute_step=agent_step)
         else:
             block, _, _ = render_graph({"nodes": [nodes[nid] for nid in ids]}, {"node_ids": ids, "relation_ids": []},
                                        None, strict=True, style=style)
@@ -258,19 +258,21 @@ def compact_history(
     )
     explicit_prov = has_explicit_user_provenance(messages)
     retained = set(plan.retained_indices)
+    first_user = next((i for i in plan.retained_indices
+                       if is_human_user_message(messages[i], explicit_provenance=explicit_prov)), None)
+    if first_user is None:
+        raise GraphError("compaction_missing_original_user")
+    # Place global, mutable state after the last visible graph block. If none
+    # survived, it still precedes the raw tail without splitting a tool batch.
+    state_after = max(first_user, max(replacements, default=first_user))
     result: list[Message] = []
-    inserted = False
     for index, message in enumerate(messages):
         if index in retained:
             result.append(message)
-            if not inserted and is_human_user_message(message, explicit_provenance=explicit_prov):
-                if task_message is not None:
-                    result.append(task_message)
-                inserted = True
         elif index in replacements:
             result.append(replacements[index])
-    if not inserted:
-        raise GraphError("compaction_missing_original_user")
+        if index == state_after and task_message is not None:
+            result.append(task_message)
     return result, {
         "context_mode": "bcg_compaction", "compaction_turns": count,
         "compaction_task_state_filter": task_state_filter,
@@ -281,7 +283,7 @@ def compact_history(
         "graph_chars": sum(len(block["content"]) for block in compacted),
         "compacted_messages": compacted, "task_state_message": task_message,
         "task_state": {"available": True, "injected": task_message is not None,
-                       "scope": "full_graph", "placement": "user_after_initial_input",
+                       "scope": "full_graph", "placement": "after_graph_before_raw",
                        "task_ids": task_ids, "source_node_ids": task_nodes,
                        "relation_ids": task_edges, "chars": len(task_text)},
     }

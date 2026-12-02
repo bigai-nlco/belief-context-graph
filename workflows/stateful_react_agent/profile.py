@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +11,7 @@ if TYPE_CHECKING:
     from frontier_agent.core.runtime.loop.model_profile import ThinkingFormat
 
 from frontier_agent.core.llm import LLMClient
+from workflows._shared.context_modes import FRONTIER_BASELINES, REACT_MODES
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # after a rename. Mirrors ``workflows/agent_team/profile.py``.
 _PROFILE_ALIASES = {
     "default": "simple",
+    "simple_default": "simple",
+    "benchmark_default": "benchmark",
     "keep5": "benchmark",
     "Apodex1.1-solve": "tui",
 }
@@ -29,8 +33,8 @@ _PROFILE_ALIASES = {
 def resolve_context_mode(agent: dict[str, Any]) -> str:
     """Keep existing profiles on BCG; explicitly opt into context ablations."""
     mode = agent.get("context_mode", "bcg")
-    if mode not in ("bcg", "bcg_no_retrieval", "bcg_compaction", "default"):
-        raise ValueError("agent.context_mode must be 'bcg', 'bcg_no_retrieval', 'bcg_compaction' or 'default'")
+    if mode not in REACT_MODES:
+        raise ValueError(f"agent.context_mode must be one of: {', '.join(REACT_MODES)}")
     return mode
 
 
@@ -68,8 +72,23 @@ def load_react_profile(
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
 
     resolved = _resolve_env_vars(raw)
+    if name in FRONTIER_BASELINES and inline is None:
+        resolved["agent"] = {**resolved["agent"], "context_mode": name}
+        resolved["agent"].pop("bcg", None)
     if overrides:
         resolved = _deep_merge(resolved, overrides)
+    if (resolved.get("agent") or {}).get("context_mode") == "benchmark_default":
+        # The mode may also be selected on a Studio model profile. Keep its
+        # real serving window instead of substituting the stock benchmark window.
+        resolved["agent"] = {
+            "max_len": os.environ.get("OPENAI_CONTEXT_WINDOW") or 262144,
+            "tier1_keep_tool_result": 5,
+            "keep_recent_turns": 5,
+            "compaction_spill": os.environ.get("COMPACTION_SPILL") or "false",
+            **resolved["agent"],
+            "context_compaction": "tiered",
+            "thinking_in_history": True,
+        }
     return resolved
 
 

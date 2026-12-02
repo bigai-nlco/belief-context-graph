@@ -117,6 +117,13 @@ def test_compaction_evidence_reads_actual_message_roles_and_detects_different_wi
     assert graph["status"] == "matched"
     assert "Task State · user" in graph["text"] and f"第 2 轮压缩交互 · {role}" in graph["text"]
     assert GRAPH in graph["text"] and "Guide only" not in graph["text"]
+    assert graph["text"].startswith("### Task State")
+    row["task_state"] = {"placement": "after_graph_before_raw"}
+    path.write_text(json.dumps(row) + "\n")
+    assert prepare_case(trial)["steps"][0]["graph"]["text"].endswith("[T1] Task in progress")
+    path.write_text(original + json.dumps(row) + "\n")
+    assert prepare_case(trial)["steps"][0]["graph"]["status"] == "ambiguous"
+    del row["task_state"]
     row["compacted_messages"][1]["content"] = "<belief_graph>Different graph of the same size</belief_graph>"
     path.write_text(original + json.dumps(row) + "\n")
     assert prepare_case(trial)["steps"][0]["graph"]["status"] == "ambiguous"

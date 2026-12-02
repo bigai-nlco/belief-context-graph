@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="从两道真实 DeepResearch Bench II 任务的历史快照，观察 Task State 如何随研究推进而变化。">
+  <title>Task State 轮次图 · BCG</title><link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./task-state-examples.css"><script type="module" src="./task-state-examples.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳到示例</a>
+  <header class="top"><div class="wrap top-inner">
+    <a class="brand" href="./"><img src="./icon.svg" width="32" height="32" alt=""><strong>BCG</strong><span>FIELD NOTES</span></a>
+    <a class="back" href="./">← 运行中心</a>
+  </div></header>
+  <main class="wrap" id="main">
+    <header class="intro">
+      <div class="eyebrow">DEEPRESEARCH BENCH II ／ <span id="run-label">RUN-0054</span></div>
+      <h1>Task State 轮次图</h1>
+      <p>每道任务各选三次调用，与最终归档并排。先看 Agent 当时从 Task State 读到了什么，再看报告完成后，哪些交付要求才被标记为已覆盖。</p>
+      <nav id="case-nav" aria-label="选择示例"></nav>
+    </header>
+    <aside class="guide" aria-label="读图说明"><p><strong>读图</strong>　Turn N 是第 N 次 Agent 调用<strong>之前</strong>：图中每行是实际注入的一条工具尝试。每组最后一张是<strong>报告完成后的归档</strong>，其中的交付清单没有注入这些调用，也不是 Judge 评分。连线只表示条目属于这道任务。</p>
+      <ul class="key"><li class="blocked">搜索被拦截</li><li class="failed">抓取失败</li><li class="covered">已覆盖</li><li class="partial">部分覆盖</li></ul>
+    </aside>
+    <div id="examples" aria-busy="true"><p role="status">正在读取历史快照…</p></div>
+    <noscript>请启用 JavaScript 以查看轮次图。</noscript>
+  </main>
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header class="dialog-head"><div><div id="detail-meta" class="eyebrow"></div><h2 id="detail-title"></h2></div>
+      <button type="button" id="close-detail" aria-label="关闭详情" autofocus>关闭</button></header>
+    <div class="dialog-body" id="detail-body"></div>
+    <footer class="dialog-foot"><button type="button" id="previous">← 上一张</button><span id="position" aria-live="polite"></span><button type="button" id="next">下一张 →</button></footer>
+  </dialog>
+</body>
+</html>

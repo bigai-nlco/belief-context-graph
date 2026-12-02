@@ -24,11 +24,11 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
     assert settings["default_context_mode"] == "bcg_compaction"
     assert settings["task_state_organizer_supported"] is True
     assert settings["default_tsg_profile"] == "gpt6-luna"
-    assert [p["id"] for p in settings["tsg_profiles"]] == ["gpt6-luna", "qwen35-9b"]
+    assert [p["id"] for p in settings["tsg_profiles"]] == ["gpt6-luna", "gpt6-sol", "qwen35-9b"]
     assert all("api_key_env" not in p and "base_url" not in p for p in settings["tsg_profiles"])
 
     # Default run has TSG organizer disabled.
-    base = control.create_run(request_config(profile="gpt6-luna", graph_profile="gpt6-luna", workers=4), user)
+    base = control.create_run(request_config(profile="gpt6-luna", graph_profile="gpt6-luna", workers=2), user)
     assert base["task_state_organizer"] is False and base["tsg"] is None
     assert base["tsg_interval_turns"] is None
     assert base["max_turns"] == 200 and base["timeout"] == 3600
@@ -51,14 +51,14 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
     assert cli_item["tsg"] == "Qwen3.5-9B"
     assert cli_item["tsg_interval_turns"] == 4
 
-    # Remote Agent + Remote BCG + Remote TSG allows up to 6 workers.
+    # Remote Agent + Remote BCG + Remote TSG can use both global task slots.
     remote_tsg = control.create_run(
         request_config(
             profile="gpt6-luna",
             graph_profile="gpt6-luna",
             task_state_organizer=True,
             tsg_profile="gpt6-luna",
-            workers=6,
+            workers=2,
         ),
         user,
     )
@@ -102,7 +102,7 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
             control.create_run(request_config(**bad), user)
 
 
-@pytest.mark.parametrize("tsg_profile", ["gpt6-luna", "qwen35-9b"])
+@pytest.mark.parametrize("tsg_profile", ["gpt6-luna", "gpt6-sol", "qwen35-9b"])
 def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tsg_profile: str,
 ) -> None:
@@ -110,10 +110,11 @@ def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     control = build_fixture(root)
     user = control.register("tsg-worker")["user"]
     write(root, "bcg/construct/unified/stream.py", "# offline Graph source fixture\n")
+    agent_profile = "gpt6-sol" if tsg_profile == "gpt6-sol" else "gpt6-luna"
     run = control.create_run(
         request_config(
-            profile="gpt6-luna",
-            graph_profile="gpt6-luna",
+            profile=agent_profile,
+            graph_profile=agent_profile,
             mode="bcg_compaction",
             task_state_organizer=True,
             tsg_profile=tsg_profile,
@@ -129,6 +130,7 @@ def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     monkeypatch.chdir(root)
     monkeypatch.setattr(os, "environ", os.environ.copy())
     monkeypatch.setattr(run_job.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(run_job, "local_graph_port", lambda: 18765)
     monkeypatch.setattr(run_version, "git_metadata", lambda *_: {
         "commit": "a" * 40, "branch": "offline-fixture", "dirty": False, "repository_url": None,
     })
@@ -168,7 +170,13 @@ def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     graph_yaml = yaml.safe_load((directory / "graph.yaml").read_text())
     org = graph_yaml["pipeline"]["task_state"]["organizer"]
     assert org["enabled"] is True and org["min_turns"] == 4 and org["interval_turns"] == 4
-    expected_model = "Qwen3.5-9B" if tsg_profile == "qwen35-9b" else "gpt-6-luna"
+    expected_model = control.graph_profiles()[tsg_profile]["model"]
+    agent_model = "gpt-6-sol" if agent_profile == "gpt6-sol" else "gpt-6-luna"
+    agent_llm = yaml.safe_load((directory / "agent.yaml").read_text())["llm"]
+    assert agent_llm["model"] == graph_yaml["models"]["graph"]["model"] == agent_model
+    assert agent_llm["protocol"] == "responses" and agent_llm["effort"] == "low"
+    assert graph_yaml["models"]["graph"]["reasoning_effort"] == "none"
+    assert control.detail(run["id"])["judge"]["model"] == "gpt-6-luna"
     assert org["model"] == expected_model
     assert control.detail(run["id"])["tsg"] == expected_model
     assert control.detail(run["id"])["task_state_organizer"] is True

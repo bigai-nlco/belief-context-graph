@@ -16,7 +16,12 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
+from benchmarks.public.reports.clm.worker import reasoning_count
+from tools.case_study_studio import task_slots
+from tools.case_study_studio.agent_effort import AGENT_EFFORTS, LITELLM_GPT_PROFILES
+from tools.case_study_studio.context_window import resolve_window, window_options, with_window
 from tools.case_study_studio.run_version import public_version
+from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES, GRAPH_MODES, REPORT_MODES
 
 ROOT = Path(__file__).resolve().parents[2]
 # The shared Studio exposes DeepResearch Bench II only. Keep archived files and
@@ -126,6 +131,17 @@ class Control:
                     revision INTEGER NOT NULL, annotation TEXT NOT NULL,
                     evidence_sha TEXT NOT NULL, updated_at TEXT NOT NULL,
                     PRIMARY KEY (run_id, benchmark, task_id, user_id));
+                CREATE TABLE IF NOT EXISTS run_retries (
+                    run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+                    token TEXT NOT NULL, ids TEXT NOT NULL,
+                    journal TEXT NOT NULL DEFAULT '[]', committed INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS run_queue_next (
+                    slot INTEGER PRIMARY KEY CHECK(slot=1),
+                    run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS run_task_grants (
+                    dispatch INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+                    mask INTEGER NOT NULL);
             """)
         self.database.chmod(0o600)
         from tools.case_study_studio.review_queue import AIReviews
@@ -171,23 +187,51 @@ class Control:
 
     def profiles(self) -> dict:
         return {
-            "qwen35-9b": {"label": "Qwen3.5-9B · 本机 vLLM · Thinking 开启",
-                "agent": "Qwen3.5-9B", "max_workers": 2, "max_workers_without_graph": 1, "default_workers": 1,
+            "qwen35-9b": {"label": "Qwen3.5-9B · 本机 vLLM", **AGENT_EFFORTS["qwen35-9b"].public(),
+                "provider": "vllm",
+                "agent": "Qwen3.5-9B", "max_workers": 2, "max_workers_by_mode": {"clm": 1}, "default_workers": 1,
                 "source": "tools/case_study_studio/profiles/qwen35-9b.yaml"},
-            "gpt6-luna": {"label": "GPT-6-Luna · LiteLLM · low",
-                "agent": "gpt-6-luna", "max_workers": 6,
-                "source": "tools/case_study_studio/profiles/gpt6-luna.yaml"},
+            **{key: {"label": f"{name} · LiteLLM", **AGENT_EFFORTS[key].public(),
+                     "provider": "litellm", "agent": name.lower(), "max_workers": 6,
+                     "source": f"tools/case_study_studio/profiles/{key}.yaml"}
+               for key, name in LITELLM_GPT_PROFILES.items()},
         }
 
     def settings(self) -> dict:
-        from benchmarks.public.reports.clm import installation
+        import yaml
+        from benchmarks.public.reports.clm import installation, settings as clm_settings
 
         clm = installation()
-        return {"shared": True, "profiles": [
-            {"id": key, **{k: v for k, v in value.items() if k != "source"}}
-            for key, value in self.profiles().items()
-            if safe_child(self.root, value["source"]).is_file()],
-            "default_tasks": DEFAULT_IDS, "context_modes": ["bcg", "bcg_no_retrieval", "bcg_compaction", "default", "clm"],
+        profiles = []
+        for key, value in self.profiles().items():
+            path = safe_child(self.root, value["source"])
+            if not path.is_file():
+                continue
+            public = {"id": key, **{k: v for k, v in value.items() if k != "source"}}
+            try:
+                preset = yaml.safe_load(path.read_text(encoding="utf-8"))
+                public["context_windows"] = window_options(preset)
+            except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
+                continue  # A broken preset must not take the run list offline.
+            for option in public["context_windows"]:
+                selected = with_window(preset, option["tokens"])
+                try:
+                    from frontier_agent.core.runtime.loop.tiered_compact import compaction_trigger_tokens
+                    from workflows.stateful_react_agent.quest import threshold_for
+                    option["frontier_threshold_tokens"] = compaction_trigger_tokens(option["tokens"])
+                    option["frontier_relief_tokens"] = int(option["tokens"] * 0.6)
+                    option["quest_threshold_tokens"] = threshold_for(selected)
+                    if clm["available"]:
+                        resolved = clm_settings(selected)
+                        option["clm_threshold_tokens"] = resolved["context_budget_tokens"] - resolved["context_budget_reserve_tokens"]
+                        if option["tokens"] == preset["agent"]["max_len"]:
+                            public["clm_threshold_tokens"] = option["clm_threshold_tokens"]
+                except (ValueError, TypeError, KeyError, AttributeError, ImportError):
+                    pass  # Optional mode dependencies may be unavailable.
+            profiles.append(public)
+        return {"shared": True, "global_task_limit": task_slots.TOTAL, "task_pool_limits": task_slots.LIMITS,
+            "judge_uses_local_vllm": self.local_judge(), "profiles": profiles,
+            "default_tasks": DEFAULT_IDS, "context_modes": list(REPORT_MODES),
             "default_context_mode": "bcg_compaction",
             "default_compaction_turns": 5,
             "compaction_retention_modes": ["recent", "all"],
@@ -213,11 +257,12 @@ class Control:
     def graph_profiles() -> dict:
         """Server-owned model routes; independent of the selected Agent model."""
         return {
-            "gpt6-luna": {"label": "GPT-6-Luna · LiteLLM · Thinking 关闭",
-                "model": "gpt-6-luna", "provider": "litellm", "max_workers": 6,
-                "reasoning_effort": "none", "thinking": False,
-                "max_tokens": 8192, "request_timeout": 180,
-                "base_url": "https://litellm.mybigai.ac.cn/", "api_key_env": "LITELLM_OPENAI_API_KEY"},
+            **{key: {"label": f"{name} · LiteLLM · Thinking 关闭",
+                     "model": name.lower(), "provider": "litellm", "max_workers": 6,
+                     "reasoning_effort": "none", "thinking": False,
+                     "max_tokens": 8192, "request_timeout": 180,
+                     "base_url": "https://litellm.mybigai.ac.cn/", "api_key_env": "LITELLM_OPENAI_API_KEY"}
+               for key, name in LITELLM_GPT_PROFILES.items()},
             "qwen35-9b": {"label": "Qwen3.5-9B · 本机 vLLM · Thinking 开启",
                 "model": "Qwen3.5-9B", "provider": "vllm", "max_workers": 1,
                 # Qwen uses an on/off template switch, not a calibrated effort level.
@@ -225,6 +270,33 @@ class Control:
                 "max_tokens": 16384, "request_timeout": 600,
                 "base_url": "http://127.0.0.1:8001/v1", "api_key_env": "BCG_LOCAL_GRAPH_API_KEY"},
         }
+
+    def local_judge(self) -> bool:
+        from tools.case_study_studio.run_job import local_judge_configured
+
+        return local_judge_configured(self.root)
+
+    def generation_pool(self, config: dict, local_judge: bool) -> str:
+        """Resolve only enabled components. A stale graph selection in Default is irrelevant."""
+        models = [self.profiles().get(config.get("profile"), {})]
+        if config.get("mode", "bcg") in GRAPH_MODES:
+            profiles = self.graph_profiles()
+            models.append(profiles.get(config.get("graph_profile", "gpt6-luna"), {}))
+            if config.get("task_state_organizer") and config.get("task_state"):
+                models.append(profiles.get(config.get("tsg_profile", "gpt6-luna"), {}))
+        return task_slots.pool_for(*models, local_judge=bool(config.get("judge_reports") and local_judge))
+
+    def check_queue_room(self, db: sqlite3.Connection, pool: str, local_judge: bool) -> None:
+        # One busy pool must not prevent submission to the other. Preserve the
+        # old local bound (two single-worker runs plus three waiting batches).
+        count = 0
+        for row in db.execute("SELECT config,status FROM runs WHERE managed=1 AND status IN ('queued','starting','running')"):
+            cfg = json.loads(row["config"])
+            assigned = (self.generation_pool(cfg, local_judge) if row["status"] == "queued"
+                        else cfg.get("generation_pool", task_slots.LOCAL))
+            count += assigned == pool
+        if count >= task_slots.LIMITS[pool] + 3:
+            raise APIError(409, "该并发池的运行队列已满，请稍后再试")
 
     def task_catalog(self) -> dict:
         """Expose IDs and task previews only, never rubrics or blocked sources."""
@@ -293,15 +365,17 @@ class Control:
         """Incremental JSONL counters; incomplete final lines are read next poll."""
         with self.lock:
             try:
-                stat = path.stat()
+                handle = path.open("rb")
             except OSError:
                 return {}
             key = str(path)
-            item = self.file_cache.get(key)
-            if not item or item["inode"] != stat.st_ino or stat.st_size < item["offset"]:
-                item = {"inode": stat.st_ino, "offset": 0, "calls": 0, "turn": 0,
-                        "input": 0, "output": 0, "searches": 0, "fetches": 0, "blocked": 0}
-            with path.open("rb") as handle:
+            with handle:
+                stat = os.fstat(handle.fileno())  # same file even if a retry publishes during this poll
+                item = self.file_cache.get(key)
+                if not item or item["inode"] != stat.st_ino or stat.st_size < item["offset"]:
+                    item = {"inode": stat.st_ino, "offset": 0, "calls": 0, "turn": 0,
+                            "input": 0, "output": 0, "reasoning": 0, "reasoning_calls": 0,
+                            "searches": 0, "fetches": 0, "blocked": 0}
                 handle.seek(item["offset"])
                 while True:
                     line = handle.readline()
@@ -318,7 +392,16 @@ class Control:
                         usage = event.get("usage") or {}
                         item["input"] += usage.get("prompt_tokens", 0) or 0
                         item["output"] += usage.get("completion_tokens", 0) or 0
+                        reasoning = reasoning_count(usage)
+                        if reasoning is not None:
+                            item["reasoning"] += reasoning
+                            item["reasoning_calls"] += 1
                         item["updated"] = event.get("ts")
+                    elif kind in {"benchmark_summary", "quest_condenser"} and event.get("t") == kind:
+                        item["calls"] += 1
+                        usage = event.get("usage") or {}
+                        item["input"] += usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0
+                        item["output"] += usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0
                     elif kind == "tools":
                         if event.get("tool") == "web_search":
                             queries = (event.get("args") or {}).get("q")
@@ -332,6 +415,8 @@ class Control:
             return dict(item)
 
     def detail(self, run_id: int, user: dict | None = None) -> dict:
+        from tools.case_study_studio import run_retry
+
         row = self.row(run_id)
         root = self.directory(row)
         batch = _read_batch(root / "batch.json")
@@ -347,8 +432,15 @@ class Control:
                 "SELECT r.benchmark,r.task_id,r.user_id,r.revision,r.annotation,r.updated_at,u.name "
                 "FROM reviews r JOIN users u ON u.id=r.user_id WHERE r.run_id=?", (run_id,))]
             summary_statuses = [x[0] for x in db.execute("SELECT status FROM run_summaries WHERE run_id=?", (run_id,))]
+            retry = run_retry.get(db, run_id)
+            grant = db.execute("SELECT mask FROM run_task_grants WHERE run_id=?", (run_id,)).fetchone()
+        pending_ids = set(retry["ids"]) if retry and not retry["committed"] and status in run_retry.ACTIVE else set()
+        work = run_retry.stage(root, retry["token"]) if pending_ids else None
+        current_batch = _read_batch(work / "batch.json") if work else batch
         from tools.case_study_studio.run_deletion import blocked_reason
         deletion_reason = blocked_reason(status, [x["status"] for x in ai_reviews.values()], summary_statuses)
+        if retry and not deletion_reason:
+            deletion_reason = "正在清理重跑文件，请稍候"
         tasks = []
         for benchmark in DEFAULT_IDS:
             run = read_json(root / benchmark / "run.json")
@@ -362,7 +454,8 @@ class Control:
             for task_id in ids:
                 if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", task_id):
                     continue
-                trial = safe_child(root, benchmark, "trials", task_id)
+                pending = task_id in pending_ids
+                trial = safe_child(work if pending and work else root, benchmark, "trials", task_id)
                 result = read_json(trial / "result.json")
                 score_path = trial / "judge/drb2_rubric.json"
                 trace = self._read_progress(trial / "agent/trajectories/react_agent.jsonl", "trace")
@@ -370,37 +463,51 @@ class Control:
                 graph = self._read_progress(trial / "agent/bcg/requests.jsonl", "graph")
                 task_status = result.get("status") or ("running" if trace else "queued")
                 if not result and status not in {"running", "starting", "queued"}:
-                    task_status = "interrupted" if trace else "not_run"
+                    task_status = "interrupted" if trace or (trial / "agent.log").is_file() else "not_run"
                 usage = result.get("usage") or {}
+                aux = (self._read_progress(trial / "agent/trajectories/benchmark_summary.jsonl", "benchmark_summary")
+                       if mode == "benchmark_default" and not usage else {})
+                if mode == "quest" and not usage:
+                    aux = self._read_progress(trial / "agent/trajectories/quest_condenser.jsonl", "quest_condenser")
+                inputs = trace.get("input", 0) + aux.get("input", 0)
+                outputs = trace.get("output", 0) + aux.get("output", 0)
                 agent_usage = usage.get("agent") or {
-                    "input_tokens": trace.get("input", 0), "output_tokens": trace.get("output", 0),
-                    "total_tokens": trace.get("input", 0) + trace.get("output", 0)}
+                    "input_tokens": inputs, "output_tokens": outputs, "total_tokens": inputs + outputs}
                 graph_usage = usage.get("graph") or graph.get("graph_usage", {})
-                if mode in {"default", "clm"} and not graph_usage:
+                if mode in (*GRAPH_FREE_REACT_MODES, "clm") and not graph_usage:
                     graph_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
                 task_reviews = [{"name": x["name"], "user_id": x["user_id"],
                     "status": json.loads(x["annotation"]).get("status", "draft"),
                     "mine": bool(user and x["user_id"] == user["id"]), "updated_at": x["updated_at"]}
                     for x in reviews if x["benchmark"] == benchmark and x["task_id"] == task_id]
+                try:
+                    has_report = (trial / "report.md").is_file() and (trial / "report.md").stat().st_size > 0
+                except FileNotFoundError:  # directory moved between checks during publication
+                    has_report = False
                 tasks.append({"benchmark": benchmark, "id": task_id, "status": task_status,
-                    "clm_recording": f"{self.label(run_id)}-task-{task_id}" if mode == "clm" and (trial / "clm/summary.json").is_file() else None,
+                    "clm_recording": f"{self.label(run_id)}-task-{task_id}" if not pending and mode == "clm" and (trial / "clm/summary.json").is_file() else None,
                     "calls": trace.get("calls", usage.get("agent_model_calls", 0)),
                     "turn": trace.get("turn", 0), "updated": trace.get("updated"),
                     "searches": tool.get("searches", 0), "fetches": tool.get("fetches", 0),
                     "blocked": tool.get("blocked", 0), "duration": result.get("duration_seconds"),
                     "agent_tokens": agent_usage.get("total_tokens"),
+                    **({"quest_condenser_calls": usage.get("quest_condenser_calls", aux.get("calls", 0)),
+                        "quest_condenser_tokens": (usage["quest_condenser_usage"]["total_tokens"]
+                          if usage.get("quest_condenser_usage") else aux.get("input", 0) + aux.get("output", 0))}
+                       if mode == "quest" else {}),
                     "graph_tokens": graph_usage.get("total_tokens"),
                     "graph_input": graph_usage.get("input_tokens"), "graph_output": graph_usage.get("output_tokens"),
                     "official_score": result.get("official_score"),
                     "rubric_scores": result.get("rubric_scores"),
                     "scoring_status": result.get("scoring_status", "official_pending"),
-                    "score_details_available": score_path.is_file() and score_path.resolve().is_relative_to(trial),
+                    "score_details_available": not pending and score_path.is_file() and score_path.resolve().is_relative_to(trial),
                     "agent_input": agent_usage.get("input_tokens"), "agent_output": agent_usage.get("output_tokens"),
-                    "report": (trial / "report.md").is_file() and (trial / "report.md").stat().st_size > 0,
-                    "viewable": task_status in TERMINAL and bool(trace), "reviews": task_reviews,
-                    "ai_review": ai_reviews.get((benchmark, task_id), {"status": "not_started"}),
-                    "annotatable": task_status == "completed"})
+                    "report": has_report,
+                    "viewable": not pending and task_status in TERMINAL and bool(trace), "reviews": [] if pending else task_reviews,
+                    "ai_review": (ai_reviews.get((benchmark, task_id)) if not pending else None) or {"status": "not_started"},
+                    "annotatable": not pending and task_status == "completed"})
         ended = sum(t["status"] in TERMINAL for t in tasks)
+        retry_ids, can_retry = run_retry.eligibility(row["managed"], status, tasks, bool(deletion_reason or retry))
         ts_filter = bool(recorded.get("compaction_task_state_filter")) if mode == "bcg_compaction" else None
         yaml_org: dict = {}
         graph_yaml_path = root / "graph.yaml"
@@ -441,6 +548,11 @@ class Control:
             or config.get("graph_model")
             or "gpt-6-luna"
         ) if tsg_enabled else None
+        # Older manifests need not have an effort; don't assign today's preset
+        # to an experiment that didn't record it.
+        agent_effort = batch["agent"].get("reasoning_effort") or recorded.get("agent_reasoning_effort")
+        if isinstance(batch["agent"].get("thinking"), bool):
+            agent_effort = "on" if batch["agent"]["thinking"] else "off"
         return {"id": run_id, "number": self.label(run_id), "title": row["title"], "status": status,
             "mode": mode,
             "compaction_turns": recorded.get("compaction_turns", 5) if mode == "bcg_compaction" else None,
@@ -455,17 +567,25 @@ class Control:
             "code_version": public_version(batch.get("code_version")),
             "managed": bool(row["managed"]), "created_at": row["created_at"],
             "started_at": row["started_at"] or batch.get("started_at"),
-            "finished_at": row["finished_at"] or batch.get("finished_at"),
+            "finished_at": row["finished_at"] or (None if pending_ids else batch.get("finished_at")),
             "agent": batch["agent"].get("model") or config.get("agent_model", ""),
+            "agent_reasoning_effort": agent_effort,
+            "context_window": batch["agent"].get("context_window") or recorded.get("context_window"),
             "graph": (batch["graph"].get("model") or config.get("graph_model")
                       or "gpt-6-luna") if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
             "tsg": tsg_model,
             "workers": batch.get("workers") or config.get("workers"),
+            "generation_pool": config.get("generation_pool") or batch.get("generation_pool"),
+            "allocated_workers": (grant[0].bit_count() if grant and status in {"starting", "running"}
+                                  else 0 if status in {"queued", "judging"} else None),
             "timeout": recorded.get("timeout"),
             "max_turns": recorded.get("max_turns"),
             "search_calls": recorded.get("search_calls"),
             "fetch_calls": recorded.get("fetch_calls"),
-            "phase": batch.get("phase"),
+            "phase": current_batch.get("phase"),
+            "active_seconds": run_retry.active_seconds(batch, current_batch) if work else batch.get("active_seconds"),
+            "retry_task_ids": retry_ids, "can_retry_failed": can_retry, "retrying_ids": retry["ids"] if pending_ids else [],
+            "last_retry": batch.get("last_retry"),
             "judge": batch.get("judge", {"enabled": bool(config.get("judge_reports"))}),
             "owner": row["owner"], "error": row["error"], "cancel_requested": bool(row["cancel"]),
             "can_delete": not deletion_reason, "delete_blocked_reason": deletion_reason,
@@ -511,7 +631,9 @@ class Control:
 
     def score_details(self, run_id: int, benchmark: str, task_id: str) -> dict:
         """Read saved rubric explanations on demand; never calls or reruns Judge."""
-        trial, _ = self.task(run_id, benchmark, task_id)
+        trial, item = self.task(run_id, benchmark, task_id)
+        if not item["score_details_available"]:
+            raise APIError(404, "该任务尚无评分详情")
         path = safe_child(trial, "judge", "drb2_rubric.json")
         if not path.is_file():
             raise APIError(404, "该任务尚无评分详情")
@@ -564,6 +686,11 @@ class Control:
         target = safe_child(self.state, "evidence", str(run_id), benchmark, task_id + ".json.gz")
         with self.lock:
             self.row(run_id)  # Do not recreate evidence after a concurrent deletion.
+            from tools.case_study_studio.run_retry import get
+            with self.connect() as db:
+                retry = get(db, run_id)
+            if retry and task_id in retry["ids"]:
+                raise APIError(409, "该任务正在替换记录，请稍后刷新")
             if not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 original = trial / "case-study.json.gz"
@@ -641,10 +768,10 @@ class Control:
 
     def create_run(self, data: dict, user: dict) -> dict:
         mode = data.get("mode", "bcg")
-        if mode not in ("bcg", "bcg_no_retrieval", "bcg_compaction", "default", "clm"):
-            raise APIError(400, "请选择 BCG、BCG Compaction、Default 或 CLM 模式")
+        if mode not in REPORT_MODES:
+            raise APIError(400, "请选择 BCG、BCG Compaction、Default、Simple Default、FrontierAgent (Single Agent)、QUEST 或 CLM 模式")
         task_state = data.get("task_state", False)
-        if type(task_state) is not bool or (mode in {"default", "clm"} and task_state):
+        if type(task_state) is not bool or (mode not in GRAPH_MODES and task_state):
             raise APIError(400, "任务状态维护仅适用于 BCG 模式，开关必须是布尔值")
         if mode in {"bcg", "bcg_compaction"}:
             task_state = True
@@ -658,12 +785,20 @@ class Control:
         profile = self.profiles().get(profile_id) if isinstance(profile_id, str) else None
         if not profile or not safe_child(self.root, profile["source"]).is_file():
             raise APIError(400, "请选择服务器已配置的 Agent 模型")
+        policy = AGENT_EFFORTS[profile_id]
+        try:
+            agent_effort = policy.validate(data.get("agent_reasoning_effort", policy.default))
+            import yaml
+            preset = yaml.safe_load(safe_child(self.root, profile["source"]).read_text())
+            window = resolve_window(preset, data.get("context_window", preset["agent"]["max_len"]))["tokens"]
+        except ValueError as exc:
+            raise APIError(400, str(exc)) from exc
         graph_profile_id = data.get("graph_profile", "gpt6-luna")
         graph_profile = None
         classification = data.get("graph_classification", "graph_model")
         if classification not in ("graph_model", "decision_model"):
             raise APIError(400, "未知的建图分类方案")
-        if mode in ("default", "clm") and classification != "graph_model":
+        if mode not in GRAPH_MODES and classification != "graph_model":
             raise APIError(400, "只有建图模式能启用 Decision Model 分类")
         if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
             graph_profile = self.graph_profiles().get(graph_profile_id) if isinstance(graph_profile_id, str) else None
@@ -672,7 +807,7 @@ class Control:
         task_state_organizer = data.get("task_state_organizer", False)
         if type(task_state_organizer) is not bool:
             raise APIError(400, "TSG 编排开关必须是布尔值")
-        if task_state_organizer and (mode in {"default", "clm"} or not task_state):
+        if task_state_organizer and (mode not in GRAPH_MODES or not task_state):
             raise APIError(400, "TSG 模型编排仅适用于开启全局任务状态的 BCG 模式")
         if task_state_organizer and classification == "decision_model":
             raise APIError(400, "Decision Model 对照组不启用 TSG 模型编排")
@@ -685,7 +820,10 @@ class Control:
         title = data.get("title", "")
         if not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
             raise APIError(400, "填写 1–100 字的测试名称")
-        max_workers = task_worker_limit(profile, graph_profile, mode, tsg_profile)
+        local_judge = self.local_judge()
+        pool = task_slots.pool_for(*(p for p in (profile, graph_profile, tsg_profile) if p is not None),
+                                   local_judge=local_judge)
+        max_workers = min(task_slots.LIMITS[pool], task_worker_limit(profile, graph_profile, mode, tsg_profile))
         workers = data.get("workers", min(profile.get("default_workers", 2), max_workers))
         if type(workers) is not int or not 1 <= workers <= max_workers:
             raise APIError(400, f"当前 Agent / BCG / TSG 模型组合的并发范围为 1–{max_workers}")
@@ -705,6 +843,7 @@ class Control:
             if missing := [task_id for task_id in tasks.get("drb2", []) if task_id not in available]:
                 raise APIError(400, "题库中没有这些题号：" + ", ".join(missing))
         config = {"profile": data["profile"], "agent_model": profile["agent"],
+                  "agent_reasoning_effort": agent_effort, "context_window": window, "generation_pool": pool,
                   "mode": mode, "task_state": task_state, "tasks": tasks, "workers": workers,
                   "pipeline": "clm" if mode == "clm" else "stateful-react-agent", "judge_reports": True}
         ts_filter = data.get("compaction_task_state_filter", False)
@@ -735,8 +874,7 @@ class Control:
             config[key] = value
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT count(*) FROM runs WHERE managed=1 AND status IN ('queued','starting','running')").fetchone()[0] >= 5:
-                raise APIError(409, "最多保留 5 个待运行或运行中的批次")
+            self.check_queue_room(db, pool, local_judge)
             cursor = db.execute("INSERT INTO runs(title,owner,created_at,config,managed,status) VALUES (?,?,?,?,1,'queued')",
                                 (title.strip(), user["id"], now(), json.dumps(config)))
             run_id = cursor.lastrowid
@@ -744,14 +882,29 @@ class Control:
             db.execute("UPDATE runs SET source=? WHERE id=?", (f"studio/{self.label(run_id)}", run_id))
         return self.detail(run_id, user)
 
+    def prefer_next_run(self, run_id: int) -> None:
+        """Reserve only the next free batch slot; keep the active worker and all other run IDs intact."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            added = db.execute("""
+                INSERT INTO run_queue_next(slot,run_id)
+                SELECT 1,id FROM runs WHERE id=? AND managed=1 AND status='queued' AND cancel=0
+                ON CONFLICT(slot) DO UPDATE SET run_id=excluded.run_id
+            """, (run_id,))
+            if added.rowcount != 1:
+                raise APIError(409, "只能优先调度正在排队的测试")
+
     def cancel_run(self, run_id: int, user: dict) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise APIError(404, "找不到这个运行编号")
-            if not row["managed"] or row["status"] not in {"queued", "starting", "running"}:
+            if not row["managed"] or row["status"] not in {"queued", "starting", "running", "judging"}:
                 raise APIError(409, "这次运行已结束，或不是由页面启动")
+            if row["status"] == "queued":
+                db.execute("DELETE FROM run_queue_next WHERE run_id=?", (run_id,))
+                db.execute("DELETE FROM run_retries WHERE run_id=?", (run_id,))
             db.execute("UPDATE runs SET cancel=1,status=?,finished_at=? WHERE id=?",
                        ("cancelled" if row["status"] == "queued" else row["status"],
                         now() if row["status"] == "queued" else None, run_id))
@@ -767,23 +920,148 @@ class Control:
                     import logging
                     logging.getLogger(__name__).error("Studio queue tick failed; retrying")
 
+    def _remote_judge_phase(self, row: sqlite3.Row) -> bool:
+        """Use the worker's atomic handoff, never a task count or a previous attempt's manifest."""
+        from tools.case_study_studio import run_retry
+
+        root = self.directory(dict(row))
+        if row["retry_token"]:
+            root = run_retry.stage(root, row["retry_token"])
+        batch = read_json(root / "batch.json")
+        judge = batch.get("judge")
+        if (batch.get("studio_run_number") != self.label(row["id"]) or batch.get("status") != "running"
+                or batch.get("phase") != "judging" or not isinstance(judge, dict)
+                or judge.get("enabled") is not True or not judge.get("started_at")):
+            return False
+        if "report_slot_released" in batch:
+            return batch["report_slot_released"] is True and batch.get("graph_stopped") is True
+        # Already-running legacy workers set 'judging' only after stopping their Graph.
+        # Only adopt the known cloud judge; unmarked custom judges remain serialized.
+        return (batch.get("graph_stopped") is not False and judge.get("model") == "gpt-6-luna"
+                and judge.get("model_overridden") is False)
+
+    def _generation_demand(self, row: sqlite3.Row, pool: str) -> int:
+        """Upper bound on tasks this attempt can still run; never count old results during a retry."""
+        from tools.case_study_studio import run_retry
+
+        config = json.loads(row["config"])
+        ids = (json.loads(row["retry_ids"]) if row["retry_token"] else config.get("tasks", {}).get("drb2", []))
+        limit = min(task_slots.LIMITS[pool], max(1, int(config.get("workers", 1))))
+        if not ids or any(not isinstance(i, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", i) for i in ids):
+            return limit
+        if row["status"] != "running":
+            return min(limit, len(ids))
+        root = self.directory(dict(row))
+        if row["retry_token"]:
+            root = run_retry.stage(root, row["retry_token"])
+        batch = read_json(root / "batch.json")
+        limit = min(limit, max(1, int(batch.get("workers") or limit)))
+        judge = batch.get("judge") or {}
+        if judge.get("uses_report_service") or batch.get("phase") == "judging":
+            return limit  # Remote grading has already been removed from this list by tick().
+        if (row["mask"] is None and judge.get("enabled") and "uses_report_service" not in judge
+                and not (judge.get("model") == "gpt-6-luna" and judge.get("model_overridden") is False)):
+            return limit  # Can't prove an old custom judge won't use the shared listener later.
+        pending = {i for i in ids if not (root / "drb2/trials" / i / "result.json").is_file()}
+        if row["mask"] is None and len(pending) < limit:
+            # Legacy report runners don't use permits. Include children still alive after
+            # writing result.json (e.g. packaging a case); on an unknown state don't backfill.
+            pid = batch.get("runner_pid")
+            if type(pid) is not int or batch.get("phase") != "reports":
+                return limit
+            try:
+                children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+                for child in children:
+                    try:
+                        argv = Path(f"/proc/{child}/cmdline").read_bytes().split(b"\0")
+                    except FileNotFoundError:
+                        continue
+                    if b"_worker" in argv and b"--task-id" in argv:
+                        pending.add(os.fsdecode(argv[argv.index(b"--task-id") + 1]))
+            except (OSError, IndexError):
+                return limit
+        return min(limit, len(pending))
+
     def tick(self) -> None:
+        from tools.case_study_studio import run_retry
+
+        # Only the independent worker publishes. If it died mid-swap, roll back
+        # the journal; if it committed, finish deleting the obsolete files.
+        with self.connect() as db:
+            retries = db.execute("SELECT r.id,r.pid,j.token FROM runs r JOIN run_retries j ON j.run_id=r.id "
+                                 "WHERE r.status!='queued'").fetchall()
+        for retry in retries:
+            if not alive(retry["pid"], "case_study_studio/run_job.py"):
+                run_retry.recover(self, retry["id"], retry["token"])
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            active = db.execute("SELECT * FROM runs WHERE managed=1 AND status IN ('starting','running')").fetchall()
+            active = db.execute("""
+                SELECT r.*, j.token AS retry_token, j.ids AS retry_ids, g.mask
+                FROM runs r LEFT JOIN run_retries j ON j.run_id=r.id LEFT JOIN run_task_grants g ON g.run_id=r.id
+                WHERE r.managed=1 AND r.status IN ('starting','running','judging')
+                ORDER BY g.dispatch, r.id
+            """).fetchall()
+            demands: dict[str, list[tuple[int, int, int | None]]] = {p: [] for p in task_slots.LIMITS}
             for row in active:
+                judging = row["status"] == "judging" or (row["status"] == "running" and self._remote_judge_phase(row))
                 if alive(row["pid"], "case_study_studio/run_job.py"):
-                    return
-                db.execute("UPDATE runs SET status='interrupted',finished_at=?,error=? WHERE id=?",
-                           (now(), "运行进程已退出；保留已有记录，未自动重跑", row["id"]))
-            row = db.execute("SELECT * FROM runs WHERE managed=1 AND status='queued' ORDER BY id LIMIT 1").fetchone()
-            if not row:
+                    if judging:
+                        if row["status"] != "judging":
+                            db.execute("UPDATE runs SET status='judging' WHERE id=?", (row["id"],))
+                    else:
+                        cfg = json.loads(row["config"])
+                        # A worker started by the one-pool scheduler can only
+                        # see the original lock files (0/1). Never move it.
+                        assigned = cfg.get("generation_pool", task_slots.LOCAL)
+                        demand = self._generation_demand(row, assigned)
+                        demands[assigned].append((row["id"], demand, row["mask"]))
+                        if "generation_pool" not in cfg and self.generation_pool(cfg, False) == task_slots.REMOTE:
+                            # Its live tasks also count towards the cloud limit
+                            # until it exits, despite using the old local locks.
+                            demands[task_slots.REMOTE].append((row["id"], demand, None))
+                elif judging and not row["cancel"]:
+                    db.execute("UPDATE runs SET status='finished_with_judge_errors',finished_at=?,error=? WHERE id=?",
+                               (now(), "评分进程已退出；报告和已有评分已保留", row["id"]))
+                else:
+                    db.execute("UPDATE runs SET status=?,finished_at=?,error=? WHERE id=?",
+                               ("cancelled" if judging and row["cancel"] else "interrupted", now(),
+                                "运行进程已退出；保留已有记录，未自动重跑", row["id"]))
+            db.execute("""DELETE FROM run_task_grants WHERE run_id NOT IN (
+                SELECT id FROM runs WHERE managed=1 AND status IN ('starting','running'))""")
+            queued = db.execute("""
+                SELECT r.*, j.token AS retry_token, j.ids AS retry_ids FROM runs r
+                LEFT JOIN run_queue_next n ON n.run_id=r.id LEFT JOIN run_retries j ON j.run_id=r.id
+                WHERE r.managed=1 AND r.status='queued'
+                ORDER BY (n.run_id IS NOT NULL) DESC,r.id
+            """).fetchall()
+            if not queued and not any(demands.values()):
                 return
+            busy = task_slots.busy_mask(self.state)
+            free = {}
+            for pool, jobs in demands.items():
+                grants, free[pool] = task_slots.allocate(pool, jobs, busy)
+                for rid, mask in grants.items():
+                    db.execute("UPDATE run_task_grants SET mask=? WHERE run_id=? AND mask!=?", (mask, rid, mask))
+            if not queued or not any(free.values()):
+                return
+            local_judge = self.local_judge()
+            for row in queued:
+                cfg = json.loads(row["config"])
+                pool = self.generation_pool(cfg, local_judge)
+                if free[pool]:
+                    break  # FIFO/priority within each eligible pool; no cross-pool blocking.
+            else:
+                return
+            cfg["generation_pool"] = pool  # bind this attempt; also upgrades legacy queued runs
             root = self.directory(dict(row))
             root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            db.execute("INSERT INTO run_task_grants(run_id,mask) VALUES (?,?)",
+                       (row["id"], task_slots.take(free[pool], self._generation_demand(row, pool))))
             with (root / "launcher.log").open("ab") as stream:
                 proc = subprocess.Popen([str(self.root / ".venv/bin/python"),
                     str(self.root / "tools/case_study_studio/run_job.py"), "--root", str(self.root),
                     "--state", str(self.state), "--run-id", str(row["id"])], cwd=self.root,
                     stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
-            db.execute("UPDATE runs SET status='starting',pid=?,started_at=? WHERE id=?", (proc.pid, now(), row["id"]))
+            db.execute("UPDATE runs SET status='starting',pid=?,started_at=COALESCE(started_at,?),config=? WHERE id=?",
+                       (proc.pid, now(), json.dumps(cfg), row["id"]))
+            db.execute("DELETE FROM run_queue_next WHERE run_id=?", (row["id"],))
