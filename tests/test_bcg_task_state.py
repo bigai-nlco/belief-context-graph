@@ -55,9 +55,9 @@ def snapshot():
     return value
 
 
-def test_canonical_six_role_vocabulary_and_decision_rule_boundary():
-    assert set(ALL_TASK_ROLES) == {"task", "evidence", "progress", "conclusion", "decision", "other"}
-    assert set(TASK_ROLES) == {"task", "evidence", "progress", "conclusion", "other"}
+def test_canonical_seven_role_vocabulary_and_decision_rule_boundary():
+    assert set(ALL_TASK_ROLES) == {"task", "plan", "evidence", "progress", "conclusion", "decision", "other"}
+    assert set(TASK_ROLES) == {"task", "plan", "evidence", "progress", "conclusion", "other"}
     # Model belief extraction cannot volunteer task_role="decision"; only node_type="decision" gets it by rule.
     assert clean_annotation({"task_role": "decision"}) == {}
     belief_node = node(7)
@@ -448,8 +448,7 @@ def test_replay_command_artifacts_and_non_overwrite(tmp_path):
 @pytest.mark.parametrize("legacy,current", [
     ("goal", "task"),
     ("subgoal", "task"),
-    ("plan", "task"),
-    ("next_action", "task"),
+    ("next_action", "plan"),
     ("intermediate_conclusion", "conclusion"),
     ("constraint", "other"),
     ("tool_action", "other"),
@@ -460,13 +459,13 @@ def test_legacy_role_aliases_are_read_as_current_roles(legacy, current):
         assert clean_annotation({"task_role": legacy})["task_role"] == current
 
 
-def test_legacy_plan_and_goal_hierarchy_projects_as_tasks_without_mutating_source():
+def test_legacy_plan_and_goal_hierarchy_projects_cleanly_without_mutating_source():
     value = {"nodes": [
         node(0, "goal", "Compare licensing across regions."),
         node(1, "subgoal", "Check region A.", task_ids=[0]),
         node(2, "plan", "Fetch region A registry.", task_ids=[1]),
-        node(3, "next_action", "Download registry table.", task_ids=[2]),
-        node(4, "progress", "Table downloaded.", task_ids=[3], task_status="reported_complete"),
+        node(3, "next_action", "Download registry table.", task_ids=[1]),
+        node(4, "progress", "Region A checked.", task_ids=[1], task_status="reported_complete"),
         node(5, "intermediate_conclusion", "Region A requires annual renewal.", task_ids=[1]),
         node(6, "constraint", "Exclude draft bills."),
         node(7, "tool_action", "The assistant is using web_fetch."),
@@ -474,13 +473,12 @@ def test_legacy_plan_and_goal_hierarchy_projects_as_tasks_without_mutating_sourc
     before = copy.deepcopy(value)
     state = build_task_state(value)
     by_id = {t["id"]: t for t in state["nodes"]}
-    assert set(by_id) == {"T0", "T1", "T2", "T3"}
-    assert by_id["T1"]["parent_ids"] == ["T0"]
-    assert by_id["T2"]["parent_ids"] == ["T1"]
-    assert by_id["T3"]["parent_ids"] == ["T2"] and by_id["T3"]["status"] == "reported_complete"
+    assert set(by_id) == {"T0", "T1"}
+    assert by_id["T1"]["parent_ids"] == ["T0"] and by_id["T1"]["status"] == "reported_complete"
+    assert by_id["T1"]["plan_ids"] == [2, 3]
     assert by_id["T1"]["conclusion_ids"] == [5]
     text, _, _, tasks = render_task_state(value, None)
-    assert set(tasks) == {"T0", "T1", "T2", "T3"}
+    assert set(tasks) == {"T0", "T1"}
     assert "next_action" not in text and "subgoal" not in text and "intermediate_conclusion" not in text
     assert value == before
 
@@ -523,8 +521,8 @@ def test_new_extraction_can_reference_shown_tasks_but_never_non_anchors(monkeypa
     assert len(calls) == 1
     assert out["nodes"][0]["task_ids"] == [0]
     assert out["nodes"][0]["task_rejected_ids"] == [1, 2]
-    assert "Only task creates a task record." in EXTRACTION_GUIDANCE
-    assert "goal/subgoal/plan/next_action" not in EXTRACTION_GUIDANCE
+    assert "Only task creates a task record;" in EXTRACTION_GUIDANCE
+    assert "Never reference a plan as a task." in EXTRACTION_GUIDANCE
 
 
 def test_long_horizon_filtering_retires_stale_gaps_clusters_blocks_and_drops_process_chatter():

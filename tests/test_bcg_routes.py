@@ -1,0 +1,241 @@
+"""Offline unit tests for the four BCG context routes (W, A, B, C) and wire tool trimming."""
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from tests.test_bcg_recent_steps import TaskGraph
+from tests.test_react_bcg import history, step
+from workflows.stateful_react_agent.bcg import window as win
+from workflows.stateful_react_agent.bcg.llm import BCGClient
+from workflows.stateful_react_agent.bcg.runtime import BCGMemory, BCGSettings
+
+
+class RichTaskGraph(TaskGraph):
+    """Fake graph backend producing both distilled tool evidence and assistant tasks/conclusions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._step_counter = 0
+        self.ready_to_write = False
+
+    async def push(self, problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await super().push(problem_id, turns)
+        # Upgrade tool nodes in snapshot to distilled body/search facts with [Sx url] provenance
+        for n in snap["nodes"]:
+            if n.get("role") == "tool":
+                n["task_role"] = "evidence"
+                n["extraction_method"] = "compact_llm_body_result"
+                n["belief"] = (
+                    f"Verified quantitative finding {n['id']}: cohort size 450, effect 12.5% "
+                    f"[S{n['id']} https://example.org/doc/{n['id']}]."
+                )
+                n["entities"] = ["StVG §18", f"Study{n['id'] % 3}"]
+            elif n.get("role") == "assistant" and n["id"] % 4 == 0:
+                n["task_role"] = "conclusion"
+                n["belief"] = f"Consolidated conclusion {n['id']} synthesizing Study{n['id'] % 3} findings."
+                n["entities"] = ["StVG §18", f"Study{n['id'] % 3}"]
+        if self.ready_to_write:
+            snap.setdefault("task_state", {})["organized"] = {
+                "version": 1, "as_of_node_id": 999, "ready_to_write": True, "deliverables": [],
+            }
+        return snap
+
+
+def _make_memory(tmp_path, route: str, *, input_limit: int = 49152, recent_turns: int = 2, workspace_interval: int = 4):
+    settings = BCGSettings.from_react_agent({
+        "context_mode": "bcg_compaction",
+        "max_input_tokens": input_limit,
+        "bcg": {
+            "url": "http://unused",
+            "compaction_turns": "all",
+            "compaction_recent_turns": recent_turns,
+            "compaction_route": route,
+            "workspace_interval": workspace_interval,
+        },
+    })
+    return BCGMemory(settings, tmp_path, f"scope-{route}", backend=RichTaskGraph(), render_style="v1")
+
+
+@pytest.mark.asyncio
+async def test_route_c_delta_stream_prefix_is_strictly_append_only(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "delta_stream")
+    h6 = history(6)
+    res6 = await mem.prepare(h6)
+    ev6 = mem.last_event
+    assert ev6["compaction_route"] == "delta_stream"
+    assert ev6["evicted_steps"] == 4
+    blocks6 = [m["content"] for m in res6 if str(m.get("content", "")).startswith("<belief_graph>")]
+    assert len(blocks6) == 4
+    # Must omit verbose confidence adjectives & keep [Sx url] distilled facts.
+    assert all("confidence" not in b.lower() for b in blocks6)
+    assert any("https://example.org/doc/" in b for b in blocks6)
+
+    # Between checkpoints (step 7 -> still checkpoint 4): ENTIRE res6 prefix is an exact prefix of res7!
+    h7 = [*h6, *step(6)]
+    res7 = await mem.prepare(h7)
+    assert res7[: len(res6)] == res6  # Full-request exact prefix for gpt-6-luna KV cache!
+
+    # Advance to next checkpoint (step 9 -> checkpoint 8) and mutate snapshot confidence: steps 1..4 stay frozen!
+    h9 = [*h7, *step(7), *step(8)]
+    for n in mem.snapshot.get("nodes", []):
+        n["confidence"] = 0.99
+    res9 = await mem.prepare(h9)
+    blocks9 = [m["content"] for m in res9 if str(m.get("content", "")).startswith("<belief_graph>")]
+    assert len(blocks9) == 8
+    assert blocks9[:4] == blocks6  # Byte-identical append-only blocks across checkpoints!
+
+
+@pytest.mark.asyncio
+async def test_route_w_watermark_stays_raw_below_threshold_then_batch_archives(tmp_path) -> None:
+    # Small input limit so history(8) crosses 80% high watermark, while history(3) stays below it.
+    mem = _make_memory(tmp_path, "watermark", input_limit=2200)
+    h3 = history(3)
+    res3 = await mem.prepare(h3)
+    ev3 = mem.last_event
+    assert ev3["compaction_route"] == "watermark"
+    assert ev3["evicted_steps"] == 0
+    assert not any(str(m.get("content", "")).startswith("<belief_graph>") for m in res3)
+
+    # Push heavy messages until high watermark triggers batch eviction
+    big = [*h3]
+    for i in range(3, 12):
+        s = step(i)
+        s[-1]["content"] = ("Detailed regulatory evidence record " + str(i) + " ") * 40
+        big.extend(s)
+    res_big = await mem.prepare(big)
+    ev_big = mem.last_event
+    assert ev_big["evicted_steps"] > 0
+    assert any(str(m.get("content", "")).startswith("<belief_graph>") for m in res_big)
+    ts_frozen = ev_big["task_state_message"]
+
+    # Adding one small turn without crossing high watermark again MUST keep archived blocks + TSG byte-identical!
+    big2 = [*big, *step(12)]
+    await mem.prepare(big2)
+    ev_big2 = mem.last_event
+    if ev_big2["evicted_steps"] == ev_big["evicted_steps"]:
+        assert ev_big2["task_state_message"] == ts_frozen
+
+
+@pytest.mark.asyncio
+async def test_route_a_graph_workspace_consolidates_periodically_and_freezes_between_checkpoints(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "graph_workspace", input_limit=49152, workspace_interval=4)
+    # Steps 1..4 stay verbatim before first consolidation checkpoint at step 5.
+    res4 = await mem.prepare(history(4))
+    assert mem.last_event["evicted_steps"] == 0
+    assert not any("<belief_graph_workspace>" in str(m.get("content", "")) for m in res4[1:])
+
+    # Step 5 triggers checkpoint=4 -> steps 1..4 consolidated into ONE <belief_graph_workspace> + step 5 raw!
+    h5 = history(5)
+    res5 = await mem.prepare(h5)
+    ev5 = mem.last_event
+    assert ev5["compaction_route"] == "graph_workspace"
+    assert ev5["evicted_steps"] == 4
+    ws_msgs5 = [m["content"] for m in res5[1:] if "<belief_graph_workspace>" in str(m.get("content", ""))]
+    assert len(ws_msgs5) == 1
+    assert "Consolidated Evidence Graph" in ws_msgs5[0]
+    assert "https://example.org/doc/" in ws_msgs5[0]
+
+    # Step 6 stays at checkpoint=4 -> SAME byte-identical workspace (prefix cache preserved!).
+    h6 = [*h5, *step(5)]
+    res6 = await mem.prepare(h6)
+    ev6 = mem.last_event
+    assert ev6["evicted_steps"] == 4
+    ws_msgs6 = [m["content"] for m in res6[1:] if "<belief_graph_workspace>" in str(m.get("content", ""))]
+    assert ws_msgs6 == ws_msgs5
+
+    # Step 9 triggers checkpoint=8 -> workspace refreshes with steps 1..8!
+    h9 = [*h6, *step(6), *step(7), *step(8)]
+    res9 = await mem.prepare(h9)
+    assert mem.last_event["evicted_steps"] == 8
+    ws_msgs9 = [m["content"] for m in res9[1:] if "<belief_graph_workspace>" in str(m.get("content", ""))]
+    assert len(ws_msgs9) == 1 and ws_msgs9[0] != ws_msgs5[0]
+
+
+@pytest.mark.asyncio
+async def test_route_b_subgraph_retrieval_switches_from_exploration_to_synthesis(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "subgraph_retrieval")
+    h8 = history(8)
+    res8 = await mem.prepare(h8)
+    ev8 = mem.last_event
+    assert ev8["compaction_route"] == "subgraph_retrieval"
+    assert ev8["retrieval_phase"] == "exploration_subgraph"
+    sub_blocks = [m["content"] for m in res8 if str(m.get("content", "")).startswith("<belief_graph>")]
+    assert len(sub_blocks) == 1 and "Active Subgraph" in sub_blocks[0]
+
+    # Once organizer signals ready_to_write=True at next checkpoint (step 9 -> checkpoint 8), Route B expands!
+    mem.backend.ready_to_write = True
+    h9 = [*h8, *step(8)]
+    res9 = await mem.prepare(h9)
+    ev9 = mem.last_event
+    assert ev9["retrieval_phase"] == "synthesis_full_evidence"
+    syn_blocks = [m["content"] for m in res9 if str(m.get("content", "")).startswith("<belief_graph>")]
+    assert len(syn_blocks) == 1 and "Full Consolidated Evidence Graph" in syn_blocks[0]
+
+
+@pytest.mark.asyncio
+async def test_window_wire_trims_oversized_raw_tool_outputs_without_mutating_transcript(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "delta_stream", input_limit=3000)
+    raw = history(4)
+    # Inflate the latest raw tool message to ~40K chars (~10K tokens > 3000 limit)
+    huge_payload = "BEGIN_TABLE\n" + ("row_metric=123.45 unit=percent\n" * 1500) + "END_TABLE"
+    raw[-1]["content"] = huge_payload
+    before = copy.deepcopy(raw)
+
+    sent = []
+
+    class FakeProvider:
+        model = "fixture"
+
+        async def chat(self, messages, **kwargs):
+            sent.append(copy.deepcopy(messages))
+            return "ok"
+
+    client = BCGClient(FakeProvider(), mem, limits=win.WindowLimits(context=4500, max_input=3000, default_output=1000))
+    assert await client.chat(raw, max_tokens=1000) == "ok"
+    assert raw == before  # Durable transcript untouched!
+    audit = mem.last_event["compaction_window"]
+    assert audit.get("wire_tool_trims", 0) >= 1
+    assert audit["estimated_input_tokens"] <= 3000
+    assert any("trimmed on wire" in str(m.get("content", "")) for m in sent[0] if m.get("role") == "tool")
+
+
+@pytest.mark.asyncio
+async def test_route_ingest_chunks_large_pending_batches(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "watermark", input_limit=2200)
+    big = history(3)
+    for i in range(3, 12):
+        s = step(i)
+        s[-1]["content"] = ("Detailed regulatory evidence record " + str(i) + " ") * 40
+        big.extend(s)
+    await mem.prepare(big)
+    # Watermark accumulates >4 turns before the first archive; _ingest must slice into <=4-turn HTTP calls.
+    assert len(mem.backend.pushes) >= 3
+    assert all(len(turns) <= 4 for _, turns in mem.backend.pushes)
+    assert mem.snapshot["n_turns_ingested"] == len(mem.acknowledged)
+
+
+def test_organizer_prompt_clips_oversized_findings_while_keeping_source_tag() -> None:
+    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+
+    long_body = ("metric_row=42.5 " * 80) + "[S14 https://example.org/data.csv]"
+    prompt = build_organizer_prompt(
+        "Compute metric summary",
+        {
+            "constraints": [],
+            "active_subtasks": [],
+            "candidate_findings": [{"id": 7, "turn": 3, "role": "tool", "text": long_body}],
+            "candidate_gaps": [],
+            "failed_attempts": [],
+            "recent_actions": [],
+            "tool_counts": {"run_python_code": 1},
+            "total_tool_calls": 1,
+        },
+        None,
+        assistant_turns=4,
+    )
+    finding_lines = [ln for ln in prompt.splitlines() if ln.startswith("- [B7]")]
+    assert len(finding_lines) == 1
+    assert "[S14 https://example.org/data.csv]" in finding_lines[0]
+    assert len(finding_lines[0]) <= 420

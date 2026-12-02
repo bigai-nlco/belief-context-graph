@@ -196,6 +196,10 @@ class BCGSettings:
     compaction_turns: CompactionTurns = 5
     compaction_task_state_filter: bool = False
     compaction_task_state_hops: int = 2
+    compaction_route: str = "legacy"
+    input_limit_tokens: int = 0
+    workspace_interval: int = 4
+    ingest_chunk_turns: int = 0
 
     @property
     def graph_budget(self) -> int | None:
@@ -276,6 +280,12 @@ class BCGSettings:
             compaction_task_state_hops=parse_compaction_task_state_hops(
                 cfg.get("compaction_task_state_hops", os.environ.get("BCG_COMPACTION_TASK_STATE_HOPS", 2)),
             ),
+            compaction_route=str(
+                cfg.get("compaction_route", os.environ.get("BCG_COMPACTION_ROUTE", "legacy"))
+            ).strip().lower(),
+            input_limit_tokens=int(cfg.get("input_limit_tokens") or agent.get("max_input_tokens") or 0),
+            workspace_interval=max(1, int(cfg.get("workspace_interval", os.environ.get("BCG_WORKSPACE_INTERVAL", 4)))),
+            ingest_chunk_turns=max(0, int(cfg.get("ingest_chunk_turns", os.environ.get("BCG_INGEST_CHUNK_TURNS", 0)))),
         )
         url = urlsplit(value.url)
         if (
@@ -305,6 +315,10 @@ class BCGSettings:
             raise ValueError("task_state_enabled must be boolean; task_state_chars must be unset or >= 256")
         if value.graph_recent_turns < 1:
             raise ValueError("BCG_GRAPH_RECENT_TURNS must be positive")
+        from .routes import COMPACTION_ROUTES
+
+        if value.compaction_route not in COMPACTION_ROUTES:
+            raise ValueError(f"BCG_COMPACTION_ROUTE must be one of {', '.join(COMPACTION_ROUTES)}")
         if value.retrieval not in {"focused", "confidence_pcst", "query_pcst", "all", "recent_steps", "compaction"}:
             raise ValueError("BCG_RETRIEVAL must be focused, confidence_pcst, query_pcst, all, recent_steps or compaction")
         if value.retrieval in {"recent_steps", "compaction"} and not value.task_state_enabled:
@@ -493,6 +507,46 @@ class BCGMemory:
                     + _NUMERIC_CONFIDENCE_GUIDE + "\n" + _RELATION_GUIDE
                     + "\n\n" + use + "\n</context_blocks_guide>"
                 )
+            if settings.compaction_route == "graph_workspace":
+                self.context_guide = (
+                    "<context_blocks_guide>\n"
+                    "All user inputs remain verbatim. Completed earlier research steps are periodically "
+                    "consolidated into one structured <belief_graph_workspace> block organized by deliverables, "
+                    "emergent subtasks, and topic/entity-clustered evidence (with exact figures and [Sx url] "
+                    "provenance), contradictions, and deduplicated failed attempts. The most recent raw "
+                    "interactions follow verbatim after the workspace.\n"
+                    "Use [Bn] entries and [Sx url] links directly when synthesizing; call bcg_recover(node_id) "
+                    "only if you need verbatim original text beyond what is shown.\n"
+                    "</context_blocks_guide>"
+                )
+            elif settings.compaction_route == "subgraph_retrieval":
+                self.context_guide = (
+                    "<context_blocks_guide>\n"
+                    "All user inputs remain verbatim. Completed interactions older than the last "
+                    f"{settings.recent_turns} are stored in your Belief Context Graph. During exploration, "
+                    "<belief_graph> projects the most relevant k-hop task/entity subgraph for your current focus; "
+                    "as deliverables are covered for final synthesis, it expands to the full deduplicated evidence "
+                    "graph with [Sx url] provenance. <task_state> tracks global deliverable coverage, open subtasks, "
+                    "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
+                    "</context_blocks_guide>"
+                )
+            elif settings.compaction_route in {"delta_stream", "watermark"}:
+                mode_desc = (
+                    "When total context nears the window watermark, the oldest completed steps are batch-archived "
+                    "into immutable <belief_graph> fact-delta blocks; newer interactions remain verbatim."
+                    if settings.compaction_route == "watermark"
+                    else f"Completed interactions older than the last {settings.recent_turns} are archived as "
+                    "immutable <belief_graph> fact-delta blocks containing only net-new verified evidence "
+                    "(with [Sx url]), conclusions, and relations; recent interactions remain verbatim."
+                )
+                self.context_guide = (
+                    "<context_blocks_guide>\n"
+                    f"All user inputs remain verbatim. {mode_desc} <task_state> follows the archived blocks "
+                    "and tracks global deliverable coverage, emergent subtasks, open gaps, and deduplicated "
+                    "failed attempts across the whole graph. Call bcg_recover(node_id) if you need verbatim "
+                    "raw text for any archived [Bn] node.\n"
+                    "</context_blocks_guide>"
+                )
         self.directory = directory
         self.scope = _digest({"scope": scope, "url": settings.url})
         self.backend = backend or HttpGraphBackend(settings.url, settings.timeout, settings.api_key)
@@ -512,6 +566,12 @@ class BCGMemory:
         self._cached_event: dict[str, Any] = {}
         self._pcst_selector: Any = None
         self._human_user_indices: set[int] | None = None
+        self._frozen_blocks: dict[int, dict[str, Any]] = {}
+        self._cached_workspace: dict[str, Any] = {}
+        self._cached_watermark_ts: dict[str, Any] = {}
+        self._cached_subgraph: dict[str, Any] = {}
+        self._watermark_steps = 0
+        self._workspace_checkpoint = 0
         self._load()
 
     def _load(self) -> None:
@@ -614,6 +674,12 @@ class BCGMemory:
         self.tainted = False
         self.verify_remote = False
         self.compaction_omit_through = 0
+        self._frozen_blocks = {}
+        self._cached_workspace = {}
+        self._cached_watermark_ts = {}
+        self._cached_subgraph = {}
+        self._watermark_steps = 0
+        self._workspace_checkpoint = 0
 
     async def _ingest(self, turns: list[dict[str, str]]) -> int:
         turns = [GRAPH_PREAMBLE, *turns]
@@ -636,23 +702,38 @@ class BCGMemory:
         pending = turns[len(self.acknowledged) :]
         if not pending:
             return 0
-        # Persist uncertainty BEFORE sending. A crash between server commit and
-        # client checkpoint must not repeat a non-idempotent append after resume.
-        self.tainted = True
-        await self._persist()
-        snapshot = await self.backend.push(self.problem_id, pending)
-        if snapshot.get("n_turns_ingested") != len(turns):
-            raise GraphError("graph_turn_count_mismatch")
-        _nodes(snapshot)
-        self.snapshot = snapshot
-        self.acknowledged = copy.deepcopy(turns)
-        self.tainted = False
-        await self._persist()
+        chunk_size = self.settings.ingest_chunk_turns
+        if chunk_size <= 0 and self.settings.compaction_route != "legacy":
+            # Watermark/checkpoint routes can accumulate many uningested turns
+            # before the first archive; push in bounded step-aligned slices so
+            # a single HTTP request never exceeds the server timeout.
+            chunk_size = 4
+        slices = (
+            [pending[i : i + chunk_size] for i in range(0, len(pending), chunk_size)]
+            if chunk_size > 0 and len(pending) > chunk_size
+            else [pending]
+        )
+        total_written = 0
+        for batch in slices:
+            # Persist uncertainty BEFORE sending. A crash between server commit and
+            # client checkpoint must not repeat a non-idempotent append after resume.
+            self.tainted = True
+            await self._persist()
+            expected = len(self.acknowledged) + len(batch)
+            snapshot = await self.backend.push(self.problem_id, batch)
+            if snapshot.get("n_turns_ingested") != expected:
+                raise GraphError("graph_turn_count_mismatch")
+            _nodes(snapshot)
+            self.snapshot = snapshot
+            self.acknowledged.extend(copy.deepcopy(batch))
+            self.tainted = False
+            await self._persist()
+            total_written += len(batch)
         try:
             await asyncio.to_thread(self._record_snapshot)
         except OSError:
             logger.warning("BCG historical snapshot could not be written")
-        return len(pending)
+        return total_written
 
     def _tag_untracked_loop_nudges(self, messages: list[Message]) -> None:
         if self._human_user_indices is None:
@@ -671,7 +752,94 @@ class BCGMemory:
     def uses_compaction_window(self) -> bool:
         return self.settings.retrieval == "compaction" and self.settings.compaction_turns == "all"
 
+    def _plan_for_route(self, messages: list[Message], *, update_state: bool = True) -> Projection:
+        route = self.settings.compaction_route if self.settings.retrieval == "compaction" else "legacy"
+        if route == "watermark":
+            from .routes import compute_watermark_evict_steps, count_completed_steps
+
+            total = count_completed_steps(messages, self.project)
+            evict = self._watermark_steps
+            if update_state:
+                evict = compute_watermark_evict_steps(
+                    messages,
+                    self.project,
+                    current_archived=self._watermark_steps,
+                    frozen_blocks=self._frozen_blocks,
+                    input_limit=self.settings.input_limit_tokens,
+                )
+                self._watermark_steps = evict
+            raw_keep = max(0, total - evict)
+            return self.project(messages, raw_keep)
+        if route in {"graph_workspace", "subgraph_retrieval", "delta_stream"}:
+            from .routes import compute_workspace_checkpoint, count_completed_steps
+
+            total = count_completed_steps(messages, self.project)
+            checkpoint = self._workspace_checkpoint
+            if update_state:
+                cached_chars = (
+                    len(str(self._cached_workspace.get("content") or ""))
+                    if route == "graph_workspace"
+                    else len(str(self._cached_subgraph.get("subgraph_text") or ""))
+                    if route == "subgraph_retrieval"
+                    else sum(len(str(b.get("content") or "")) for b in self._frozen_blocks.values())
+                )
+                checkpoint = compute_workspace_checkpoint(
+                    messages,
+                    self.project,
+                    current_checkpoint=self._workspace_checkpoint,
+                    workspace_chars=cached_chars,
+                    input_limit=self.settings.input_limit_tokens,
+                    interval=self.settings.workspace_interval,
+                )
+                self._workspace_checkpoint = checkpoint
+            raw_keep = max(0, total - checkpoint)
+            return self.project(messages, raw_keep)
+        return self.project(messages, self.settings.recent_turns)
+
     def _compact_after(self, messages: list[Message], plan: Projection, floor: int) -> tuple[list[Message], dict[str, Any]]:
+        route = self.settings.compaction_route
+        if route == "delta_stream":
+            from .routes import project_delta_stream
+
+            projected, details = project_delta_stream(
+                messages, plan, self.snapshot,
+                frozen_blocks=self._frozen_blocks,
+                cached_task_msg=self._cached_watermark_ts,
+                task_state_budget=self.settings.task_state_budget,
+                omit_through=floor,
+            )
+            return _with_system_memory(projected, self.context_guide), details
+        if route == "watermark":
+            from .routes import project_watermark
+
+            projected, details = project_watermark(
+                messages, plan, self.snapshot,
+                frozen_blocks=self._frozen_blocks,
+                cached_task_msg=self._cached_watermark_ts,
+                task_state_budget=self.settings.task_state_budget,
+                omit_through=floor,
+            )
+            return _with_system_memory(projected, self.context_guide), details
+        if route == "graph_workspace":
+            from .routes import project_graph_workspace
+
+            projected, details = project_graph_workspace(
+                messages, plan, self.snapshot,
+                cached_workspace=self._cached_workspace,
+                task_state_budget=self.settings.task_state_budget,
+            )
+            return _with_system_memory(projected, self.context_guide), details
+        if route == "subgraph_retrieval":
+            from .routes import project_subgraph_retrieval
+
+            projected, details = project_subgraph_retrieval(
+                messages, plan, self.snapshot,
+                cached_subgraph=self._cached_subgraph,
+                task_state_budget=self.settings.task_state_budget,
+                hops=self.settings.compaction_task_state_hops,
+            )
+            return _with_system_memory(projected, self.context_guide), details
+
         from .compaction import compact_history
 
         projected, details = compact_history(
@@ -712,7 +880,7 @@ class BCGMemory:
         def render_after(floor: int) -> tuple[list[Message], dict[str, Any]]:
             nonlocal plan
             if plan is None:
-                plan = self.project(messages, self.settings.recent_turns)
+                plan = self._plan_for_route(messages, update_state=False)
             return self._compact_after(messages, plan, floor)
 
         reserve = limits.default_output if max_tokens is None else max_tokens
@@ -752,12 +920,13 @@ class BCGMemory:
             }
             result = messages
             try:
-                plan = self.project(messages, self.settings.recent_turns)
+                plan = self._plan_for_route(messages, update_state=True)
                 if not plan.question.strip():
                     raise UnsupportedHistory("no_user_task")
                 if self.calls < self.retry_at:
                     raise GraphError("graph_retry_cooldown")
-                event["graph_turns_written"] = await self._ingest(plan.turns)
+                if self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
+                    event["graph_turns_written"] = await self._ingest(plan.turns)
                 event["problem_id"] = self.problem_id
                 event["graph_n_turns_ingested"] = self.snapshot.get("n_turns_ingested")
                 event["graph_chars_budget"] = self.settings.graph_budget

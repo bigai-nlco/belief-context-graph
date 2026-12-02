@@ -446,6 +446,7 @@ class StreamingBeliefBuilder:
                 candidates=candidates,
             )
         except Exception as exc:  # never fail graph ingestion on organizer hiccup
+            self._last_organized_assistant_turn = assistant_turns
             self._events.record(
                 "task_state_organizer_failed",
                 {
@@ -458,6 +459,7 @@ class StreamingBeliefBuilder:
             return False
         elapsed = round(time.perf_counter() - started, 4)
         if organized is None:
+            self._last_organized_assistant_turn = assistant_turns
             self._events.record(
                 "task_state_organizer_rejected",
                 {

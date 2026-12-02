@@ -15,13 +15,12 @@ from html import escape
 from typing import Any
 
 ANCHOR_ROLES = frozenset({"task"})
-TASK_ROLES = ANCHOR_ROLES | {"evidence", "progress", "conclusion", "other"}
+TASK_ROLES = ANCHOR_ROLES | {"plan", "evidence", "progress", "conclusion", "other"}
 ALL_TASK_ROLES = TASK_ROLES | {"decision"}
 LEGACY_ROLES = {
     "goal": "task",
     "subgoal": "task",
-    "plan": "task",
-    "next_action": "task",
+    "next_action": "plan",
     "intermediate_conclusion": "conclusion",
     "constraint": "other",
     "tool_action": "other",
@@ -33,16 +32,27 @@ READABLE_VERSIONS = frozenset({1, 2, 3, 4})
 _ASSISTANT_WORKFLOW = """## Task-state annotations
 First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures,
 and unresolved questions separate; a progress summary does not replace these facts.
-Then label EVERY belief with task_role: task = a checkable work item, bounded subtask, or concrete
-planned investigation step the assistant chooses; evidence = reported observation or attributed fact;
-progress = explicit change in work status; conclusion = inference, synthesis, or claim derived from
-evidence; other = none of these (including restatements, general constraints, or procedural filler).
+Then label EVERY belief with task_role:
+- task = a substantive knowledge question, verification target, contradiction to resolve, or checkable
+  deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even if
+  phrased as "I need to check/verify/clarify X").
+- plan = an operational tool, source-channel, or search tactic for the immediate next step (HOW to fetch
+  or inspect right now: e.g., "use English queries", "call read_source on S5", "broaden search keywords",
+  "check PMC/Nature", "fetch URL ...").
+- evidence = reported observation or attributed fact.
+- progress = explicit change in work status.
+- conclusion = inference, synthesis, or claim derived from evidence.
+- other = restatements of ROOT, general constraints, or procedural filler.
 Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.
+CRITICAL BOUNDARY (task vs plan):
+- Do NOT put substantive research questions into plan just because they start with "I need to / will / should check...".
+- If the statement specifies WHAT domain fact, distinction, calculation, or contradiction must be established -> task.
+- Use plan ONLY for HOW to operate tools, cached sources (S1/S5), query language/broadening, or source channels right now.
 ROOT is the original assignment, a read-only reference. Restating it or listing all of its requested outputs is
-not a new task. Selecting a bounded part or a concrete planned investigation step IS a task: cite this choice and
-the part of ROOT still outstanding (narrower_scope), or the concrete investigation step / checkable output and the
+not a new task (label other). Selecting a bounded research subgoal IS a task: cite this choice and
+the part of ROOT still outstanding (narrower_scope), or the new research question / checkable output and the
 ROOT objective it serves (new_deliverable), in root_refinement. Omit generic intentions to keep searching.
-For a task, gap or progress update, identify its target: use task_ids for a shown task it addresses; use
+For a task, plan, gap or progress update, identify its target: use task_ids for a shown task it addresses; use
 task_scope="root" when it addresses the original assignment (including a specific subject's gap or first-level task
 when no shown child task covers it); leave unattached if uncertain. When the assistant explicitly notes missing
 substantive evidence for a named subject, program, country or analytical dimension, preserve the belief and attach a
@@ -59,14 +69,18 @@ outcomes for named subjects, retain those outcomes as distinct, self-contained
 task beliefs rather than merging all subjects into one large task."""
 
 _ROLE_GUIDANCE = """## Task-state annotations
-In this SAME extraction, add task_role to each new belief: task (an explicit
-requested outcome, bounded subtask, or concrete planned investigation item whose
-completion can be tracked), evidence (observed or attributed information),
-progress (explicit report of work status), conclusion (a derived claim, synthesis,
-or hypothesis), or other. Final selected answers go in decisions (which receive
-task_role=decision automatically); never output task_role="decision" on a belief.
-Only task creates a task record. Goals, subtasks, and concrete action plans all
-use task; omit generic procedural filler such as "keep searching". """ + _USER_DELIVERABLES + """ Preserve each
+In this SAME extraction, add task_role to each new belief: task (a substantive
+requested outcome, bounded knowledge subgoal, or verification target whose
+completion can be tracked), plan (an operational tool, search, or source-channel
+tactic for the immediate next step — HOW to fetch/process right now, not WHAT
+research question must be established), evidence (observed or attributed
+information), progress (explicit report of work status), conclusion (a derived
+claim, synthesis, or hypothesis), or other. Final selected answers go in
+decisions (which receive task_role=decision automatically); never output
+task_role="decision" on a belief.
+Only task creates a task record; plan records immediate operational tactics
+without creating persistent subtasks. Omit generic procedural filler such as
+"keep searching". """ + _USER_DELIVERABLES + """ Preserve each
 outcome's scope. Do not invent subtasks not stated in the current turn. Keep
 observations separate from derived conclusions.
 For a blocker or progress note, preserve the specific missing evidence or unresolved
@@ -76,7 +90,8 @@ or absence of the sought fact.
 
 Optional task_ids lists integer IDs of SHOWN historical task beliefs explicitly
 addressed by the new belief. For a task, these identify its parent task(s); for
-progress, the task(s) being updated. Use [] if the target is uncertain or not shown.
+plan or progress, the task(s) being planned or updated. Use [] if the target is
+uncertain or not shown. Never reference a plan as a task.
 Do not use IDs from other sessions, guess an ID, or refer to an output-array index.
 """
 _REFINEMENT_GUIDANCE = """Rephrasing an existing outcome, shortening its description, dropping examples,
@@ -477,7 +492,7 @@ def build_task_state(snapshot: dict[str, Any], *, max_hops: int = 3) -> dict[str
             "update_ids": [n["id"] for n in updates],
             "associated_belief_ids": sorted(n["id"] for n in associated),
             "parent_ids": [f"T{i}" for i in source.get("task_ids", []) if i in anchors and i < anchor],
-            "plan_ids": [],
+            "plan_ids": sorted(n["id"] for n in associated if n.get("task_role") == "plan"),
             "evidence_ids": evidence, "conclusion_ids": conclusions, "intermediate_conclusion_ids": conclusions,
             "related_action_ids": sorted(
                 i for i in paths
@@ -767,6 +782,9 @@ def _distinct(
     return sorted(chosen)
 
 
+_DISTILLED_TOOL_METHODS = frozenset({"compact_llm_body_result", "compact_llm_tool_result"})
+
+
 def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
     """Keep conclusion-grade or multi-fact/quantitative syntheses, not scratchpad chatter."""
     if _PROCESS_META_RE.search(text) or _PROCESS_META_RE.search(str(node.get("belief") or "")):
@@ -778,6 +796,33 @@ def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
         return len(own) >= 4
     entities = node.get("entities") or ()
     return len(own) >= 8 and (len(entities) >= 2 or ";" in text or text.count(",") >= 2)
+
+
+def is_eligible_finding_node(node: dict[str, Any], text: str | None = None) -> bool:
+    """Source-agnostic finding eligibility: both assistant syntheses and distilled tool evidence count."""
+    if node.get("task_role") not in {"evidence", "conclusion"}:
+        return False
+    raw_belief = str(node.get("belief") or "")
+    display_text = text if text is not None else _display(node)
+    if not display_text:
+        return False
+    role = node.get("role")
+    if role == "tool":
+        if (
+            _TOOL_BLOCKED_RE.search(raw_belief)
+            or _TOOL_FAILED_RE.search(raw_belief)
+            or _ATTEMPT_FAILURE_RE.search(raw_belief)
+            or "returned no results" in raw_belief.lower()
+            or "search budget exhausted" in raw_belief.lower()
+            or "[tool call skipped]" in raw_belief.lower()
+        ):
+            return False
+        if node.get("extraction_method") in _DISTILLED_TOOL_METHODS:
+            return len(_content_tokens(display_text, extra_stop=_INVENTORY_WORDS)) >= 3
+        return _is_substantive_finding(node, display_text)
+    if role == "assistant":
+        return _is_substantive_finding(node, display_text)
+    return False
 
 
 def _normalize_attempt_target(tool_name: str, target: str) -> str:
@@ -923,8 +968,23 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         for i, t in tasks.items():
             parents = [int(p[1:]) for p in t.get("parent_ids", []) if p[1:].isdigit() and int(p[1:]) in tasks]
             children.setdefault(max(parents) if parents else None, []).append(i)
-        for kids in children.values():
+        # Collapse near-duplicate open assistant leaf subtasks without hiding distinct user items or numbered entities.
+        open_leaves = [
+            i for i, t in tasks.items()
+            if i not in children and nodes[i].get("role") == "assistant"
+            and t["status"] == "open" and not t.get("status_source_id")
+            and not _is_org_done_subtask(i, t)
+        ]
+        dropped_leaves: set[int] = set()
+        if len(open_leaves) > 6:
+            keep_open_leaves = set(
+                _distinct(open_leaves, nodes, cover_threshold=0.82, jaccard_threshold=0.75)
+            )
+            dropped_leaves = set(open_leaves) - keep_open_leaves
+        for parent_key, kids in list(children.items()):
+            kids = [k for k in kids if k not in dropped_leaves]
             kids.sort(key=lambda i: (tasks[i]["status"] in _DONE_STATUSES or _is_org_done_subtask(i, tasks[i]), i))
+            children[parent_key] = kids
         add(0, 2, 0, ["- Subtasks:"], set())
         stack = [(i, 1) for i in reversed(children.get(None, []))]
         visited: set[int] = set()
@@ -961,7 +1021,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
                 and n["task_role"] in {"evidence", "conclusion", "progress", "other"}):
             failure_notes.add(i)
 
-    # 2. Findings: consolidated conclusions and substantive syntheses from earlier turns.
+    # 2. Findings: consolidated conclusions and substantive evidence (assistant + distilled tool facts).
     assistant_turns = sorted({t for n in nodes.values() if n.get("role") == "assistant" and (t := _turn(n)) is not None})
     recent_window = min(_RECENT_FINDING_WINDOW_TURNS, len(assistant_turns) - 1) if len(assistant_turns) >= 2 else 0
     recent_assistant_turns = set(assistant_turns[-recent_window:]) if recent_window else set()
@@ -970,9 +1030,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
         i for i, n in nodes.items()
         if i not in shown and i not in open_gaps and i not in failure_notes
         and (not n.get("gap_quote") or i in closed_gaps)
-        and n.get("role") == "assistant"
-        and n["task_role"] in {"evidence", "conclusion"}
-        and _is_substantive_finding(n, _display(n))
+        and is_eligible_finding_node(n, _display(n))
     ]
     all_finding_tokens = {
         i: _content_tokens(_display(nodes[i]), extra_stop=_INVENTORY_WORDS)
@@ -980,7 +1038,11 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     }
     findings = [
         i for i in substantive_findings
-        if not (nodes[i]["task_role"] == "evidence" and _turn(nodes[i]) in recent_assistant_turns)
+        if not (
+            nodes[i].get("role") == "assistant"
+            and nodes[i]["task_role"] == "evidence"
+            and _turn(nodes[i]) in recent_assistant_turns
+        )
     ]
     kept = _distinct(findings, nodes, cover_threshold=0.60, jaccard_threshold=0.50, extra_stop=_INVENTORY_WORDS)
     for i in sorted(kept, reverse=True):
@@ -992,7 +1054,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     if organized is not None:
         # Retain organizer-curated durable findings up to org_as_of, plus any new incremental findings after it.
         kept = sorted(
-            {i for i in findings if i <= org_as_of and i in org_keep_findings}
+            {i for i in substantive_findings if i <= org_as_of and i in org_keep_findings}
             | {i for i in kept if i > org_as_of}
         )
     for i in kept:

@@ -34,7 +34,7 @@ def test_actual_response_shape_requires_roles_and_exposes_only_grounded_referenc
     belief, = example["beliefs"]
     assert {"task_role", "task_scope", "gap_quote", "root_refinement", "task_status"} <= belief.keys()
     assert "next_action_quote" not in belief
-    assert belief["task_role"] == "<required: task | evidence | progress | conclusion | other>"
+    assert belief["task_role"] == "<required: task | plan | evidence | progress | conclusion | other>"
     assert ("task_ids" in belief) == parents and ("task_refinements" in belief) == parents
     assert ("closes_gaps" in belief) == gaps and "gap_quote" not in example["decisions"][0]
 

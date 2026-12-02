@@ -91,6 +91,41 @@ def _message_cost(message: Message) -> int:
     return estimate_message_tokens(message) + (estimate_text_tokens(reasoning) if reasoning else 0)
 
 
+def _trim_wire_tool_messages(
+    messages: list[Message], *, excess_tokens: int,
+) -> tuple[list[Message], int]:
+    """Trim only wire copies of oversized raw tool outputs when protected tail alone exceeds budget."""
+    candidates: list[tuple[int, int, str]] = []
+    for idx, msg in enumerate(messages):
+        if msg.get("role") != "tool":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and len(content) > 2000:
+            candidates.append((len(content), idx, content))
+    if not candidates or excess_tokens <= 0:
+        return messages, 0
+    # ~3.2 chars per token conservative margin; trim largest tool outputs first.
+    chars_to_cut = int(excess_tokens * 3.5) + 512
+    updated = list(messages)
+    trimmed = 0
+    candidates.sort(reverse=True)
+    for length, idx, text in candidates:
+        if chars_to_cut <= 0:
+            break
+        reducible = max(0, length - 1600)
+        if reducible <= 0:
+            continue
+        cut = min(reducible, chars_to_cut)
+        keep = max(1600, length - cut)
+        head = int(keep * 0.65)
+        tail = keep - head
+        marker = "\n[... trimmed on wire to fit context window; full source remains cached ...]\n"
+        updated[idx] = {**updated[idx], "content": text[:head].rstrip() + marker + text[-tail:].lstrip()}
+        chars_to_cut -= cut
+        trimmed += 1
+    return updated, trimmed
+
+
 class WindowRequest:
     """One logical model request. Every candidate is a contiguous suffix of graph steps."""
 
@@ -105,6 +140,7 @@ class WindowRequest:
         self.tools, self.counter = tools, counter
         self.fixed_cost: int | None = None
         self.retries = 0
+        self.wire_tool_trims = 0
         self._apply(initial, floor)
         if limit is not None and self.tokens > limit:
             # Find the longest suffix that fits. Re-render candidates so cross-step
@@ -122,6 +158,22 @@ class WindowRequest:
                 floor = steps[min(lo, len(steps) - 1)]
                 if self.floor != floor:
                     self._apply(render_after(floor), floor)
+            if limit >= 1000 and self.tokens > limit and not self.steps:
+                trimmed_msgs, n_trimmed = _trim_wire_tool_messages(
+                    self.messages, excess_tokens=self.tokens - limit,
+                )
+                if n_trimmed:
+                    self.wire_tool_trims = n_trimmed
+                    self.messages = trimmed_msgs
+                    exact = self.counter(self.messages, self.tools) if self.counter else None
+                    if exact is not None:
+                        self.tokens, self.count_method = exact, "local_chat_template"
+                    else:
+                        tool_overhead = (
+                            estimate_text_tokens(json.dumps(self.tools, ensure_ascii=False))
+                            if self.tools else 0
+                        )
+                        self.tokens = 3 + tool_overhead + sum(map(_message_cost, self.messages))
 
     @property
     def steps(self) -> list[int]:
@@ -166,8 +218,13 @@ class WindowRequest:
         return True
 
     def audit(self) -> dict[str, Any]:
-        return {"input_limit_tokens": self.limit, "reserved_output_tokens": self.reserved,
-                "token_counter": self.count_method,
-                "estimated_input_tokens": self.tokens, "omitted_through_step": self.floor,
-                "provider_overflow_retries": self.retries,
-                "protected_over_budget": not self.steps and self.limit is not None and self.tokens > self.limit}
+        out: dict[str, Any] = {
+            "input_limit_tokens": self.limit, "reserved_output_tokens": self.reserved,
+            "token_counter": self.count_method,
+            "estimated_input_tokens": self.tokens, "omitted_through_step": self.floor,
+            "provider_overflow_retries": self.retries,
+            "protected_over_budget": not self.steps and self.limit is not None and self.tokens > self.limit,
+        }
+        if self.wire_tool_trims:
+            out["wire_tool_trims"] = self.wire_tool_trims
+        return out

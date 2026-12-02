@@ -286,28 +286,37 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
     assert len(organizer_prompts) == 1
 
 
-def test_conservative_drop_preserves_concrete_leads_and_stagnation_circuit_breaker() -> None:
+def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -> None:
     snap = _sample_snapshot()
-    # Add a concrete CSV/source-index lead node that must never be accidentally pruned.
-    snap["nodes"].append(
+    # Add a distilled tool evidence node and a concrete CSV/source-index lead node.
+    snap["nodes"].extend([
         _node(
             21,
             "evidence",
             "Cached S15.txt provides GitHub vix-daily.csv and https://fred.stlouisfed.org/graph/fredgraph.csv?id=OVXCLS.",
             turn_id=4,
-        )
-    )
+        ),
+        _node(
+            42,
+            "evidence",
+            "StVG §18 creates a rebuttable presumption of driver fault in Germany [S4 https://gesetze-im-internet.de/stvg].",
+            role="tool",
+            turn_id=7,
+            extraction_method="compact_llm_body_result",
+        ),
+    ])
     snap["task_state"] = build_task_state(snap)
     candidates = collect_organizer_candidates(snap)
+    assert any(f["id"] == 42 and f["source_role"] == "tool" for f in candidates["candidate_findings"])
+    assert 42 in candidates["all_evidence_ids"]
     candidates["total_tool_calls"] = 28
     candidates["tool_counts"] = {"web_search": 22, "web_fetch": 6}
 
-    # 1) Even if LLM puts B21 in drop_finding_ids, concrete URL/S15.txt lead protection retains it,
-    #    while superseded speculation B10 is dropped.
+    # 1) Concrete URL/S15.txt lead protection retains B21 and tool evidence B42 can cover deliverables.
     org1 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
-                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15, 42]},
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "Unavailable raw series"},
             ],
@@ -325,14 +334,15 @@ def test_conservative_drop_preserves_concrete_leads_and_stagnation_circuit_break
     assert org1 is not None
     assert 10 not in org1["keep_finding_ids"]
     assert 21 in org1["keep_finding_ids"]
+    assert 42 in org1["deliverables"][0]["evidence_ids"]
     assert org1["stagnant_cycles"] == 0
 
-    # 2) Two consecutive stagnant cycles at turn >= 14 with heavy tool usage trip the circuit breaker:
-    #    "missing" flips to "blocked" and ready_to_write becomes True to stop burning search quota.
+    # 2) Stagnation accounting tracks cycles honestly WITHOUT forcibly mutating "missing" into "blocked"
+    #    or fabricating ready_to_write=True when deliverables are still missing.
     org2 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
-                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15, 42]},
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "No full daily series"},
             ],
@@ -350,7 +360,7 @@ def test_conservative_drop_preserves_concrete_leads_and_stagnation_circuit_break
     org3 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
-                {"item": "Definitions", "status": "covered", "evidence_ids": [15]},
+                {"item": "Definitions", "status": "covered", "evidence_ids": [15, 42]},
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "No full daily series"},
             ],
@@ -365,10 +375,10 @@ def test_conservative_drop_preserves_concrete_leads_and_stagnation_circuit_break
     )
     assert org3 is not None
     assert org3["stagnant_cycles"] == 2
-    assert org3["deliverables"][1]["status"] == "blocked"
-    assert org3["ready_to_write"] is True
+    assert org3["deliverables"][1]["status"] == "missing"
+    assert org3["ready_to_write"] is False
 
     snap["task_state"]["organized"] = org3
-    rendered, _, _, _ = render_task_state(snap, None)
-    assert "[blocked] 13-index daily series" in rendered
-    assert "stop further repetitive searching" in rendered
+    rendered, ids, _, _ = render_task_state(snap, None)
+    assert 42 in ids and "StVG §18" in rendered
+    assert "[missing] 13-index daily series" in rendered

@@ -51,12 +51,12 @@ VALID_RELATION_TYPES = {"depends_on", "supplements", "contradicts"}
 def _extraction_token_limit(
     model: str, reasoning_effort: str | None, max_tokens: int | None, json_limit: int,
 ) -> int:
-    """Keep compact JSON caps unless Qwen Thinking shares that output budget.
+    """Keep compact JSON caps unless reasoning/thinking shares that output budget.
 
     Fact/node limits still apply. Only the token ceiling uses the configured
     model budget so reasoning cannot consume a 768-token JSON-only allowance.
     """
-    if "qwen" in model.casefold() and llm.resolve_reasoning_effort(model, reasoning_effort) != "none":
+    if llm.resolve_reasoning_effort(model, reasoning_effort) != "none":
         return int(max_tokens or 16384)
     return min(int(max_tokens or json_limit), json_limit)
 

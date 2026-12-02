@@ -557,7 +557,7 @@ def build_update_prompt(
 # =====================================================================
 
 _TASK_FIELDS = "      {TASK_STATE_FIELDS}\n"
-_CHILD_TASK_FIELDS = """      "task_role": "<task | evidence | progress | conclusion | other>",
+_CHILD_TASK_FIELDS = """      "task_role": "<task | plan | evidence | progress | conclusion | other>",
       "task_ids": [42],
       "task_refinements": [{"parent_id": 42, "kind": "narrower_scope", "parent_quote": "<exact span from shown parent's content>", "child_quote": "<exact span from the current source for this belief>"}],
 """
@@ -566,11 +566,11 @@ _CHILD_TASK_FIELDS = """      "task_role": "<task | evidence | progress | conclu
 def _grounded_output_fields(*, parents: bool, gaps: bool) -> str:
     """Workflow fields live on the belief object; only show reference fields with real candidates."""
     fields = [
-        '      "task_role": "<required: task | evidence | progress | conclusion | other>",',
-        '      "task_scope": "<root when addressing the overall assignment (including a first-level task, gap, or progress with no shown child task); otherwise omit>",',
+        '      "task_role": "<required: task | plan | evidence | progress | conclusion | other>",',
+        '      "task_scope": "<root when addressing the overall assignment (including a first-level task, plan, gap, or progress with no shown child task); otherwise omit>",',
         '      "gap_quote": "<if missing substantive evidence for a named subject/aspect: verbatim span naming both subject and missing evidence>",',
         '      "task_status": "<progress only: open | in_progress | blocked | reported_complete | cancelled>",',
-        '      "root_refinement": {"kind": "narrower_scope | new_deliverable", "parent_quote": "<first-level task only: ROOT span>", "child_quote": "<current bounded subtask or planned step>"},',
+        '      "root_refinement": {"kind": "narrower_scope | new_deliverable", "parent_quote": "<first-level task only: ROOT span>", "child_quote": "<current bounded knowledge subgoal or deliverable>"},',
     ]
     if parents:
         fields += ['      "task_ids": [],',

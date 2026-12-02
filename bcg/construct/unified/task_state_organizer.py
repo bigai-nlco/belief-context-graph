@@ -42,18 +42,18 @@ from .task_state import (
     _distinct,
     _gap_text,
     _is_generic_action,
-    _is_substantive_finding,
     _normalize_attempt_target,
     _task_node_view,
     _turn,
     build_task_state,
+    is_eligible_finding_node,
 )
 
 DEFAULT_ORGANIZER_CONFIG: dict[str, Any] = {
     "enabled": False,
     "min_turns": 4,
     "interval_turns": 4,
-    "max_output_tokens": 1200,
+    "max_output_tokens": 2560,
     "reasoning_effort": None,
 }
 
@@ -154,14 +154,17 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
     active_tasks = {i: t for i, t in tasks.items() if t["status"] not in _DONE_STATUSES}
 
     constraints: list[tuple[int, str]] = []
+    distinct_active_task_ids = _distinct(
+        list(active_tasks), nodes, cover_threshold=0.72, jaccard_threshold=0.62,
+    )[-24:]
     active_subtasks = [
         {
-            "id": t["id"],
+            "id": active_tasks[i]["id"],
             "belief_id": i,
-            "status": t["status"],
+            "status": active_tasks[i]["status"],
             "text": _display(nodes[i]),
         }
-        for i, t in sorted(active_tasks.items())
+        for i in distinct_active_task_ids
     ]
 
     task_gap_ids = {i for t in active_tasks.values() for i in t.get("open_gap_ids", []) if i in nodes}
@@ -190,9 +193,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         and i not in open_gaps
         and i not in failure_notes
         and (not n.get("gap_quote") or i in closed_gaps)
-        and n.get("role") == "assistant"
-        and n["task_role"] in {"evidence", "conclusion"}
-        and _is_substantive_finding(n, _display(n))
+        and is_eligible_finding_node(n, _display(n))
     ]
     dedup_findings = _distinct(
         raw_findings,
@@ -201,10 +202,21 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
         jaccard_threshold=0.62,
         extra_stop=_INVENTORY_WORDS,
     )
-    if len(dedup_findings) > 34:
+    if len(dedup_findings) > 44:
         conclusions = [i for i in dedup_findings if nodes[i]["task_role"] == "conclusion"]
         evidences = [i for i in dedup_findings if nodes[i]["task_role"] != "conclusion"]
-        keep_set = set(conclusions[-16:]) | set(evidences[-(34 - min(16, len(conclusions))):])
+        keep_concl = conclusions[-16:]
+        remaining_slots = 44 - len(keep_concl)
+        # Prioritize concrete URL/source-ID/quantitative evidence alongside recent findings.
+        ranked_ev = sorted(
+            evidences,
+            key=lambda i: (
+                bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
+                nodes[i].get("role") == "tool",
+                i,
+            ),
+        )
+        keep_set = set(keep_concl) | set(ranked_ev[-remaining_slots:])
         dedup_findings = sorted(keep_set)
 
     candidate_findings = [
@@ -212,6 +224,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
             "id": i,
             "turn": _turn(nodes[i]),
             "role": nodes[i]["task_role"],
+            "source_role": nodes[i].get("role") or "assistant",
             "text": _display(nodes[i]),
             "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
         }
@@ -321,6 +334,7 @@ def collect_organizer_candidates(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {
         "max_node_id": max_node_id,
         "all_node_ids": set(nodes.keys()),
+        "all_evidence_ids": set(raw_findings),
         "constraints": constraints,
         "active_subtasks": active_subtasks,
         "candidate_findings": candidate_findings,
@@ -367,6 +381,20 @@ def _bounded_root(text: str, limit: int = 3600) -> str:
     head = limit * 2 // 3
     tail = limit - head
     return cleaned[:head] + "\n[...]\n" + cleaned[-tail:]
+
+
+def _clip_organizer_item(text: str, limit: int = 360) -> str:
+    """Keep organizer prompts compact while preserving trailing [Sx url] citations."""
+    cleaned = " ".join((text or "").split()).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    # Preserve a trailing source tag or URL if present in the tail.
+    tail_match = re.search(r"(\[S\d+[^\]]*\]|https?://\S+)\s*$", cleaned)
+    if tail_match and len(tail_match.group(1)) <= limit // 2:
+        tail = tail_match.group(1)
+        head_budget = max(40, limit - len(tail) - 5)
+        return f"{cleaned[:head_budget].rstrip()} ... {tail}"
+    return cleaned[: max(20, limit - 3)].rstrip() + "..."
 
 
 def build_organizer_prompt(
@@ -418,7 +446,7 @@ def build_organizer_prompt(
             "",
             "## ACTIVE SUBTASKS",
             *(
-                f"- [{t['id']}] (belief_id={t['belief_id']}, status={t['status']}) {t['text']}"
+                f"- [{t['id']}] (belief_id={t['belief_id']}, status={t['status']}) {_clip_organizer_item(t['text'], 240)}"
                 for t in candidates["active_subtasks"]
             ),
         ])
@@ -427,7 +455,7 @@ def build_organizer_prompt(
         "## CANDIDATE FINDINGS",
         *(
             [
-                f"- [B{f['id']}] (turn={f['turn']}, {f['role']}) {f['text']}"
+                f"- [B{f['id']}] (turn={f['turn']}, {f['role']}) {_clip_organizer_item(f['text'], 360)}"
                 for f in candidates["candidate_findings"]
             ]
             or ["(none yet)"]
@@ -435,7 +463,7 @@ def build_organizer_prompt(
         "",
         "## CANDIDATE OPEN GAPS",
         *(
-            [f"- [B{g['id']}] (turn={g['turn']}) {g['text']}" for g in candidates["candidate_gaps"]]
+            [f"- [B{g['id']}] (turn={g['turn']}) {_clip_organizer_item(g['text'], 240)}" for g in candidates["candidate_gaps"]]
             or ["(none)"]
         ),
         "",
@@ -533,8 +561,10 @@ def parse_and_validate_organized_state(
     allowed_gaps = {g["id"] for g in candidates.get("candidate_gaps", ())}
     allowed_subtasks = {t["belief_id"] for t in candidates.get("active_subtasks", ())}
     allowed_all = set(candidates.get("all_node_ids", ()))
+    all_evidence_ids = set(candidates.get("all_evidence_ids", ()))
     allowed_evidence = (
         allowed_findings
+        | all_evidence_ids
         | allowed_subtasks
         | {c[0] for c in candidates.get("constraints", ())}
         | {a["id"] for a in candidates.get("failed_attempts", ())}
@@ -558,10 +588,11 @@ def parse_and_validate_organized_state(
             status = str(entry.get("status") or "missing").strip().lower()
             if status not in {"covered", "partial", "missing", "blocked"}:
                 status = "missing"
-            # Grounding invariant: covered/partial require real [Bn] evidence; blocked requires >= 10 turns.
+            # Grounding invariant: covered/partial require real [Bn] evidence;
+            # blocked requires actual failed/blocked attempts and sufficient exploration.
             if status in {"covered", "partial"} and not eids:
                 status = "missing"
-            if status == "blocked" and assistant_turns < 10 and len(candidates.get("failed_attempts", ())) < 2:
+            if status == "blocked" and (assistant_turns < 10 or len(candidates.get("failed_attempts", ())) < 2):
                 status = "missing"
             missing_detail = (
                 "" if status == "covered"
@@ -628,7 +659,7 @@ def parse_and_validate_organized_state(
         if type(i) is int and i in allowed_subtasks
     }
 
-    # Stagnation tracking & deterministic circuit breaker against endless futile search loops.
+    # Honest stagnation accounting across BOTH assistant and tool evidence (never forcibly mutating missing -> blocked).
     covered_count = sum(1 for d in clean_deliverables if d["status"] == "covered")
     stagnant_cycles = 0
     if isinstance(previous_organized, dict):
@@ -637,26 +668,14 @@ def parse_and_validate_organized_state(
             if isinstance(d, dict) and d.get("status") == "covered"
         )
         prev_as_of = int(previous_organized.get("as_of_node_id", -1))
-        new_kept_findings = sum(1 for fid in keep_findings if fid > prev_as_of)
-        if covered_count <= prev_covered and new_kept_findings == 0:
+        new_evidence_count = sum(1 for fid in (keep_findings | all_evidence_ids) if fid > prev_as_of)
+        if covered_count <= prev_covered and new_evidence_count == 0:
             stagnant_cycles = int(previous_organized.get("stagnant_cycles", 0)) + 1
 
     strategy_note = _sanitize_note(parsed.get("strategy_note"), allowed_all, 220)
     readiness_reason = _sanitize_note(parsed.get("readiness_reason"), allowed_all, 180)
     ready_to_write = bool(parsed.get("ready_to_write") is True)
-
-    total_tools = int(candidates.get("total_tool_calls", 0))
     searches_used = int((candidates.get("tool_counts") or {}).get("web_search", 0))
-    if stagnant_cycles >= 2 and assistant_turns >= 14 and (total_tools >= 20 or searches_used >= 18):
-        for d in clean_deliverables:
-            if d["status"] == "missing":
-                d["status"] = "blocked"
-        ready_to_write = True
-        if not readiness_reason or "stop" not in readiness_reason.lower():
-            readiness_reason = (
-                "Multiple cycles yielded no new obtainable data; stop repetitive searching and "
-                "write the complete structured report now from verified findings, noting data limits."
-            )
 
     # Anti-premature-stop invariant: never signal ready_to_write if actionable missing deliverables remain.
     if not clean_deliverables or any(d["status"] == "missing" for d in clean_deliverables):
@@ -711,7 +730,7 @@ def organize_task_state(
         assistant_turns=assistant_turns,
     )
     effort = organizer_cfg.get("reasoning_effort") or default_reasoning_effort
-    json_limit = int(organizer_cfg.get("max_output_tokens", 1200))
+    json_limit = int(organizer_cfg.get("max_output_tokens", 2560))
     token_cap = _extraction_token_limit(model, effort, max_tokens, json_limit)
     raw = llm.call_model(
         client,
