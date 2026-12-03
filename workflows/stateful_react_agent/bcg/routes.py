@@ -177,6 +177,13 @@ def _render_immutable_step_delta(
         n = nodes[nid]
         tag = str(n.get("task_role") or "fact")
         txt = _clean_text(n)
+        sc = n.get("source_cache")
+        if isinstance(sc, dict):
+            sid = str(sc.get("source_id") or "").strip()
+            if sid and f"[{sid}" not in txt and f"({sid}" not in txt:
+                url = str(sc.get("url") or "").strip()
+                sid_tag = f"{sid} {url}".strip()
+                txt = f"{txt} [{escape(sid_tag, quote=False)}]"
         rel_notes = []
         for e in by_from.get(nid, ())[:2]:
             reason = str(e.get("reason") or "").strip()
@@ -364,8 +371,8 @@ def compute_watermark_evict_steps(
     current_archived: int,
     frozen_blocks: dict[int, dict[str, Any]],
     input_limit: int,
-    high_ratio: float = 0.80,
-    low_ratio: float = 0.55,
+    high_ratio: float = 0.92,
+    low_ratio: float = 0.72,
 ) -> int:
     """Decide how many oldest completed steps should be archived under Route W."""
     total_steps = count_completed_steps(messages, project_fn)
@@ -381,7 +388,7 @@ def compute_watermark_evict_steps(
         for s in range(1, plan.evicted_steps + 1):
             blk = frozen_blocks.get(s)
             archived_tokens += (len(blk["content"]) // 4 + 12) if blk else 180
-        return retained_tokens + archived_tokens + 1200  # buffer for <task_state> & system guide
+        return retained_tokens + archived_tokens + 1600  # buffer for <task_state> & system guide
 
     est = _estimate_with(archived)
     if est <= int(input_limit * high_ratio):

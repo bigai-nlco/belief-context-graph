@@ -32,6 +32,7 @@ from .._shared.tool_results import (
     extract_tool_results,
     parse_source_body,
     parse_tool_result,
+    source_cache_metadata,
 )
 from . import llm
 from .prompts import (
@@ -367,6 +368,10 @@ def extract_rule_tool_result_nodes(
         }
         if parsed.tool_call_id is not None:
             node["tool_call_id"] = parsed.tool_call_id
+        if not parsed.results and not parsed.no_results:
+            cache_meta = source_cache_metadata(parse_source_body(parsed.body), parsed.tool_name)
+            if cache_meta is not None:
+                node["source_cache"] = cache_meta
         if mode == "excerpt":
             node["supporting_excerpts"] = [
                 (parsed.body or content) if grouped_wire else content
@@ -879,6 +884,7 @@ Items:
         if not isinstance(sentences, list):
             sentences = []
         tag = " ".join(part for part in (source.source_id, source.url) if part)
+        cache_meta = source_cache_metadata(source, parsed.tool_name)
         nodes: list[dict[str, Any]] = []
         for raw_node in raw_beliefs[:fact_limit]:
             if not isinstance(raw_node, dict):
@@ -886,7 +892,7 @@ Items:
             belief = _clean_str(raw_node.get("belief"))
             if not belief:
                 continue
-            if tag and tag not in belief:
+            if tag and (tag not in belief and (not source.source_id or f"[{source.source_id}" not in belief)):
                 belief = f"{belief} [{tag}]"
             node: dict[str, Any] = {
                 "tmp_id": f"n{len(nodes)}",
@@ -902,6 +908,8 @@ Items:
                 "tool_result_fact_index": len(nodes),
                 "extraction_method": "compact_llm_body_result",
             }
+            if cache_meta is not None:
+                node["source_cache"] = dict(cache_meta)
             if parsed.tool_call_id is not None:
                 node["tool_call_id"] = parsed.tool_call_id
             if mode == "excerpt":

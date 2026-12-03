@@ -221,8 +221,10 @@ def compact_tool_result(
 # tool-generated scaffolding so only source text reaches the graph.
 _SOURCE_HEADER_FIELD_RE = re.compile(r"^(Source|Source ID|Title):\s*(.*)$")
 _SOURCE_STATS_RE = re.compile(
-    r"^\d+ lines, \d+ characters; (cached source|partial source[^.]*)\.?\s*$"
+    r"^(\d+) lines, (\d+) characters; (cached source|partial source[^.]*)\.?\s*$"
 )
+_SOURCE_PYTHON_FILE_RE = re.compile(r"^Read-only Python file:\s*(\S+)\s*$")
+_SOURCE_TRUNCATED_RE = re.compile(r"^(?:\[Preview truncated|Continue: read_source\()")
 _SOURCE_NOISE_RE = re.compile(
     r"^(?:Read-only Python file: |Cached text \(|Search mode: |Access record: |"
     r"Continue: read_source\(|\[Preview truncated|\[End of (?:partial )?cached source|"
@@ -242,6 +244,10 @@ class SourceBody:
     partial: bool
     text: str
     has_header: bool
+    python_path: str | None = None
+    total_lines: int | None = None
+    total_chars: int | None = None
+    preview_truncated: bool = False
 
 
 def parse_source_body(body: str) -> SourceBody:
@@ -254,17 +260,26 @@ def parse_source_body(body: str) -> SourceBody:
     lines = (body or "").splitlines()
     fields: dict[str, str] = {}
     partial = False
+    python_path: str | None = None
+    total_lines: int | None = None
+    total_chars: int | None = None
+    preview_truncated = False
     cursor = 0
     if lines and lines[0].startswith("Source: "):
         while cursor < len(lines) and cursor < 6:
             line = lines[cursor].strip()
             field_match = _SOURCE_HEADER_FIELD_RE.match(line)
             stats_match = _SOURCE_STATS_RE.match(line)
+            py_match = _SOURCE_PYTHON_FILE_RE.match(line)
             if field_match and field_match.group(1) not in fields:
                 fields[field_match.group(1)] = field_match.group(2).strip()
             elif stats_match:
-                partial = stats_match.group(1).startswith("partial")
-            elif not line.startswith("Read-only Python file: "):
+                total_lines = int(stats_match.group(1))
+                total_chars = int(stats_match.group(2))
+                partial = stats_match.group(3).startswith("partial")
+            elif py_match:
+                python_path = py_match.group(1).strip()
+            else:
                 break
             cursor += 1
     has_header = "Source" in fields or "Source ID" in fields
@@ -273,6 +288,8 @@ def parse_source_body(body: str) -> SourceBody:
     kept: list[str] = []
     for line in lines[cursor:]:
         stripped = line.strip()
+        if has_header and _SOURCE_TRUNCATED_RE.match(stripped):
+            preview_truncated = True
         if has_header and _SOURCE_NOISE_RE.match(stripped):
             continue
         if has_header:
@@ -289,7 +306,33 @@ def parse_source_body(body: str) -> SourceBody:
         partial=partial,
         text="\n".join(kept).strip(),
         has_header=has_header,
+        python_path=python_path,
+        total_lines=total_lines,
+        total_chars=total_chars,
+        preview_truncated=preview_truncated,
     )
+
+
+def source_cache_metadata(source: SourceBody, tool_name: str) -> dict[str, object] | None:
+    """Compact deterministic cache handle for a fetched/read source."""
+    if not source.source_id:
+        return None
+    meta: dict[str, object] = {
+        "source_id": source.source_id,
+        "tool_name": tool_name,
+        "preview_truncated": source.preview_truncated,
+    }
+    if source.url:
+        meta["url"] = source.url
+    if source.title:
+        meta["title"] = source.title
+    if source.python_path:
+        meta["python_path"] = source.python_path
+    if source.total_lines is not None:
+        meta["total_lines"] = source.total_lines
+    if source.total_chars is not None:
+        meta["total_chars"] = source.total_chars
+    return meta
 
 
 __all__ = [
@@ -300,4 +343,5 @@ __all__ = [
     "extract_tool_results",
     "parse_source_body",
     "parse_tool_result",
+    "source_cache_metadata",
 ]

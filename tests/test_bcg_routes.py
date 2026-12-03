@@ -263,26 +263,54 @@ async def test_watermark_deduplicates_visible_evidence_and_recovers_omitted_find
     visible_nids = set(ev["selected_node_ids"])
     assert visible_nids
     ts_content = (ev.get("task_state_message") or {}).get("content") or ""
-    # None of the evidence prose already shown in <belief_graph> blocks should be duplicated in <task_state>.
-    assert "### Established findings" not in ts_content
-    for nid in visible_nids:
+    node_roles = {n["id"]: n.get("role") for n in mem.snapshot.get("nodes", ())}
+    visible_tool_nids = {nid for nid in visible_nids if node_roles.get(nid) == "tool"}
+    visible_asst_concs = {
+        n["id"] for n in mem.snapshot.get("nodes", ())
+        if n["id"] in visible_nids and n.get("role") == "assistant" and n.get("task_role") == "conclusion"
+    }
+    assert visible_tool_nids and visible_asst_concs
+    # Bulky tool evidence already shown in <belief_graph> blocks MUST NOT be duplicated in <task_state>,
+    # while high-value assistant syntheses/conclusions ARE preserved for analytical synthesis.
+    for nid in visible_tool_nids:
         assert f"- [B{nid}]" not in ts_content
+    assert "### Established findings" in ts_content
+    assert any(f"- [B{nid}]" in ts_content for nid in visible_asst_concs)
 
     # When older graph blocks are omitted from the context window (omit_through > 0),
-    # their key findings automatically resurface in <task_state> so no facts are lost.
+    # their key tool findings automatically resurface in <task_state> so no facts are lost.
     plan = mem._plan_for_route(big, update_state=False)
     _, details_omitted = mem._compact_after(big, plan, floor=2)
-    omitted_nids = visible_nids - set(details_omitted["selected_node_ids"])
-    assert omitted_nids
+    omitted_tool_nids = visible_tool_nids - set(details_omitted["selected_node_ids"])
+    assert omitted_tool_nids
     ts_after = (details_omitted.get("task_state_message") or {}).get("content") or ""
     assert "### Established findings" in ts_after
-    assert any(f"- [B{nid}]" in ts_after for nid in omitted_nids)
+    assert any(f"- [B{nid}]" in ts_after for nid in omitted_tool_nids)
     for nid in details_omitted["selected_node_ids"]:
-        assert f"- [B{nid}]" not in ts_after
+        if node_roles.get(nid) == "tool":
+            assert f"- [B{nid}]" not in ts_after
 
 
-def test_render_task_state_preserves_deliverable_refs_when_deduplicating_findings() -> None:
+def test_render_task_state_preserves_deliverable_refs_assistant_syntheses_and_cached_sources() -> None:
+    from bcg.construct._shared.tool_results import parse_source_body, source_cache_metadata
     from bcg.construct.unified.task_state import build_task_state, render_task_state
+
+    raw_fetch = (
+        "Source: https://pmc.ncbi.nlm.nih.gov/articles/PMC6769297/\n"
+        "Source ID: S4\n"
+        "Title: Avian Magnetoreception Review\n"
+        "821 lines, 138153 characters; cached source.\n"
+        "Read-only Python file: /sources/S4.txt\n\n"
+        "Abstract: Radical pair mechanisms in bird eyes.\n"
+        "[Preview truncated, not the cached source. Use find_in_source to locate evidence and read_source to continue reading.]"
+    )
+    sb = parse_source_body(raw_fetch)
+    assert sb.source_id == "S4"
+    assert sb.python_path == "/sources/S4.txt"
+    assert sb.total_lines == 821
+    assert sb.preview_truncated is True
+    cache_s4 = source_cache_metadata(sb, "web_fetch")
+    assert cache_s4 is not None
 
     snap = {
         "nodes": [
@@ -291,8 +319,10 @@ def test_render_task_state_preserves_deliverable_refs_when_deduplicating_finding
                 "id": 2,
                 "role": "tool",
                 "task_role": "evidence",
+                "tool_name": "web_fetch",
                 "extraction_method": "compact_llm_body_result",
-                "belief": "Study X reports 42% effect size [S1 https://example.org/x].",
+                "source_cache": cache_s4,
+                "belief": "Study X reports 42% effect size [S4 https://pmc.ncbi.nlm.nih.gov/articles/PMC6769297/].",
             },
             {
                 "id": 3,
@@ -301,15 +331,21 @@ def test_render_task_state_preserves_deliverable_refs_when_deduplicating_finding
                 "extraction_method": "compact_llm_body_result",
                 "belief": "Study Y reports 18% baseline [S2 https://example.org/y].",
             },
+            {
+                "id": 4,
+                "role": "assistant",
+                "task_role": "conclusion",
+                "belief": "Comparing Study X and Study Y reveals a 24pp mechanistic gap driven by radical-pair sensitivity.",
+            },
         ],
         "relations": [],
     }
     ts = build_task_state(snap)
     ts["organized"] = {
         "version": 1,
-        "as_of_node_id": 3,
+        "as_of_node_id": 4,
         "deliverables": [{"item": "Effect size of X", "status": "covered", "evidence_ids": [2]}],
-        "keep_finding_ids": [2, 3],
+        "keep_finding_ids": [2, 3, 4],
         "keep_gap_ids": [],
         "retired_gap_ids": [],
         "completed_subtask_ids": [],
@@ -317,7 +353,23 @@ def test_render_task_state_preserves_deliverable_refs_when_deduplicating_finding
         "readiness_reason": "",
     }
     snap["task_state"] = ts
-    rendered, *_ = render_task_state(snap, None, already_visible_node_ids={2})
+    rendered, *_ = render_task_state(snap, None, already_visible_node_ids={2, 4})
     assert "[B2]" in rendered  # Deliverable citation pointer stays intact!
-    assert "Study X reports 42% effect size" not in rendered  # Prose not duplicated!
-    assert "- [B3]" in rendered and "Study Y reports 18% baseline" in rendered  # Non-visible finding retained!
+    assert "Study X reports 42% effect size" not in rendered  # Visible tool prose not duplicated!
+    assert "- [B3]" in rendered and "Study Y reports 18% baseline" in rendered  # Non-visible tool finding retained!
+    assert "- [B4]" in rendered and "24pp mechanistic gap" in rendered  # Assistant synthesis preserved even when visible!
+    assert "### Cached sources" in rendered
+    assert "S4 (/sources/S4.txt, 821 lines, preview only — unread)" in rendered
+
+    # Once read_source inspects S4, its registry entry upgrades from unread preview to inspected.
+    snap["nodes"].append({
+        "id": 5,
+        "role": "tool",
+        "task_role": "evidence",
+        "tool_name": "read_source",
+        "extraction_method": "compact_llm_body_result",
+        "source_cache": {**cache_s4, "tool_name": "read_source", "preview_truncated": False},
+        "belief": "Clock-shift experiments show 90-degree deflection [S4 https://pmc.ncbi.nlm.nih.gov/articles/PMC6769297/].",
+    })
+    rendered2, *_ = render_task_state(snap, None, already_visible_node_ids={2, 4, 5})
+    assert "S4 (/sources/S4.txt, 821 lines, inspected)" in rendered2

@@ -1,7 +1,7 @@
 """Agent-only experiment windows, preserving the preset's input/output proportions."""
 from __future__ import annotations
 
-_MIN_REASONING_OUTPUT_TOKENS = 16384
+_MIN_REASONING_OUTPUT_TOKENS = 12288
 
 
 def window_options(profile: dict) -> list[dict]:

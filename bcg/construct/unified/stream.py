@@ -2452,6 +2452,8 @@ class StreamingBeliefBuilder:
             node["extraction_method"] = str(cleaned["extraction_method"])
             if cleaned.get("tool_call_id"):
                 node["tool_call_id"] = str(cleaned["tool_call_id"])
+            if isinstance(cleaned.get("source_cache"), dict):
+                node["source_cache"] = dict(cleaned["source_cache"])
             node["tool_result_index"] = int(cleaned.get("tool_result_index") or 0)
             node["tool_result_fact_index"] = int(
                 cleaned.get("tool_result_fact_index") or 0

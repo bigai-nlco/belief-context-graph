@@ -717,6 +717,7 @@ _SECTIONS = (
     "### Open gaps (evidence still missing)",
     "### Blocked or failed attempts (do not repeat as-is)",
     "### Latest plan (intended next steps, not verified as done)",
+    "### Cached sources (query deeper with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
 )
 
 
@@ -1067,7 +1068,9 @@ def render_task_state(
             | {i for i in kept if i > org_as_of}
         )
     for i in kept:
-        if i in visible_elsewhere:
+        # Deduplicate bulky tool-evidence prose already shown verbatim in preceding <belief_graph> blocks,
+        # while always preserving compact assistant syntheses/conclusions and resurfacing omitted tool facts.
+        if i in visible_elsewhere and nodes[i].get("role") == "tool":
             continue
         add(1, 6, i, [f"- [B{i}]{tag(nodes[i])} {_display(nodes[i])}"], {i})
 
@@ -1194,6 +1197,64 @@ def render_task_state(
             continue
         note = f": {escape(e['note'], quote=False)}" if e.get("note") else ""
         add(1, 6, max(a, b), [f"- Conflict: {ref(a)} contradicts {ref(b)}{note}"], {a, b}, {rid})
+
+    # 6. Cached sources registry: deterministic Source ID / Python file handles preserved across graph compaction.
+    cached_sources: dict[str, dict[str, Any]] = {}
+    for nid, n in sorted(nodes.items()):
+        sc = n.get("source_cache")
+        if not isinstance(sc, dict):
+            continue
+        sid = str(sc.get("source_id") or "").strip()
+        if not sid:
+            continue
+        entry = cached_sources.setdefault(
+            sid,
+            {
+                "source_id": sid,
+                "url": "",
+                "title": "",
+                "python_path": "",
+                "total_lines": None,
+                "inspected": False,
+                "preview_truncated": False,
+                "first_nid": nid,
+            },
+        )
+        if sc.get("url") and not entry["url"]:
+            entry["url"] = str(sc["url"])
+        if sc.get("title") and not entry["title"]:
+            entry["title"] = str(sc["title"])
+        if sc.get("python_path") and not entry["python_path"]:
+            entry["python_path"] = str(sc["python_path"])
+        if isinstance(sc.get("total_lines"), int) and entry["total_lines"] is None:
+            entry["total_lines"] = sc["total_lines"]
+        tname = str(sc.get("tool_name") or n.get("tool_name") or "")
+        if tname in {"read_source", "find_in_source"}:
+            entry["inspected"] = True
+        if sc.get("preview_truncated"):
+            entry["preview_truncated"] = True
+
+    def _sid_key(sid: str) -> tuple[int, str]:
+        m = re.match(r"^[A-Za-z]+(\d+)$", sid)
+        return (int(m.group(1)) if m else 10**9, sid)
+
+    for order_idx, sid in enumerate(sorted(cached_sources, key=_sid_key)[:30]):
+        entry = cached_sources[sid]
+        meta_parts: list[str] = []
+        if entry["python_path"]:
+            meta_parts.append(entry["python_path"])
+        if entry["total_lines"] is not None:
+            meta_parts.append(f"{entry['total_lines']} lines")
+        if entry["inspected"]:
+            meta_parts.append("inspected")
+        elif entry["preview_truncated"]:
+            meta_parts.append("preview only — unread")
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        label = entry["title"] or entry["url"]
+        if entry["title"] and entry["url"] and entry["title"] != entry["url"]:
+            label = f"{entry['title'][:70]} — {entry['url']}"
+        suffix = f": {escape(label, quote=False)}" if label else ""
+        add(5, 3, order_idx, [f"- {escape(sid, quote=False)}{meta_str}{suffix}"], {entry["first_nid"]}, mark_shown=False)
 
     if not items:
         return "", [], [], []

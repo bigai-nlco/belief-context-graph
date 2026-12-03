@@ -542,9 +542,15 @@ class BCGMemory:
                 self.context_guide = (
                     "<context_blocks_guide>\n"
                     f"All user inputs remain verbatim. {mode_desc} <task_state> follows the archived blocks "
-                    "and tracks global deliverable coverage, emergent subtasks, open gaps, and deduplicated "
-                    "failed attempts across the whole graph. Call bcg_recover(node_id) if you need verbatim "
-                    "raw text for any archived [Bn] node.\n"
+                    "and tracks global deliverable coverage, your earlier analytical syntheses, emergent "
+                    "subtasks, open gaps, deduplicated failed attempts, and the Cached sources registry "
+                    "(Source IDs S1, S2... and /sources/Sx.txt paths).\n"
+                    "When a cached source is marked 'preview only — unread' or you need exact methodology, "
+                    "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
+                    "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
+                    "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
+                    "repeating broad web searches. Call bcg_recover(node_id) if you need verbatim raw text "
+                    "for an archived [Bn] node.\n"
                     "</context_blocks_guide>"
                 )
         self.directory = directory
