@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, deque
+from collections.abc import Collection
 from html import escape
 from typing import Any
 
@@ -187,11 +188,16 @@ def _render_immutable_step_delta(
     return "\n".join(lines), facts, sorted(set(used_rids))
 
 
-def _ensure_task_state_text(snapshot: dict[str, Any], budget: int | None) -> tuple[str, list[int], list[int], list[str]]:
+def _ensure_task_state_text(
+    snapshot: dict[str, Any],
+    budget: int | None,
+    *,
+    already_visible_node_ids: Collection[int] = (),
+) -> tuple[str, list[int], list[int], list[str]]:
     state = snapshot.get("task_state")
     if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
         snapshot = {**snapshot, "task_state": build_task_state(snapshot)}
-    return render_task_state(snapshot, budget)
+    return render_task_state(snapshot, budget, already_visible_node_ids=already_visible_node_ids)
 
 
 def _assemble_with_prefix_and_tail(
@@ -296,9 +302,10 @@ def project_delta_stream(
         visible_nodes.extend(cached["node_ids"])
         visible_rels.extend(cached["relation_ids"])
 
+    cache_key = (plan.evicted_steps, omit_through)
     if (
         cached_task_msg is not None
-        and cached_task_msg.get("evicted_steps") == plan.evicted_steps
+        and cached_task_msg.get("cache_key") == cache_key
         and cached_task_msg.get("message") is not None
     ):
         task_msg = cached_task_msg["message"]
@@ -307,12 +314,15 @@ def project_delta_stream(
         task_edges = cached_task_msg.get("edges", [])
         task_ids = cached_task_msg.get("task_ids", [])
     else:
-        task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(snapshot, task_state_budget)
+        task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
+            snapshot, task_state_budget, already_visible_node_ids=visible_nodes,
+        )
         task_msg = (
             {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
         )
         if cached_task_msg is not None:
             cached_task_msg.update(
+                cache_key=cache_key,
                 evicted_steps=plan.evicted_steps,
                 message=task_msg,
                 nodes=task_nodes,
@@ -412,30 +422,19 @@ def project_watermark(
             "task_state": {"available": True, "injected": False, "scope": "full_graph", "chars": 0},
         }
 
-    # Reuse the immutable delta renderer for archived blocks, freezing <task_state> between batch evictions!
+    # Reuse the immutable delta renderer for archived blocks, freezing <task_state>
+    # keyed by (evicted_steps, omit_through) so prefix KV cache holds between evictions
+    # while findings from omitted blocks resurface automatically when floor advances.
     result, details = project_delta_stream(
         messages,
         plan,
         snapshot,
         frozen_blocks=frozen_blocks,
+        cached_task_msg=cached_task_msg,
         task_state_budget=task_state_budget,
         omit_through=omit_through,
     )
     details["compaction_route"] = "watermark"
-    # Freeze the rendered <task_state> snapshot at the current archived step count so subsequent raw turns
-    # hit ~90%+ KV cache across [System + User + Archived Steps + Frozen TSG + Earlier Raw Turns].
-    if cached_task_msg.get("evicted_steps") == plan.evicted_steps and cached_task_msg.get("message") is not None:
-        frozen_ts = cached_task_msg["message"]
-        if details.get("task_state_message") is not None:
-            for idx, m in enumerate(result):
-                if m is details["task_state_message"]:
-                    result[idx] = frozen_ts
-                    break
-            details["task_state_message"] = frozen_ts
-            details["task_state"]["chars"] = len(frozen_ts["content"])
-    else:
-        cached_task_msg["evicted_steps"] = plan.evicted_steps
-        cached_task_msg["message"] = details.get("task_state_message")
     return result, details
 
 
@@ -867,7 +866,9 @@ def project_subgraph_retrieval(
     lines.append("</belief_graph>")
     subgraph_text = "\n".join(lines)
 
-    task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(snapshot, task_state_budget)
+    task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
+        snapshot, task_state_budget, already_visible_node_ids=selected_ids,
+    )
     task_msg: Message | None = (
         {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
     )

@@ -23,12 +23,20 @@ class RichTaskGraph(TaskGraph):
     async def push(self, problem_id: str, turns: list[dict[str, str]]) -> dict:
         snap = await super().push(problem_id, turns)
         # Upgrade tool nodes in snapshot to distilled body/search facts with [Sx url] provenance
+        topics = (
+            "solar irradiance", "solid electrolyte", "maritime freight", "alpine glacier",
+            "semiconductor lithography", "microgrid storage", "clinical biomarker", "nitrogen runoff",
+            "geothermal turbine", "quantum error", "avian telemetry", "transit ridership",
+            "ocean desalination", "perovskite efficiency", "fusion magnet", "carbon capture",
+            "enzyme catalysis", "satellite altimetry", "tidal barrage",
+        )
         for n in snap["nodes"]:
             if n.get("role") == "tool":
+                topic = topics[n["id"] % len(topics)]
                 n["task_role"] = "evidence"
                 n["extraction_method"] = "compact_llm_body_result"
                 n["belief"] = (
-                    f"Verified quantitative finding {n['id']}: cohort size 450, effect 12.5% "
+                    f"Verified finding on {topic} cohort{n['id']}: metric {n['id']}.5% "
                     f"[S{n['id']} https://example.org/doc/{n['id']}]."
                 )
                 n["entities"] = ["StVG §18", f"Study{n['id'] % 3}"]
@@ -239,3 +247,77 @@ def test_organizer_prompt_clips_oversized_findings_while_keeping_source_tag() ->
     assert len(finding_lines) == 1
     assert "[S14 https://example.org/data.csv]" in finding_lines[0]
     assert len(finding_lines[0]) <= 420
+
+
+@pytest.mark.asyncio
+async def test_watermark_deduplicates_visible_evidence_and_recovers_omitted_findings(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "watermark", input_limit=2200)
+    big = history(3)
+    for i in range(3, 12):
+        s = step(i)
+        s[-1]["content"] = ("Detailed regulatory evidence record " + str(i) + " ") * 40
+        big.extend(s)
+    await mem.prepare(big)
+    ev = mem.last_event
+    assert ev["evicted_steps"] >= 3
+    visible_nids = set(ev["selected_node_ids"])
+    assert visible_nids
+    ts_content = (ev.get("task_state_message") or {}).get("content") or ""
+    # None of the evidence prose already shown in <belief_graph> blocks should be duplicated in <task_state>.
+    assert "### Established findings" not in ts_content
+    for nid in visible_nids:
+        assert f"- [B{nid}]" not in ts_content
+
+    # When older graph blocks are omitted from the context window (omit_through > 0),
+    # their key findings automatically resurface in <task_state> so no facts are lost.
+    plan = mem._plan_for_route(big, update_state=False)
+    _, details_omitted = mem._compact_after(big, plan, floor=2)
+    omitted_nids = visible_nids - set(details_omitted["selected_node_ids"])
+    assert omitted_nids
+    ts_after = (details_omitted.get("task_state_message") or {}).get("content") or ""
+    assert "### Established findings" in ts_after
+    assert any(f"- [B{nid}]" in ts_after for nid in omitted_nids)
+    for nid in details_omitted["selected_node_ids"]:
+        assert f"- [B{nid}]" not in ts_after
+
+
+def test_render_task_state_preserves_deliverable_refs_when_deduplicating_findings() -> None:
+    from bcg.construct.unified.task_state import build_task_state, render_task_state
+
+    snap = {
+        "nodes": [
+            {"id": 1, "role": "user", "task_role": "task", "belief": "Summarize study X."},
+            {
+                "id": 2,
+                "role": "tool",
+                "task_role": "evidence",
+                "extraction_method": "compact_llm_body_result",
+                "belief": "Study X reports 42% effect size [S1 https://example.org/x].",
+            },
+            {
+                "id": 3,
+                "role": "tool",
+                "task_role": "evidence",
+                "extraction_method": "compact_llm_body_result",
+                "belief": "Study Y reports 18% baseline [S2 https://example.org/y].",
+            },
+        ],
+        "relations": [],
+    }
+    ts = build_task_state(snap)
+    ts["organized"] = {
+        "version": 1,
+        "as_of_node_id": 3,
+        "deliverables": [{"item": "Effect size of X", "status": "covered", "evidence_ids": [2]}],
+        "keep_finding_ids": [2, 3],
+        "keep_gap_ids": [],
+        "retired_gap_ids": [],
+        "completed_subtask_ids": [],
+        "ready_to_write": False,
+        "readiness_reason": "",
+    }
+    snap["task_state"] = ts
+    rendered, *_ = render_task_state(snap, None, already_visible_node_ids={2})
+    assert "[B2]" in rendered  # Deliverable citation pointer stays intact!
+    assert "Study X reports 42% effect size" not in rendered  # Prose not duplicated!
+    assert "- [B3]" in rendered and "Study Y reports 18% baseline" in rendered  # Non-visible finding retained!

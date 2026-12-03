@@ -678,8 +678,6 @@ class BCGMemory:
         self._cached_workspace = {}
         self._cached_watermark_ts = {}
         self._cached_subgraph = {}
-        self._watermark_steps = 0
-        self._workspace_checkpoint = 0
 
     async def _ingest(self, turns: list[dict[str, str]]) -> int:
         turns = [GRAPH_PREAMBLE, *turns]

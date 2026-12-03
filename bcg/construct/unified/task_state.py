@@ -10,7 +10,7 @@ import json
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from html import escape
 from typing import Any
 
@@ -851,12 +851,20 @@ def _call_target(text: str) -> str:
     return quoted[1] if quoted else ""
 
 
-def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str, list[int], list[int], list[str]]:
+def render_task_state(
+    snapshot: dict[str, Any],
+    budget: int | None,
+    *,
+    already_visible_node_ids: Collection[int] = (),
+) -> tuple[str, list[int], list[int], list[str]]:
     """Render the workspace in five fixed sections; subtasks are a tree inside the first.
 
-    Every rendered item cites its real [Bn]; one belief body appears once. With a
-    budget, whole items are kept in priority order (status, constraints, subtasks,
-    plan, gaps, blocked attempts, findings) and never truncated mid-sentence.
+    Every rendered item cites its real [Bn]; one belief body appears once. Nodes
+    already shown verbatim in preceding ``<belief_graph>`` blocks may be passed in
+    ``already_visible_node_ids`` so their full prose is not duplicated in Section 2
+    while Deliverable pointers ([Bn]) stay intact; once older blocks are omitted
+    from the context window, their IDs drop out of ``already_visible_node_ids``
+    and their key findings automatically resurface here.
     """
     state = snapshot.get("task_state") or {}
     if state.get("version") not in READABLE_VERSIONS:
@@ -864,6 +872,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     if state["version"] == 1:
         hops = state.get("max_hops", 3)
         state = build_task_state(snapshot, max_hops=hops if type(hops) is int and hops >= 0 else 3)
+    visible_elsewhere = {i for i in already_visible_node_ids if type(i) is int}
     nodes = _task_node_view(snapshot.get("nodes", []))
     edges = {r["id"]: r for r in snapshot.get("relations", []) if type(r.get("id")) is int}
     root = state.get("root") or {}
@@ -1058,6 +1067,8 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
             | {i for i in kept if i > org_as_of}
         )
     for i in kept:
+        if i in visible_elsewhere:
+            continue
         add(1, 6, i, [f"- [B{i}]{tag(nodes[i])} {_display(nodes[i])}"], {i})
 
     # 3. Open gaps: bounded to the active closable horizon and retired once later findings cover them.
@@ -1166,7 +1177,7 @@ def render_task_state(snapshot: dict[str, Any], budget: int | None) -> tuple[str
     conflict_ids = {r for t in tasks.values() for r in t.get("contradiction_ids", [])}
 
     def ref(v: int) -> str:
-        return f"[B{v}]" if v in shown else f"[B{v}] \"{_display(nodes[v])}\""
+        return f"[B{v}]" if (v in shown or v in visible_elsewhere) else f"[B{v}] \"{_display(nodes[v])}\""
 
     for rid, e in sorted(edges.items()):
         a, b = e.get("from_id"), e.get("to_id")
