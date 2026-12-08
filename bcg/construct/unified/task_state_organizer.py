@@ -71,9 +71,6 @@ _TOOL_ENTITY_STOP = frozenset({
     "bcg_recover", "bash", "grep_search", "glob_search", "download_file", "recover_result",
     "tool", "search", "fetch", "source", "sources", "python", "code", "script",
 })
-_ANALYTICAL_TOOLS = frozenset({
-    "read_source", "find_in_source", "run_python_code", "bash", "bcg_recover",
-})
 # Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
 _CONCRETE_LEAD_RE = re.compile(
     r"https?://|\bS\d{1,3}(?:\.txt)?\b|\.(?:csv|xlsx?|tsv|zip|parquet)\b|fredgraph|raw\.githubusercontent",
@@ -327,16 +324,6 @@ def _collect_step_profiles(
         is_dead_end = bool(tool_counts) and not fact_ids and (
             (tool_result_nodes > 0 and bad_tool_results == tool_result_nodes) or tool_result_nodes == 0
         )
-        is_analytical = (not is_dead_end) and (
-            has_conclusion
-            or any(t in _ANALYTICAL_TOOLS for t in tool_counts)
-            or (not tool_counts and bool(fact_ids))
-        )
-        step_kind = (
-            "DEAD-END" if is_dead_end
-            else "DEEP-READ/ANALYSIS" if is_analytical
-            else "SEARCH/PREVIEW"
-        )
         cleaned_entities = step_entities[:8]
         profiles.append({
             "step": s,
@@ -349,8 +336,6 @@ def _collect_step_profiles(
             "reused_by_steps": reused_list,
             "last_reused_step": reused_list[-1] if reused_list else s,
             "is_dead_end": is_dead_end,
-            "is_analytical": is_analytical,
-            "step_kind": step_kind,
             "has_unresolved_contradiction": s in contradiction_steps,
             "entities": cleaned_entities,
             "entity_tokens": _domain_entity_tokens(cleaned_entities),
@@ -837,10 +822,9 @@ def build_organizer_prompt(
             elif p.get("is_dead_end"):
                 heat_tags.append("DEAD-END")
             heat = "+".join(heat_tags) if heat_tags else "cold"
-            kind = str(p.get("step_kind") or ("DEAD-END" if p.get("is_dead_end") else "SEARCH/PREVIEW"))
             tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
             catalog_lines.append(
-                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok) | {kind} | {heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
+                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok) | {heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
             )
         sections.extend([
             "",
@@ -874,14 +858,12 @@ def build_organizer_prompt(
     ])
     if memory_control:
         sections.extend([
-            "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\"|\"synthesis_flush\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
+            "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
             "   Autonomously manage working memory by choosing WHEN to compact and WHICH specific raw steps from UNCOMPACTED RAW STEPS to fold into compact `<belief_graph>` blocks (non-contiguous targeted selection is encouraged!).",
-            "   - Choose `\"hold\"` (`compact_step_ids: []`) ONLY when working memory is still comfortable (< 75% of limit) AND fewer than 2 cold/settled/dead-end steps are ready to fold (avoid frequent single-step compactions that break prefix KV cache).",
-            "   - Choose `\"compact\"` when a meaningful batch (>= 2 cold/settled/dead-end steps) can be folded together, AND **you MUST choose `\"compact\"` whenever working memory reaches >= 75% of limit** (NEVER hold while over budget!). Pick `compact_step_ids` in this priority order:",
-            "     1) FIRST fold `DEAD-END` (blocked/empty) steps and cold `SEARCH/PREVIEW` steps whose leads/facts are already captured in Candidate Findings or `covered` deliverables (cached sources `S1..Sk` remain accessible via `find_in_source`/`read_source`).",
-            "     2) NEXT, when working memory is heavy (>= 70% of limit) or many settled steps accumulate, ALSO fold older cold `DEEP-READ/ANALYSIS` steps whose findings are already captured in Candidate Findings (while keeping the most recent analytical steps and `HOT` / `CONFLICT` steps raw).",
-            "     3) NEVER include the latest step or steps marked `CONFLICT`.",
-            "   - When `ready_to_write` is `true`: if working memory already fits comfortably (< 78% of limit), choose `\"hold\"` so the agent writes the final report with full analytical detail intact! Choose `\"synthesis_flush\"` ONLY when context is tight (>= 78%) and needs headroom for final synthesis.",
+            "   - Choose `\"hold\"` (`compact_step_ids: []`) when working memory is still comfortable and most raw steps remain actively needed, OR when only 1 small step is cold (avoid frequent single-step compactions that break prefix KV cache!).",
+            "   - Choose `\"compact\"` when a meaningful batch (>= 2 cold/settled/dead-end steps, or working memory is getting heavy) can be folded together:",
+            "     * INCLUDE in `compact_step_ids`: DEAD-END/blocked steps, superseded search-list steps, and cold steps whose useful facts are already captured in `covered` deliverables or Candidate Findings (cached sources `S1..Sk` stay accessible via `find_in_source`/`read_source` after compaction).",
+            "     * KEEP RAW (exclude): the latest step, steps marked `HOT` or `CONFLICT`, and steps whose raw tables/details are still actively needed for `partial`/`missing` deliverables right now.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.")
@@ -1108,7 +1090,7 @@ def parse_and_validate_organized_state(
             str(raw_ma.get("decision") or "hold").strip().lower()
             if isinstance(raw_ma, dict) else "hold"
         )
-        if raw_decision not in {"hold", "compact", "synthesis_flush"}:
+        if raw_decision not in {"hold", "compact"}:
             raw_decision = "hold"
         ma_reason = (
             _sanitize_note(raw_ma.get("reason"), allowed_all, 160)
@@ -1124,50 +1106,12 @@ def parse_and_validate_organized_state(
         newly_compacted: list[int] = []
         guardrail = ""
 
-        est_cur = 1600 + len(prev_compacted) * 260 + sum(
-            p["est_tokens"] for s, p in p_by_step.items() if s not in prev_compacted
-        )
-        under_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.78)
-        high_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.85)
-        analytical_steps = {s for s, p in p_by_step.items() if p.get("is_analytical")}
-        dead_steps = {s for s, p in p_by_step.items() if p.get("is_dead_end")}
-
-        if decision == "synthesis_flush":
-            if ready_to_write:
-                if context_limit_tokens > 0 and not under_pressure:
-                    # Never wipe rich analytical raw steps right before writing when context fits comfortably.
-                    dead_eligible = sorted(eligible_raw & dead_steps)
-                    if len(dead_eligible) >= 2:
-                        decision = "compact"
-                        newly_compacted = dead_eligible
-                        guardrail = "synthesis_flush_dead_only"
-                    else:
-                        decision = "hold"
-                        newly_compacted = []
-                        guardrail = "synthesis_flush_ample_headroom"
-                else:
-                    # Under genuine pressure before synthesis: fold non-analytical steps first;
-                    # only fold older analytical steps if needed to bring estimate below 78%.
-                    non_analytical = sorted(eligible_raw - analytical_steps)
-                    if non_analytical:
-                        newly_compacted = non_analytical
-                        after_non_ana = est_cur - sum(
-                            max(0, p_by_step[s]["est_tokens"] - 240) for s in non_analytical
-                        )
-                        if context_limit_tokens > 0 and after_non_ana > int(context_limit_tokens * 0.78):
-                            newly_compacted = sorted(eligible_raw)
-                    else:
-                        newly_compacted = sorted(eligible_raw)
-                    if not newly_compacted:
-                        decision = "hold"
-                        guardrail = "nothing_to_flush"
-            else:
-                # Anti-premature-stop downgraded ready_to_write: fall back to proposed IDs if any.
-                decision = "compact" if proposed_ids else "hold"
-                guardrail = "synthesis_flush_downgraded"
-
         if decision == "compact":
             newly_compacted = list(proposed_ids)
+            est_cur = 1600 + len(prev_compacted) * 260 + sum(
+                p["est_tokens"] for s, p in p_by_step.items() if s not in prev_compacted
+            )
+            under_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.78)
             net_savings = sum(max(0, p_by_step[s]["est_tokens"] - 240) for s in newly_compacted)
             if not newly_compacted:
                 decision = "hold"
@@ -1177,32 +1121,6 @@ def parse_and_validate_organized_state(
                 decision = "hold"
                 newly_compacted = []
                 guardrail = "batch_coalesce_hold"
-
-        # Server-side pressure guarantee: if context is already >= 85% of limit and the model
-        # still held (or compacted too little to drop below 80%), supplement with the coldest
-        # eligible steps in BCG priority order so Server & Client stay 100% synchronized.
-        if high_pressure and eligible_raw:
-            after_est = est_cur - sum(max(0, p_by_step[s]["est_tokens"] - 240) for s in newly_compacted)
-            if after_est > int(context_limit_tokens * 0.80):
-                target_est = int(context_limit_tokens * 0.70)
-                chosen = set(newly_compacted)
-                remaining = sorted(
-                    eligible_raw - chosen,
-                    key=lambda s: (
-                        not bool(p_by_step[s].get("is_dead_end", False)),
-                        bool(p_by_step[s].get("is_analytical", False)),
-                        int(p_by_step[s].get("last_reused_step", s)),
-                        s,
-                    ),
-                )
-                for s in remaining:
-                    chosen.add(s)
-                    after_est -= max(0, p_by_step[s]["est_tokens"] - 240)
-                    if after_est <= target_est:
-                        break
-                newly_compacted = sorted(chosen)
-                decision = "compact"
-                guardrail = "pressure_auto_targeted"
 
         compacted_step_ids = sorted(prev_compacted | set(newly_compacted))
         out["memory_action"] = {
@@ -1217,7 +1135,6 @@ def parse_and_validate_organized_state(
                 "step": p["step"],
                 "est_tokens": p["est_tokens"],
                 "is_dead_end": p["is_dead_end"],
-                "is_analytical": p.get("is_analytical", False),
                 "last_reused_step": p["last_reused_step"],
                 "has_unresolved_contradiction": p["has_unresolved_contradiction"],
             }

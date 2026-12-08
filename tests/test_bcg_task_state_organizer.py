@@ -501,7 +501,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert "DEAD-END" in prompt and "CONFLICT(keep raw)" in prompt and "HOT(reused@Step 5)" in prompt
     assert "`memory_action`" in prompt
 
-    # Guardrail 1 (busy working memory): strips latest step (6) & conflict step (4); keeps valid targeted steps [2, 3]
+    # Guardrail 1: strips latest step (6) & conflict step (4); keeps valid targeted steps [2, 3]
     org = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
@@ -523,7 +523,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         assistant_turns=6,
         trigger_reason="topic_shift_event",
         memory_control=True,
-        context_limit_tokens=10_000,
+        context_limit_tokens=53248,
     )
     assert org is not None
     ma = org["memory_action"]
@@ -559,8 +559,8 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert org_small["memory_action"]["guardrail"] == "batch_coalesce_hold"
     assert org_small["memory_action"]["compacted_step_ids"] == []
 
-    # Guardrail 3: synthesis_flush under ample headroom (<78%) preserves rich analytical raw steps instead of wiping all!
-    org_flush_hold = parse_and_validate_organized_state(
+    # Guardrail 3: unknown/legacy decisions like synthesis_flush are treated cleanly as hold (strictly two-state)
+    org_legacy = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
                 {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
@@ -573,7 +573,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
             "memory_action": {
                 "decision": "synthesis_flush",
                 "compact_step_ids": [1, 2, 3, 5],
-                "reason": "Flush before report",
+                "reason": "Legacy flush value",
             },
         }),
         candidates,
@@ -582,41 +582,9 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         memory_control=True,
         context_limit_tokens=53248,
     )
-    assert org_flush_hold is not None
-    assert org_flush_hold["ready_to_write"] is True
-    assert org_flush_hold["memory_action"]["decision"] == "hold"
-    assert org_flush_hold["memory_action"]["guardrail"] == "synthesis_flush_ample_headroom"
-    assert org_flush_hold["memory_action"]["compacted_step_ids"] == []
-
-    # Guardrail 4: high pressure (>= 85% limit) overrides stubborn model hold using BCG priority order!
-    org_pressure_override = parse_and_validate_organized_state(
-        json.dumps({
-            "deliverables": [
-                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
-                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
-            ],
-            "drop_finding_ids": [],
-            "keep_gap_ids": [],
-            "retired_gap_ids": [],
-            "ready_to_write": False,
-            "memory_action": {
-                "decision": "hold",
-                "compact_step_ids": [],
-                "reason": "Stubbornly holding while over budget",
-            },
-        }),
-        candidates,
-        assistant_turns=6,
-        trigger_reason="pressure_event",
-        memory_control=True,
-        context_limit_tokens=9_000,
-    )
-    assert org_pressure_override is not None
-    ma_ov = org_pressure_override["memory_action"]
-    assert ma_ov["decision"] == "compact"
-    assert ma_ov["guardrail"] == "pressure_auto_targeted"
-    assert 2 in ma_ov["newly_compacted_step_ids"]  # dead-end folded first!
-    assert 4 not in ma_ov["newly_compacted_step_ids"] and 6 not in ma_ov["newly_compacted_step_ids"]
+    assert org_legacy is not None
+    assert org_legacy["memory_action"]["decision"] == "hold"
+    assert org_legacy["memory_action"]["compacted_step_ids"] == []
 
 
 def test_topic_shift_eliminates_tool_name_same_source_and_token_variant_false_positives() -> None:
