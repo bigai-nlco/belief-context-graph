@@ -531,7 +531,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert ma["newly_compacted_step_ids"] == [2, 3]
     assert ma["compacted_step_ids"] == [2, 3]
 
-    # Guardrail 2 (ample headroom): protects DEEP-READ/ANALYSIS Step 3 and coalesces tiny dead-end Step 2 into hold
+    # Guardrail 2: single tiny step without pressure is coalesced into hold (protects KV cache)
     org_small = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
@@ -544,8 +544,8 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
             "ready_to_write": False,
             "memory_action": {
                 "decision": "compact",
-                "compact_step_ids": [2, 3],
-                "reason": "Tiny batch with ample headroom",
+                "compact_step_ids": [2],
+                "reason": "Tiny single step",
             },
         }),
         candidates,
@@ -556,7 +556,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     )
     assert org_small is not None
     assert org_small["memory_action"]["decision"] == "hold"
-    assert org_small["memory_action"]["guardrail"] == "headroom_batch_coalesce_hold"
+    assert org_small["memory_action"]["guardrail"] == "batch_coalesce_hold"
     assert org_small["memory_action"]["compacted_step_ids"] == []
 
     # Guardrail 3: synthesis_flush under ample headroom (<78%) preserves rich analytical raw steps instead of wiping all!
@@ -587,6 +587,36 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert org_flush_hold["memory_action"]["decision"] == "hold"
     assert org_flush_hold["memory_action"]["guardrail"] == "synthesis_flush_ample_headroom"
     assert org_flush_hold["memory_action"]["compacted_step_ids"] == []
+
+    # Guardrail 4: high pressure (>= 85% limit) overrides stubborn model hold using BCG priority order!
+    org_pressure_override = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
+                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
+            ],
+            "drop_finding_ids": [],
+            "keep_gap_ids": [],
+            "retired_gap_ids": [],
+            "ready_to_write": False,
+            "memory_action": {
+                "decision": "hold",
+                "compact_step_ids": [],
+                "reason": "Stubbornly holding while over budget",
+            },
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="pressure_event",
+        memory_control=True,
+        context_limit_tokens=9_000,
+    )
+    assert org_pressure_override is not None
+    ma_ov = org_pressure_override["memory_action"]
+    assert ma_ov["decision"] == "compact"
+    assert ma_ov["guardrail"] == "pressure_auto_targeted"
+    assert 2 in ma_ov["newly_compacted_step_ids"]  # dead-end folded first!
+    assert 4 not in ma_ov["newly_compacted_step_ids"] and 6 not in ma_ov["newly_compacted_step_ids"]
 
 
 def test_topic_shift_eliminates_tool_name_same_source_and_token_variant_false_positives() -> None:
