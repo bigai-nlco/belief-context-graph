@@ -196,6 +196,9 @@ class TaskStateOrganizerSettings(_ForbidExtra):
     interval_turns: int = Field(default=4, ge=1)
     max_output_tokens: int = Field(default=1200, ge=256)
     reasoning_effort: ReasoningEffort | None = None
+    trigger_mode: Literal["periodic", "event"] = "periodic"
+    memory_control: StrictBool = False
+    context_limit_tokens: int = Field(default=0, ge=0)
     model: str | None = None
     base_url: str | None = None
     api_key_env: str | None = None
