@@ -530,15 +530,24 @@ class BCGMemory:
                     "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
                     "</context_blocks_guide>"
                 )
-            elif settings.compaction_route in {"delta_stream", "watermark"}:
-                mode_desc = (
-                    "When total context nears the window watermark, the oldest completed steps are batch-archived "
-                    "into immutable <belief_graph> fact-delta blocks; newer interactions remain verbatim."
-                    if settings.compaction_route == "watermark"
-                    else f"Completed interactions older than the last {settings.recent_turns} are archived as "
-                    "immutable <belief_graph> fact-delta blocks containing only net-new verified evidence "
-                    "(with [Sx url]), conclusions, and relations; recent interactions remain verbatim."
-                )
+            elif settings.compaction_route in {"delta_stream", "watermark", "semantic_targeted"}:
+                if settings.compaction_route == "semantic_targeted":
+                    mode_desc = (
+                        "Settled, superseded, or dead-end completed steps are selectively folded in-place "
+                        "into immutable <belief_graph> fact blocks carrying [Sx url] provenance, while "
+                        "actively referenced working steps remain verbatim in their original positions."
+                    )
+                elif settings.compaction_route == "watermark":
+                    mode_desc = (
+                        "When total context nears the window watermark, the oldest completed steps are batch-archived "
+                        "into immutable <belief_graph> fact-delta blocks; newer interactions remain verbatim."
+                    )
+                else:
+                    mode_desc = (
+                        f"Completed interactions older than the last {settings.recent_turns} are archived as "
+                        "immutable <belief_graph> fact-delta blocks containing only net-new verified evidence "
+                        "(with [Sx url]), conclusions, and relations; recent interactions remain verbatim."
+                    )
                 self.context_guide = (
                     "<context_blocks_guide>\n"
                     f"All user inputs remain verbatim. {mode_desc} <task_state> follows the archived blocks "
@@ -578,6 +587,8 @@ class BCGMemory:
         self._cached_subgraph: dict[str, Any] = {}
         self._watermark_steps = 0
         self._workspace_checkpoint = 0
+        self._targeted_compacted_steps: set[int] = set()
+        self._targeted_decision_meta: dict[str, Any] = {}
         self._load()
 
     def _load(self) -> None:
@@ -603,6 +614,11 @@ class BCGMemory:
             saved_floor = value.get("compaction_omit_through", 0)
             if type(saved_floor) is int and saved_floor > 0:
                 self.compaction_omit_through = saved_floor
+            saved_targeted = value.get("targeted_compacted_steps")
+            if isinstance(saved_targeted, list):
+                self._targeted_compacted_steps = {
+                    s for s in saved_targeted if type(s) is int and s > 0
+                }
             self.verify_remote = True
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
@@ -618,6 +634,11 @@ class BCGMemory:
             "raw_results": self.raw_results,
             "tainted": self.tainted,
             **({"compaction_omit_through": self.compaction_omit_through} if self.compaction_omit_through else {}),
+            **(
+                {"targeted_compacted_steps": sorted(self._targeted_compacted_steps)}
+                if self._targeted_compacted_steps
+                else {}
+            ),
         }
         temporary = self.directory / f".state-{uuid.uuid4().hex}.tmp"
         try:
@@ -758,6 +779,10 @@ class BCGMemory:
 
     def _plan_for_route(self, messages: list[Message], *, update_state: bool = True) -> Projection:
         route = self.settings.compaction_route if self.settings.retrieval == "compaction" else "legacy"
+        if route == "semantic_targeted":
+            from .messages import partition_targeted
+
+            return partition_targeted(messages, self._targeted_compacted_steps, include_trailing_users=True)
         if route == "watermark":
             from .routes import compute_watermark_evict_steps, count_completed_steps
 
@@ -811,6 +836,18 @@ class BCGMemory:
                 cached_task_msg=self._cached_watermark_ts,
                 task_state_budget=self.settings.task_state_budget,
                 omit_through=floor,
+            )
+            return _with_system_memory(projected, self.context_guide), details
+        if route == "semantic_targeted":
+            from .routes import project_semantic_targeted
+
+            projected, details = project_semantic_targeted(
+                messages, plan, self.snapshot,
+                frozen_blocks=self._frozen_blocks,
+                cached_task_msg=self._cached_watermark_ts,
+                task_state_budget=self.settings.task_state_budget,
+                omit_through=floor,
+                decision_meta=self._targeted_decision_meta,
             )
             return _with_system_memory(projected, self.context_guide), details
         if route == "watermark":
@@ -929,7 +966,24 @@ class BCGMemory:
                     raise UnsupportedHistory("no_user_task")
                 if self.calls < self.retry_at:
                     raise GraphError("graph_retry_cooldown")
-                if self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
+                if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
+                    if plan.turns and plan.total_steps > 0:
+                        event["graph_turns_written"] = await self._ingest(plan.turns)
+                    from .routes import resolve_semantic_targeted_steps
+
+                    prev_compacted = set(self._targeted_compacted_steps)
+                    self._targeted_compacted_steps, self._targeted_decision_meta = resolve_semantic_targeted_steps(
+                        messages,
+                        self.snapshot,
+                        current_compacted=self._targeted_compacted_steps,
+                        frozen_blocks=self._frozen_blocks,
+                        input_limit=self.settings.input_limit_tokens,
+                        total_steps=plan.total_steps,
+                    )
+                    if self._targeted_compacted_steps != prev_compacted:
+                        await self._persist()
+                    plan = self._plan_for_route(messages, update_state=False)
+                elif self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
                     event["graph_turns_written"] = await self._ingest(plan.turns)
                 event["problem_id"] = self.problem_id
                 event["graph_n_turns_ingested"] = self.snapshot.get("n_turns_ingested")

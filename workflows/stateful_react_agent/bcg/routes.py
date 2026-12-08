@@ -40,6 +40,7 @@ from .rendering import _nodes, _v1_action, _v1_blocked_result
 COMPACTION_ROUTES = (
     "legacy",
     "watermark",
+    "semantic_targeted",
     "graph_workspace",
     "subgraph_retrieval",
     "delta_stream",
@@ -443,6 +444,261 @@ def project_watermark(
     )
     details["compaction_route"] = "watermark"
     return result, details
+
+
+# =====================================================================
+# Route T: BCG/TSG-Guided Autonomous Batched In-Place Targeted Compaction
+# =====================================================================
+
+def resolve_semantic_targeted_steps(
+    messages: list[Message],
+    snapshot: dict[str, Any],
+    *,
+    current_compacted: Collection[int],
+    frozen_blocks: dict[int, dict[str, Any]],
+    input_limit: int,
+    total_steps: int,
+) -> tuple[set[int], dict[str, Any]]:
+    """Combine TSG Organizer's autonomous ``memory_action`` with a physical hard-limit safety valve.
+
+    Never evicts the latest completed step (``total_steps``). Once compacted, a step stays
+    compacted (monotonic set) so between semantic batches the message sequence stays frozen.
+    """
+    from .messages import partition_targeted
+
+    compacted = {s for s in current_compacted if type(s) is int and 1 <= s < total_steps}
+    ts = snapshot.get("task_state") if isinstance(snapshot, dict) else None
+    org = ts.get("organized") if isinstance(ts, dict) else None
+    ma = org.get("memory_action") if isinstance(org, dict) else None
+
+    tsg_decision = "hold"
+    tsg_reason = ""
+    tsg_added: list[int] = []
+    if isinstance(ma, dict):
+        tsg_decision = str(ma.get("decision") or "hold")
+        tsg_reason = str(ma.get("reason") or "")
+        for s in ma.get("compacted_step_ids") or ():
+            if type(s) is int and 1 <= s < total_steps and s not in compacted:
+                compacted.add(s)
+                tsg_added.append(s)
+
+    def _estimate(comp_set: set[int]) -> int:
+        plan = partition_targeted(messages, comp_set)
+        retained_toks = _tokens_of(plan.retained)
+        archived_toks = 0
+        for s in comp_set:
+            blk = frozen_blocks.get(s)
+            archived_toks += (len(blk["content"]) // 4 + 12) if blk else 220
+        return retained_toks + archived_toks + (1600 if comp_set else 0)
+
+    safety_valve_added: list[int] = []
+    est_tokens = _estimate(compacted) if input_limit > 0 and total_steps >= 2 else 0
+    if input_limit > 0 and total_steps >= 2 and est_tokens > int(input_limit * 0.94):
+        target = int(input_limit * 0.78)
+        raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
+        p_by_step = {
+            p["step"]: p
+            for p in (raw_profiles if isinstance(raw_profiles, list) else ())
+            if isinstance(p, dict) and type(p.get("step")) is int
+        }
+        candidates = [s for s in range(1, total_steps) if s not in compacted]
+        candidates.sort(
+            key=lambda s: (
+                not bool(p_by_step.get(s, {}).get("is_dead_end", False)),
+                bool(p_by_step.get(s, {}).get("has_unresolved_contradiction", False)),
+                int(p_by_step.get(s, {}).get("last_reused_step", s)),
+                s,
+            )
+        )
+        for s in candidates:
+            compacted.add(s)
+            safety_valve_added.append(s)
+            est_tokens = _estimate(compacted)
+            if est_tokens <= target:
+                break
+
+    return compacted, {
+        "tsg_decision": tsg_decision,
+        "tsg_reason": tsg_reason,
+        "tsg_added_steps": sorted(tsg_added),
+        "safety_valve_added_steps": sorted(safety_valve_added),
+        "est_tokens_after_resolve": est_tokens,
+    }
+
+
+def _node_step_owners_from_plan(
+    snapshot: dict[str, Any],
+    plan: Projection,
+    *,
+    turn_offset: int = 1,
+) -> dict[int, int]:
+    """Map every active node ID to its latest owning 1-based Agent step number."""
+    all_turns = plan.all_step_turn_indices or plan.evicted_step_turn_indices
+    turn_to_step: dict[int, int] = {}
+    for idx, turn_list in enumerate(all_turns):
+        snum = (
+            idx + 1
+            if plan.all_step_turn_indices
+            else (plan.evicted_step_nums[idx] if idx < len(plan.evicted_step_nums) else idx + 1)
+        )
+        for t in turn_list:
+            turn_to_step[t + turn_offset] = snum
+    nodes = _nodes(snapshot)
+    provenance = dict(nodes)
+    for merge in snapshot.get("merges", ()):
+        if isinstance(merge, dict):
+            for member in merge.get("absorbed_snapshots", ()):
+                if isinstance(member, dict) and type(member.get("id")) is int:
+                    provenance[member["id"]] = member
+    owners: dict[int, int] = {}
+    for nid, node in nodes.items():
+        for member in (nid, *(node.get("merged_from") or ())):
+            src = (provenance.get(member) or {}).get("source") or {}
+            turn = src.get("turn_id")
+            if type(turn) is int and turn in turn_to_step:
+                owners[nid] = max(owners.get(nid, 0), turn_to_step[turn])
+    return owners
+
+
+def project_semantic_targeted(
+    messages: list[Message],
+    plan: Projection,
+    snapshot: dict[str, Any],
+    *,
+    frozen_blocks: dict[int, dict[str, Any]],
+    cached_task_msg: dict[str, Any],
+    task_state_budget: int | None,
+    omit_through: int = 0,
+    decision_meta: dict[str, Any] | None = None,
+) -> tuple[list[Message], dict[str, Any]]:
+    """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with immutable blocks.
+
+    Untouched hot steps remain verbatim at their original chronological indices so early
+    raw turns stay KV-cached even across compaction batches. ``<task_state>`` is frozen
+    by ``(tuple(evicted_step_nums), omit_through)`` and placed after the last compacted step.
+    """
+    step_nums = list(plan.evicted_step_nums or range(1, plan.evicted_steps + 1))
+    if not step_nums:
+        return list(plan.retained), {
+            "context_mode": "bcg_compaction",
+            "compaction_route": "semantic_targeted",
+            "compacted_step_nums": [],
+            "retained_indices": plan.retained_indices,
+            "evicted_steps": 0,
+            "selected_node_ids": [],
+            "selected_relation_ids": [],
+            "graph_chars": 0,
+            "compacted_messages": [],
+            "task_state_message": None,
+            "task_state": {"available": True, "injected": False, "scope": "full_graph", "chars": 0},
+            **({"memory_decision": decision_meta} if decision_meta else {}),
+        }
+
+    nodes = _nodes(snapshot)
+    owners = _node_step_owners_from_plan(snapshot, plan)
+    grouped: dict[int, list[int]] = {}
+    for nid, snum in owners.items():
+        if nid in nodes:
+            grouped.setdefault(snum, []).append(nid)
+
+    all_rels = [
+        e for e in snapshot.get("relations", ())
+        if isinstance(e, dict) and type(e.get("id")) is int
+        and e.get("from_id") in nodes and e.get("to_id") in nodes
+    ]
+
+    compacted: list[dict[str, Any]] = []
+    replacements: dict[int, Message] = {}
+    visible_nodes: list[int] = []
+    visible_rels: list[int] = []
+    evicted_set = set(step_nums)
+
+    for idx, step_num in enumerate(step_nums):
+        if step_num <= omit_through:
+            continue
+        cached = frozen_blocks.get(step_num)
+        if cached is None:
+            step_nids = grouped.get(step_num, [])
+            step_nids_set = set(step_nids)
+            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
+            block_text, kept_nids, kept_rids = _render_immutable_step_delta(step_num, step_nids, nodes, step_rels)
+            cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
+            frozen_blocks[step_num] = cached
+        if not cached["content"]:
+            continue
+        pos = plan.evicted_step_message_indices[idx]
+        replacements[pos] = {"role": "user", "content": cached["content"]}
+        compacted.append({
+            "agent_step": step_num,
+            "original_message_index": pos,
+            "graph_turn_ids": [i + 1 for i in plan.evicted_step_turn_indices[idx]],
+            "role": "user",
+            "content": cached["content"],
+            "node_ids": cached["node_ids"],
+            "relation_ids": cached["relation_ids"],
+        })
+        visible_nodes.extend(cached["node_ids"])
+        visible_rels.extend(cached["relation_ids"])
+
+    cache_key = (tuple(step_nums), omit_through)
+    if (
+        cached_task_msg is not None
+        and cached_task_msg.get("cache_key") == cache_key
+        and cached_task_msg.get("message") is not None
+    ):
+        task_msg = cached_task_msg["message"]
+        task_text = task_msg["content"]
+        task_nodes = cached_task_msg.get("nodes", [])
+        task_edges = cached_task_msg.get("edges", [])
+        task_ids = cached_task_msg.get("task_ids", [])
+    else:
+        # Selective dedup: skip role=="tool" findings already shown in compacted blocks OR
+        # still verbatim in uncompacted raw hot steps; always preserve assistant syntheses.
+        visible_tool_nodes = {
+            nid for nid in visible_nodes if nodes.get(nid, {}).get("role") == "tool"
+        }
+        for snum, s_nids in grouped.items():
+            if snum not in evicted_set:
+                for nid in s_nids:
+                    if nodes.get(nid, {}).get("role") == "tool":
+                        visible_tool_nodes.add(nid)
+        task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
+            snapshot, task_state_budget, already_visible_node_ids=visible_tool_nodes,
+        )
+        task_msg = {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
+        if cached_task_msg is not None:
+            cached_task_msg.update(
+                cache_key=cache_key,
+                message=task_msg,
+                nodes=task_nodes,
+                edges=task_edges,
+                task_ids=task_ids,
+            )
+
+    result = _assemble_with_prefix_and_tail(messages, plan, replacements, task_msg, place_state_after_graph=True)
+    return result, {
+        "context_mode": "bcg_compaction",
+        "compaction_route": "semantic_targeted",
+        "compacted_step_nums": step_nums,
+        "retained_indices": plan.retained_indices,
+        "evicted_steps": len(step_nums),
+        "selected_node_ids": sorted(set(visible_nodes)),
+        "selected_relation_ids": sorted(set(visible_rels)),
+        "graph_chars": sum(len(b["content"]) for b in compacted),
+        "compacted_messages": compacted,
+        "task_state_message": task_msg,
+        "task_state": {
+            "available": True,
+            "injected": task_msg is not None,
+            "scope": "full_graph",
+            "placement": "after_graph_before_raw",
+            "task_ids": task_ids,
+            "source_node_ids": task_nodes,
+            "relation_ids": task_edges,
+            "chars": len(task_text),
+        },
+        **({"memory_decision": decision_meta} if decision_meta else {}),
+    }
 
 
 # =====================================================================

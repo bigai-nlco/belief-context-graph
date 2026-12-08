@@ -373,3 +373,162 @@ def test_render_task_state_preserves_deliverable_refs_assistant_syntheses_and_ca
     })
     rendered2, *_ = render_task_state(snap, None, already_visible_node_ids={2, 4, 5})
     assert "S4 (/sources/S4.txt, 821 lines, inspected)" in rendered2
+
+
+@pytest.mark.asyncio
+async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_cache(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=49152)
+
+    # Inject a TSG memory_action directly through the fake backend
+    mem.backend.memory_action = None
+    orig_push = mem.backend.push
+
+    async def push_with_ma(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await orig_push(problem_id, turns)
+        if mem.backend.memory_action is not None:
+            snap.setdefault("task_state", {})["organized"] = {
+                "version": 1,
+                "as_of_node_id": 999,
+                "deliverables": [],
+                "keep_finding_ids": [n["id"] for n in snap["nodes"] if n.get("role") == "tool"],
+                "keep_gap_ids": [],
+                "retired_gap_ids": [],
+                "completed_subtask_ids": [],
+                "ready_to_write": False,
+                "memory_action": copy.deepcopy(mem.backend.memory_action),
+                "step_profiles": getattr(mem.backend, "step_profiles", []),
+            }
+        return snap
+
+    mem.backend.push = push_with_ma
+
+    # Phase 1: TSG says HOLD -> zero steps compacted, raw messages stay 100% verbatim while shadow-ingested
+    mem.backend.memory_action = {
+        "decision": "hold",
+        "newly_compacted_step_ids": [],
+        "compacted_step_ids": [],
+        "reason": "Working memory still compact",
+    }
+    h4 = history(4)
+    res4 = await mem.prepare(h4)
+    ev4 = mem.last_event
+    assert ev4["compaction_route"] == "semantic_targeted"
+    assert ev4["compacted_step_nums"] == []
+    assert ev4["evicted_steps"] == 0
+    assert mem.snapshot["n_turns_ingested"] > 0  # Shadow online ingestion happened!
+    # All 4 raw steps remain verbatim
+    assert sum(1 for m in res4 if m.get("role") == "assistant") == 4
+
+    # Phase 2: At 6 steps, TSG selectively compacts NON-CONTIGUOUS steps [2, 4, 5], keeping hot Steps 1, 3, 6 raw!
+    mem.backend.memory_action = {
+        "decision": "compact",
+        "newly_compacted_step_ids": [2, 4, 5],
+        "compacted_step_ids": [2, 4, 5],
+        "reason": "Step 1 and 3 are hot foundational sources; fold settled steps 2, 4, 5",
+    }
+    h6 = [*h4, *step(4), *step(5)]
+    res6 = await mem.prepare(h6)
+    ev6 = mem.last_event
+    assert ev6["compacted_step_nums"] == [2, 4, 5]
+    # Verify exact chronological in-place layout:
+    # Step 1 (raw assistant+tool) -> Step 2 (<belief_graph>) -> Step 3 (raw) -> Step 4 (<belief_graph>)
+    # -> Step 5 (<belief_graph>) -> <task_state> -> Step 6 (raw)
+    markers = []
+    for m in res6:
+        c = str(m.get("content") or "")
+        if m.get("role") == "system":
+            continue
+        if m.get("role") == "user" and c.startswith("<belief_graph>"):
+            first_step_line = [ln for ln in c.splitlines() if ln.startswith("Step ")][0]
+            markers.append(f"BG:{first_step_line}")
+        elif m.get("role") == "user" and c.startswith("<task_state>"):
+            markers.append("TS")
+        elif m.get("role") == "assistant":
+            markers.append(f"RAW_A:{m['tool_calls'][0]['id']}")
+    assert markers == [
+        "RAW_A:call-0-0",
+        "BG:Step 2",
+        "RAW_A:call-2-0",
+        "BG:Step 4",
+        "BG:Step 5",
+        "TS",
+        "RAW_A:call-5-0",
+    ]
+
+    # Phase 3: Next turn TSG says HOLD -> EVERY message before new Step 7 is byte-for-byte identical (100% KV Cache!)
+    mem.backend.memory_action = {
+        "decision": "hold",
+        "newly_compacted_step_ids": [],
+        "compacted_step_ids": [2, 4, 5],
+        "reason": "Hold between batches",
+    }
+    h7 = [*h6, *step(6)]
+    res7 = await mem.prepare(h7)
+    assert res7[: len(res6)] == res6
+
+    # Phase 4: Next batch compacts Step 6 -> Early untouched prefix BEFORE Step 6 (Step 1..Step 5) stays byte-identical!
+    mem.backend.memory_action = {
+        "decision": "compact",
+        "newly_compacted_step_ids": [6],
+        "compacted_step_ids": [2, 4, 5, 6],
+        "reason": "Step 6 settled",
+    }
+    h8 = [*h7, *step(7)]
+    res8 = await mem.prepare(h8)
+    ts_idx_in_res7 = next(i for i, m in enumerate(res7) if str(m.get("content", "")).startswith("<task_state>"))
+    assert res8[:ts_idx_in_res7] == res7[:ts_idx_in_res7]
+
+    # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
+    mem_reloaded = BCGMemory(mem.settings, tmp_path, "scope-semantic_targeted", backend=mem.backend, render_style="v1")
+    assert mem_reloaded._targeted_compacted_steps == {2, 4, 5, 6}
+
+
+@pytest.mark.asyncio
+async def test_semantic_targeted_safety_valve_evicts_dead_and_cold_before_hot(tmp_path) -> None:
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=1800)
+    orig_push = mem.backend.push
+
+    async def push_with_profiles(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await orig_push(problem_id, turns)
+        # Step 1 is HOT (last_reused_step=6), Step 2 is DEAD-END, Step 3 is cold (last_reused_step=3), Step 4 is HOT
+        snap.setdefault("task_state", {})["organized"] = {
+            "version": 1,
+            "as_of_node_id": 999,
+            "deliverables": [],
+            "keep_finding_ids": [],
+            "keep_gap_ids": [],
+            "retired_gap_ids": [],
+            "completed_subtask_ids": [],
+            "ready_to_write": False,
+            "memory_action": {
+                "decision": "hold",
+                "newly_compacted_step_ids": [],
+                "compacted_step_ids": [],
+                "reason": "Model held despite pressure",
+            },
+            "step_profiles": [
+                {"step": 1, "est_tokens": 500, "is_dead_end": False, "last_reused_step": 6, "has_unresolved_contradiction": False},
+                {"step": 2, "est_tokens": 600, "is_dead_end": True, "last_reused_step": 2, "has_unresolved_contradiction": False},
+                {"step": 3, "est_tokens": 600, "is_dead_end": False, "last_reused_step": 3, "has_unresolved_contradiction": False},
+                {"step": 4, "est_tokens": 500, "is_dead_end": False, "last_reused_step": 6, "has_unresolved_contradiction": False},
+                {"step": 5, "est_tokens": 500, "is_dead_end": False, "last_reused_step": 5, "has_unresolved_contradiction": False},
+                {"step": 6, "est_tokens": 500, "is_dead_end": False, "last_reused_step": 6, "has_unresolved_contradiction": False},
+            ],
+        }
+        return snap
+
+    mem.backend.push = push_with_profiles
+
+    big = history(1)
+    for i in range(1, 6):
+        s = step(i)
+        s[-1]["content"] = (f"Evidence payload step {i} " * 70)
+        big.extend(s)
+    await mem.prepare(big)
+    ev = mem.last_event
+    valve = ev["memory_decision"]["safety_valve_added_steps"]
+    assert valve, "Safety valve must fire when est_tokens > 0.94 * input_limit"
+    # Dead-end Step 2 and cold Step 3 must be evicted BEFORE hot Step 1!
+    assert 2 in valve and 3 in valve
+    assert 1 not in valve or len(valve) >= 3
+    assert 6 not in ev["compacted_step_nums"]  # Latest step never evicted!

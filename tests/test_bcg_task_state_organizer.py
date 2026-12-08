@@ -382,3 +382,272 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
     rendered, ids, _, _ = render_task_state(snap, None)
     assert 42 in ids and "StVG §18" in rendered
     assert "[missing] 13-index daily series" in rendered
+
+
+def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
+    snap = _sample_snapshot()
+    # Build 6 completed steps (turn pairs: 1/2, 3/4, 5/6, 7/8, 9/10, 11/12) with distinct profiles:
+    # Step 1: foundational source S1 reused at Step 5 (HOT)
+    # Step 2: dead-end blocked fetch
+    # Step 3: cold evidence (reused nowhere)
+    # Step 4: dead-end blocked fetch + unresolved contradiction
+    # Step 5: reuses S1 from Step 1 + conclusion
+    # Step 6: latest step (topic shift to unrelated entity)
+    snap["nodes"] = [
+        {"id": 0, "role": "user", "task_role": "other", "belief": "Analyze X and Y.", "source": {"turn_id": 0}},
+        _node(1, "task", "Analyze domain X", turn_id=1),
+        {
+            "id": 2, "role": "tool", "task_role": "evidence",
+            "belief": "Foundational dataset X=42% [S1 https://example.org/x].",
+            "extraction_method": "compact_llm_body_result",
+            "source_cache": {"source_id": "S1", "url": "https://example.org/x"},
+            "entities": ["DomainX"], "task_ids": [1], "source": {"turn_id": 2},
+        },
+        {
+            "id": 3, "role": "assistant", "task_role": "other", "extraction_method": "rule_tool_call",
+            "tool_name": "web_fetch", "belief": "web_fetch https://blocked.example/1",
+            "source": {"turn_id": 3},
+        },
+        {
+            "id": 4, "role": "tool", "task_role": "evidence",
+            "belief": "[BLOCKED] HTTP 403 unavailable for this task",
+            "extraction_method": "rule_tool_result", "source": {"turn_id": 4},
+        },
+        _node(5, "other", "Checking side note Z", turn_id=5),
+        {
+            "id": 6, "role": "tool", "task_role": "evidence",
+            "belief": "Side note Z=10% [S2 https://example.org/z].",
+            "extraction_method": "compact_llm_body_result",
+            "entities": ["SideZ"], "source": {"turn_id": 6},
+        },
+        {
+            "id": 7, "role": "assistant", "task_role": "other", "extraction_method": "rule_tool_call",
+            "tool_name": "web_fetch", "belief": "web_fetch https://blocked.example/2",
+            "source": {"turn_id": 7},
+        },
+        {
+            "id": 8, "role": "tool", "task_role": "evidence",
+            "belief": "Conflicting value X=99% [S3 https://example.org/c].",
+            "extraction_method": "compact_llm_body_result",
+            "entities": ["DomainX"], "source": {"turn_id": 8},
+        },
+        {
+            "id": 9, "role": "assistant", "task_role": "conclusion",
+            "belief": "Synthesized DomainX trend from S1 confirming 42% baseline.",
+            "entities": ["DomainX"], "task_ids": [1], "source": {"turn_id": 9},
+        },
+        {
+            "id": 10, "role": "tool", "task_role": "evidence",
+            "belief": "Read S1 table confirming 42% [S1 https://example.org/x].",
+            "extraction_method": "compact_llm_body_result",
+            "source_cache": {"source_id": "S1", "url": "https://example.org/x"},
+            "entities": ["DomainX"], "source": {"turn_id": 10},
+        },
+        {
+            "id": 11, "role": "assistant", "task_role": "task",
+            "belief": "Now investigate completely separate DomainY legislation.",
+            "entities": ["DomainY"], "source": {"turn_id": 11},
+        },
+    ]
+    snap["relations"] = [
+        {"id": 1, "from_id": 10, "to_id": 2, "type": "supplements", "note": "[same_source:S1] Additional evidence."},
+        {"id": 2, "from_id": 8, "to_id": 2, "type": "contradicts", "note": "42% vs 99%"},
+    ]
+    trajectory = [
+        {"role": "user", "content": "Analyze X and Y."},
+        {"role": "assistant", "content": "Step 1 " * 100}, {"role": "tool", "content": "X data " * 600},
+        {"role": "assistant", "content": "Step 2 " * 100}, {"role": "tool", "content": "Blocked " * 400},
+        {"role": "assistant", "content": "Step 3 " * 100}, {"role": "tool", "content": "Z data " * 800},
+        {"role": "assistant", "content": "Step 4 " * 100}, {"role": "tool", "content": "Conflict " * 500},
+        {"role": "assistant", "content": "Step 5 " * 100}, {"role": "tool", "content": "S1 detail " * 500},
+        {"role": "assistant", "content": "Step 6 " * 100},
+    ]
+    snap["task_state"] = build_task_state(snap)
+    candidates = collect_organizer_candidates(snap, trajectory=trajectory)
+    profiles = {p["step"]: p for p in candidates["step_profiles"]}
+    assert profiles[1]["last_reused_step"] == 5
+    assert profiles[2]["is_dead_end"] is True
+    assert profiles[4]["has_unresolved_contradiction"] is True
+    assert profiles[5]["has_conclusion"] is True
+
+    cfg = normalize_organizer_config({
+        "enabled": True,
+        "min_turns": 3,
+        "trigger_mode": "event",
+        "memory_control": True,
+        "context_limit_tokens": 53248,
+    })
+    # Initial event fires when never organized yet
+    ok0, r0 = should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=0,
+        candidates=candidates, last_organized_node_id=-1,
+    )
+    assert ok0 is True and r0 == "initial_event"
+
+    # Topic shift fires after >= 2 steps since last organize (Step 6 switched DomainX -> DomainY)
+    ok_shift, r_shift = should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=4,
+        candidates=candidates, last_organized_node_id=8,
+    )
+    assert ok_shift is True and r_shift == "topic_shift_event"
+
+    # Prompt includes Working Memory Catalog and instruction 7
+    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+
+    prompt = build_organizer_prompt(
+        "Analyze X and Y.", candidates, None, assistant_turns=6, memory_control=True, context_limit_tokens=53248,
+    )
+    assert "## UNCOMPACTED RAW STEPS" in prompt
+    assert "DEAD-END" in prompt and "CONFLICT(keep raw)" in prompt and "HOT(reused@Step 5)" in prompt
+    assert "`memory_action`" in prompt
+
+    # Guardrail 1: strips latest step (6) & conflict step (4); keeps valid targeted steps [2, 3]
+    org = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
+                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
+            ],
+            "drop_finding_ids": [],
+            "keep_gap_ids": [],
+            "retired_gap_ids": [],
+            "ready_to_write": False,
+            "readiness_reason": "Need Domain Y",
+            "memory_action": {
+                "decision": "compact",
+                "compact_step_ids": [2, 3, 4, 6],
+                "reason": "Fold dead-end Step 2 and cold Step 3",
+            },
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="topic_shift_event",
+        memory_control=True,
+        context_limit_tokens=53248,
+    )
+    assert org is not None
+    ma = org["memory_action"]
+    assert ma["decision"] == "compact"
+    assert ma["newly_compacted_step_ids"] == [2, 3]
+    assert ma["compacted_step_ids"] == [2, 3]
+
+    # Guardrail 2: single small step without pressure is coalesced into hold (protects KV cache)
+    org_small = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
+                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
+            ],
+            "drop_finding_ids": [],
+            "keep_gap_ids": [],
+            "retired_gap_ids": [],
+            "ready_to_write": False,
+            "memory_action": {
+                "decision": "compact",
+                "compact_step_ids": [2],
+                "reason": "Tiny single step",
+            },
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="dead_end_event",
+        memory_control=True,
+        context_limit_tokens=53248,
+    )
+    assert org_small is not None
+    assert org_small["memory_action"]["decision"] == "hold"
+    assert org_small["memory_action"]["guardrail"] == "batch_coalesce_hold"
+    assert org_small["memory_action"]["compacted_step_ids"] == []
+
+
+def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_path, monkeypatch) -> None:
+    from bcg.construct._shared.session import StreamingTrajectorySession
+    from bcg.construct.unified import extract, stream
+
+    call_n = 0
+
+    def fake_call_model(client, model, prompt, **kwargs):
+        nonlocal call_n
+        call_n += 1
+        if call_n == 1:
+            return json.dumps({
+                "beliefs": [{
+                    "belief": "Compare Chinese and EU green bond regulatory frameworks and certification rules.",
+                    "stance": "confirmed",
+                    "entities": ["GreenBond"],
+                    "supporting_sentence_indices": [0],
+                }]
+            })
+        if call_n == 2:
+            return json.dumps({
+                "beliefs": [{
+                    "belief": "Verify Chinese green bond regulatory supervision across PBoC and CSRC.",
+                    "stance": "confirmed",
+                    "entities": ["GreenBond", "PBoC"],
+                    "supporting_sentence_indices": [0],
+                    "task_role": "task",
+                    "task_scope": "root",
+                    "root_refinement": {
+                        "kind": "narrower_scope",
+                        "parent_quote": "Chinese and EU green bond regulatory frameworks",
+                        "child_quote": "Chinese green bond regulatory supervision across PBoC and CSRC",
+                    },
+                }]
+            })
+        return json.dumps({"beliefs": []})
+
+    monkeypatch.setattr(extract.llm, "call_model", fake_call_model)
+    monkeypatch.setattr(stream, "extract_layered_relations", lambda *a, **kw: {"relations": []})
+    monkeypatch.setattr(stream, "extract_relations", lambda *a, **kw: {"relations": []})
+
+    opts = stream.StreamOptions(
+        task_state_enabled=True,
+        incremental_merge=False,
+        tool_result_semantic_extraction=False,
+    )
+    sess = StreamingTrajectorySession(
+        "reuse_test",
+        client=None,
+        model="fixture-model",
+        output_root=tmp_path,
+        options=opts,
+        embedder=None,
+        builder_cls=stream.StreamingBeliefBuilder,
+        options_cls=stream.StreamOptions,
+    )
+    tc1 = json.dumps({"id": "c1", "name": "web_fetch", "arguments": {"url": "https://example.org/gb"}})
+    tr1 = json.dumps({
+        "tool_call_id": "c1",
+        "name": "web_fetch",
+        "content": (
+            "Source: https://example.org/gb\n"
+            "Source ID: S1\nTitle: Green Bond Guide\n100 lines, 5000 characters; cached source.\n"
+            "Read-only Python file: /sources/S1.txt\n\nPBoC oversees green financial bonds."
+        ),
+    })
+    tc2 = json.dumps({"id": "c2", "name": "read_source", "arguments": {"source_id": "S1", "start_line": 1, "end_line": 50}})
+    tr2 = json.dumps({
+        "tool_call_id": "c2",
+        "name": "read_source",
+        "content": (
+            "Source: https://example.org/gb\n"
+            "Source ID: S1\nTitle: Green Bond Guide\n100 lines, 5000 characters; cached source.\n"
+            "Read-only Python file: /sources/S1.txt\n\nCSRC oversees corporate green bonds."
+        ),
+    })
+    snap = sess.push_many([
+        {"problem_id": "reuse_test", "role": "user", "content": "Compare Chinese and EU green bond regulatory frameworks and certification rules."},
+        {"problem_id": "reuse_test", "role": "assistant", "content": f"<thinking>\nI will first verify Chinese green bond regulatory supervision across PBoC and CSRC before checking EU rules.\n</thinking>\n\n<tool_call>\n{tc1}\n</tool_call>"},
+        {"problem_id": "reuse_test", "role": "tool", "content": f"<tool_result>\n{tr1}\n</tool_result>"},
+        {"problem_id": "reuse_test", "role": "assistant", "content": f"<thinking>\nReading S1 in depth to extract CSRC rules for corporate green bonds.\n</thinking>\n\n<tool_call>\n{tc2}\n</tool_call>"},
+        {"problem_id": "reuse_test", "role": "tool", "content": f"<tool_result>\n{tr2}\n</tool_result>"},
+    ])
+    # 1) Tool result from Step 1 inherited task_ids from Step 1's assistant task node
+    step1_tool = [n for n in snap["nodes"] if n.get("role") == "tool" and (n.get("source") or {}).get("turn_id") == 2]
+    assert step1_tool and step1_tool[0].get("task_ids") and step1_tool[0].get("task_ids_inherited") is True
+    # 2) Deterministic [reuses_source:S1] depends_on (zero-weight) and [same_source:S1] supplements edges exist
+    rels = snap["relations"]
+    reuse_edges = [r for r in rels if str(r.get("note") or "").startswith("[reuses_source:S1]")]
+    same_edges = [r for r in rels if str(r.get("note") or "").startswith("[same_source:S1]")]
+    assert reuse_edges and reuse_edges[0]["type"] == "depends_on" and reuse_edges[0]["weight"] == 0.0
+    assert same_edges and same_edges[0]["type"] == "supplements" and same_edges[0]["weight"] is None

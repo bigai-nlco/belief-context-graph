@@ -77,6 +77,18 @@ from .source_policy import tool_source_metadata
 
 BELIEF_ROLES = {"user", "assistant", "tool"}
 
+_SOURCE_ID_REF_RE = re.compile(r"\b(S\d{1,3})\b")
+_SOURCE_PATH_REF_RE = re.compile(r"/sources/(S\d{1,3})\.txt\b", re.I)
+_SOURCE_CREATED_RE = re.compile(
+    r"\[Source\s+(S\d{1,3})\b|cached\s+as\s+(S\d{1,3})\b|/sources/(S\d{1,3})\.txt\b",
+    re.I,
+)
+_URL_REF_RE = re.compile(r"https?://[^\s\])>\"',]+")
+
+
+def _normalize_ref_url(url: str) -> str:
+    return (url or "").strip().rstrip(".,;:)/").lower()
+
 
 @dataclass
 class StreamOptions:
@@ -411,13 +423,14 @@ class StreamingBeliefBuilder:
 
         cfg = normalize_organizer_config(self.options.task_state_organizer)
         snap = self.graph.snapshot()
-        candidates = collect_organizer_candidates(snap)
+        candidates = collect_organizer_candidates(snap, trajectory=self._trajectory)
         should_run, reason = should_organize_task_state(
             cfg,
             assistant_turns=assistant_turns,
             last_organized_assistant_turn=self._last_organized_assistant_turn,
             candidates=candidates,
             last_organized_node_id=self._last_organized_node_id,
+            previous_organized=self.graph.task_state_organized,
         )
         if not should_run:
             return False
@@ -488,12 +501,23 @@ class StreamingBeliefBuilder:
                 "kept_gaps": len(organized["keep_gap_ids"]),
                 "retired_gaps": len(organized["retired_gap_ids"]),
                 "ready_to_write": organized["ready_to_write"],
+                **(
+                    {"memory_action": organized["memory_action"]}
+                    if isinstance(organized.get("memory_action"), dict)
+                    else {}
+                ),
             },
+        )
+        ma = organized.get("memory_action")
+        ma_str = (
+            f" mem={ma.get('decision')}(+{len(ma.get('newly_compacted_step_ids') or ())}/tot={len(ma.get('compacted_step_ids') or ())})"
+            if isinstance(ma, dict)
+            else ""
         )
         print(
             f"  [task-state-organizer] model={org_model} step={assistant_turns} trigger={reason} "
             f"findings={len(organized['keep_finding_ids'])} gaps={len(organized['keep_gap_ids'])} "
-            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']} ({elapsed:.2f}s)"
+            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']}{ma_str} ({elapsed:.2f}s)"
         )
         return True
 
@@ -1641,6 +1665,18 @@ class StreamingBeliefBuilder:
         if role == "user" and new_nodes:
             self._has_extracted_user_beliefs = True
 
+        if surviving_new_ids and role in {"assistant", "tool"}:
+            reuse_added, reuse_report = self._add_source_reuse_relations(
+                flat_idx=flat_idx,
+                role=role,
+                active_nodes=active_nodes,
+                active_nodes_by_id=active_nodes_by_id,
+                surviving_new_ids=surviving_new_ids,
+            )
+            if reuse_added:
+                relations_added += reuse_added
+                report.setdefault("edge_attempts", []).append(reuse_report)
+
         return new_nodes, relations_added, report
 
     def _add_tool_result_relations(
@@ -1744,6 +1780,11 @@ class StreamingBeliefBuilder:
                 }
             )
         added = self.graph.add_relations(proposed)
+        inherited_tasks = self._inherit_step_task_ids(
+            previous_nodes=previous_nodes,
+            active_nodes=active_nodes,
+            surviving_new_ids=surviving_new_ids,
+        )
         # These edges encode provenance (result came from query / action used
         # prior evidence), not epistemic support. Propagating confidence across
         # them made unverified search snippets approach 1.0 and encouraged the
@@ -1762,10 +1803,177 @@ class StreamingBeliefBuilder:
             "pairings": pairings,
             "relations_added": added,
             "cross_turn_relations_added": added,
+            "inherited_task_nodes": inherited_tasks,
         }
         if not proposed:
             report["skip_reason"] = "no deterministic provenance target"
         return added, report
+
+    def _inherit_step_task_ids(
+        self,
+        *,
+        previous_nodes: list[dict[str, Any]],
+        active_nodes: list[dict[str, Any]],
+        surviving_new_ids: set[int],
+    ) -> int:
+        """Propagate step-level task anchors from assistant thoughts to this step's tool evidence."""
+        if not self.options.task_state_enabled or not previous_nodes or not surviving_new_ids:
+            return 0
+        step_task_ids: set[int] = set()
+        for prev in previous_nodes:
+            if prev.get("extraction_method") == "rule_tool_call":
+                continue
+            if prev.get("task_role") == "task" and type(prev.get("id")) is int:
+                step_task_ids.add(prev["id"])
+            for tid in prev.get("task_ids") or ():
+                if type(tid) is int:
+                    step_task_ids.add(tid)
+        if not step_task_ids:
+            return 0
+        inherited = 0
+        ordered_tasks = sorted(step_task_ids)
+        for node in active_nodes:
+            if node.get("id") not in surviving_new_ids:
+                continue
+            if node.get("role") != "tool":
+                continue
+            if node.get("task_role") not in {"evidence", "other", None}:
+                continue
+            if node.get("task_ids"):
+                continue
+            node["task_ids"] = list(ordered_tasks)
+            node["task_ids_inherited"] = True
+            inherited += 1
+        return inherited
+
+    def _add_source_reuse_relations(
+        self,
+        *,
+        flat_idx: int,
+        role: str,
+        active_nodes: list[dict[str, Any]],
+        active_nodes_by_id: dict[int, dict[str, Any]],
+        surviving_new_ids: set[int],
+    ) -> tuple[int, dict[str, Any]]:
+        """Add deterministic cross-step edges for cached-source (`Sx`) and URL reuse.
+
+        All edges use existing schema types (`depends_on` with zero weight /
+        unactivated threshold, or `supplements` with null weight) so factual
+        confidence propagation is never inflated while graph topology captures
+        hot vs. cold working-set sources.
+        """
+        sid_anchor: dict[str, int] = {}
+        url_anchor: dict[str, int] = {}
+        for old in active_nodes:
+            oid = old.get("id")
+            if type(oid) is not int:
+                continue
+            oturn = (old.get("source") or {}).get("turn_id")
+            if type(oturn) is not int or oturn >= flat_idx:
+                continue
+            if old.get("role") != "tool":
+                continue
+            sc = old.get("source_cache")
+            if isinstance(sc, dict):
+                sid = str(sc.get("source_id") or "").strip().upper()
+                if sid and sid not in sid_anchor:
+                    sid_anchor[sid] = oid
+                url = _normalize_ref_url(str(sc.get("url") or ""))
+                if url and url not in url_anchor:
+                    url_anchor[url] = oid
+            belief_text = str(old.get("belief") or "")
+            for match in _SOURCE_CREATED_RE.finditer(belief_text[:1000]):
+                sid = next((g.upper() for g in match.groups() if g), "")
+                if sid and sid not in sid_anchor:
+                    sid_anchor[sid] = oid
+            for item in old.get("tool_result_items") or ():
+                if isinstance(item, dict):
+                    u = _normalize_ref_url(str(item.get("url") or ""))
+                    if u and u not in url_anchor:
+                        url_anchor[u] = oid
+            if old.get("tool_name") == "web_search":
+                for u_raw in _URL_REF_RE.findall(belief_text[:4000]):
+                    u = _normalize_ref_url(u_raw)
+                    if u and u not in url_anchor:
+                        url_anchor[u] = oid
+
+        if not sid_anchor and not url_anchor:
+            return 0, {"strategy": "deterministic_source_reuse", "relations_added": 0}
+
+        proposed: list[dict[str, Any]] = []
+        for nid in sorted(surviving_new_ids):
+            node = active_nodes_by_id.get(nid)
+            if node is None:
+                continue
+            if role == "assistant" and node.get("extraction_method") == "rule_tool_call":
+                args = node.get("tool_arguments") or {}
+                tname = str(node.get("tool_name") or "")
+                ref_sids: set[str] = set()
+                if isinstance(args, dict):
+                    raw_sid = args.get("source_id")
+                    if isinstance(raw_sid, str) and raw_sid.strip():
+                        ref_sids.add(raw_sid.strip().upper())
+                    raw_sids = args.get("source_ids")
+                    if isinstance(raw_sids, list):
+                        for item in raw_sids:
+                            if isinstance(item, str) and item.strip():
+                                ref_sids.add(item.strip().upper())
+                    for key in ("code", "script", "command", "path", "file_path"):
+                        val = args.get(key)
+                        if isinstance(val, str) and val:
+                            for m in _SOURCE_PATH_REF_RE.finditer(val):
+                                ref_sids.add(m.group(1).upper())
+                for sid in sorted(ref_sids):
+                    anchor = sid_anchor.get(sid)
+                    if anchor is not None and anchor != nid:
+                        proposed.append(
+                            {
+                                "from_id": nid,
+                                "to_id": anchor,
+                                "type": "depends_on",
+                                "note": f"[reuses_source:{sid}] Follow-up {tname or 'tool'} action reuses cached source {sid}.",
+                                "weight": 0.0,
+                                "activated_condition": {"input_conf_threshold": 1.0},
+                            }
+                        )
+                if isinstance(args, dict) and tname == "web_fetch":
+                    fetch_url = _normalize_ref_url(str(args.get("url") or ""))
+                    anchor = url_anchor.get(fetch_url)
+                    if anchor is not None and anchor != nid:
+                        proposed.append(
+                            {
+                                "from_id": nid,
+                                "to_id": anchor,
+                                "type": "depends_on",
+                                "note": "[reuses_url] Fetches URL discovered in an earlier search result.",
+                                "weight": 0.0,
+                                "activated_condition": {"input_conf_threshold": 1.0},
+                            }
+                        )
+            elif role == "tool":
+                sc = node.get("source_cache")
+                sid = str(sc.get("source_id") or "").strip().upper() if isinstance(sc, dict) else ""
+                if not sid:
+                    m = _SOURCE_CREATED_RE.search(str(node.get("belief") or "")[:600])
+                    if m:
+                        sid = next((g.upper() for g in m.groups() if g), "")
+                anchor = sid_anchor.get(sid) if sid else None
+                if anchor is not None and anchor != nid:
+                    proposed.append(
+                        {
+                            "from_id": nid,
+                            "to_id": anchor,
+                            "type": "supplements",
+                            "note": f"[same_source:{sid}] Additional evidence extracted from cached source {sid}.",
+                        }
+                    )
+
+        added = self.graph.add_relations(proposed) if proposed else 0
+        return added, {
+            "strategy": "deterministic_source_reuse",
+            "relations_added": added,
+            "proposed": len(proposed),
+        }
 
     def _query_nodes_for_tool_result(
         self,

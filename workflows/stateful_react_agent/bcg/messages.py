@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -184,6 +185,12 @@ class Projection:
     evicted_step_turn_indices: list[list[int]] = field(default_factory=list)
     # Original Assistant positions, for replacing a complete step in-place.
     evicted_step_message_indices: list[int] = field(default_factory=list)
+    # 1-based Agent step numbers actually selected for compaction (supports non-contiguous selection).
+    evicted_step_nums: list[int] = field(default_factory=list)
+    # Turn indices in `turns` for ALL completed steps (1..N) when full shadow ingestion is used.
+    all_step_turn_indices: list[list[int]] = field(default_factory=list)
+    # Total completed Agent steps present in `messages`.
+    total_steps: int = 0
 
 
 def has_explicit_user_provenance(messages: list[Message]) -> bool:
@@ -201,8 +208,10 @@ def is_human_user_message(message: Message, *, explicit_provenance: bool = False
     return origin == "user" if explicit_provenance else True
 
 
-def partition(messages: list[Message], recent_turns: int, *, include_trailing_users: bool = False) -> Projection:
-    """Pin human inputs; runtime nudges and host-tagged reports age out with steps."""
+def _parse_history(
+    messages: list[Message],
+) -> tuple[list[Step], Step | None, list[tuple[int, str]], list[tuple[int, str]], list[int]]:
+    """Validate and segment raw messages into complete Agent steps and user/report/nudge markers."""
     explicit_prov = has_explicit_user_provenance(messages)
     steps: list[Step] = []
     active: Step | None = None
@@ -251,6 +260,12 @@ def partition(messages: list[Message], recent_turns: int, *, include_trailing_us
     if active is not None and active.complete:
         steps.append(active)
         active = None
+    return steps, active, users, reports, nudges
+
+
+def partition(messages: list[Message], recent_turns: int, *, include_trailing_users: bool = False) -> Projection:
+    """Pin human inputs; runtime nudges and host-tagged reports age out with steps."""
+    steps, active, users, reports, nudges = _parse_history(messages)
     evicted = [] if recent_turns < 0 else steps[:-recent_turns] if recent_turns else steps[:]
     removed = {index for step in evicted for index in step.indices}
     first_step = min(
@@ -301,4 +316,90 @@ def partition(messages: list[Message], recent_turns: int, *, include_trailing_us
         len(evicted),
         step_turn_indices,
         [step.start for step in evicted],
+        list(range(1, len(evicted) + 1)),
+        step_turn_indices,
+        len(steps),
+    )
+
+
+def partition_targeted(
+    messages: list[Message],
+    compacted_step_nums: Collection[int],
+    *,
+    include_trailing_users: bool = True,
+) -> Projection:
+    """Select an arbitrary (possibly non-contiguous) subset of completed steps for in-place compaction.
+
+    Unlike prefix-only ``partition``, ``turns`` always contains ALL completed steps in
+    chronological order so shadow online graph ingestion remains strictly prefix-monotonic.
+    """
+    steps, active, users, reports, nudges = _parse_history(messages)
+    compacted_set = {
+        s for s in compacted_step_nums if type(s) is int and 1 <= s <= len(steps)
+    }
+    evicted_pairs = [
+        (idx + 1, step) for idx, step in enumerate(steps) if (idx + 1) in compacted_set
+    ]
+    evicted = [step for _, step in evicted_pairs]
+    evicted_step_nums = [snum for snum, _ in evicted_pairs]
+
+    removed = {index for step in evicted for index in step.indices}
+    first_step = min(
+        (step.start for step in steps + ([active] if active else [])), default=len(messages)
+    )
+    evict_frontier = max(
+        [index for index, _ in users if index < first_step]
+        + [index for step in evicted for index in step.indices],
+        default=-1,
+    )
+    removed.update(index for index, _ in reports if index <= evict_frontier)
+    removed.update(index for index in nudges if index <= evict_frontier)
+    retained_indices = [index for index in range(len(messages)) if index not in removed]
+
+    all_frontier = max(
+        [index for index, _ in users if index < first_step]
+        + [index for step in steps for index in step.indices],
+        default=-1,
+    )
+    events = [
+        (index, [{"role": "user", "content": text}])
+        for index, text in users
+        if index <= all_frontier or include_trailing_users
+    ]
+    events.extend((step.start, step.graph_turns()) for step in steps)
+    events.extend(
+        (index, [{"role": "tool", "content": text}])
+        for index, text in reports if index <= all_frontier
+    )
+
+    turns: list[dict[str, str]] = []
+    start_to_step_num = {step.start: idx + 1 for idx, step in enumerate(steps)}
+    all_step_turn_indices: list[list[int]] = [[] for _ in steps]
+    for index, group in sorted(events):
+        snum = start_to_step_num.get(index)
+        if snum is not None:
+            all_step_turn_indices[snum - 1] = list(range(len(turns), len(turns) + len(group)))
+        turns.extend(group)
+
+    evicted_step_turn_indices = [all_step_turn_indices[snum - 1] for snum in evicted_step_nums]
+    question = "\n\n".join(text for _, text in users)
+    query_parts = [users[-1][1]] if users else []
+    query_parts.extend(text for index, text in reports if index > evict_frontier)
+    for idx, step in enumerate(steps):
+        if (idx + 1) not in compacted_set:
+            query_parts.extend(turn["content"] for turn in step.graph_turns())
+    if active:
+        query_parts.extend(turn["content"] for turn in active.graph_turns())
+    return Projection(
+        [messages[index] for index in retained_indices],
+        retained_indices,
+        turns,
+        question,
+        "\n\n".join(query_parts)[-8_000:] or question[-8_000:],
+        len(evicted),
+        evicted_step_turn_indices,
+        [step.start for step in evicted],
+        evicted_step_nums,
+        all_step_turn_indices,
+        len(steps),
     )
