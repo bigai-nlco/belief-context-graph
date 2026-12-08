@@ -64,11 +64,35 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _BREF_RE = re.compile(r"\[B(\d+)\]")
 _REUSE_NOTE_RE = re.compile(r"^\[(?:reuses_source|same_source):(S\d{1,3})\]", re.I)
+_INTERNAL_ID_ENT_RE = re.compile(r"^(?:s\d{1,3}|b\d{1,4}|t\d{1,4}|step\s*\d+)$", re.I)
+_ENT_TOKEN_RE = re.compile(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", re.I)
+_TOOL_ENTITY_STOP = frozenset({
+    "web_search", "web_fetch", "read_source", "find_in_source", "run_python_code",
+    "bcg_recover", "bash", "grep_search", "glob_search", "download_file", "recover_result",
+    "tool", "search", "fetch", "source", "sources", "python", "code", "script",
+})
+_ANALYTICAL_TOOLS = frozenset({
+    "read_source", "find_in_source", "run_python_code", "bash", "bcg_recover",
+})
 # Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
 _CONCRETE_LEAD_RE = re.compile(
     r"https?://|\bS\d{1,3}(?:\.txt)?\b|\.(?:csv|xlsx?|tsv|zip|parquet)\b|fredgraph|raw\.githubusercontent",
     re.I,
 )
+
+
+def _domain_entity_tokens(entities: list[str]) -> list[str]:
+    """Tokenize cleaned domain entities so phrase variants share topic tokens."""
+    toks: set[str] = set()
+    for ent in entities:
+        el = ent.strip().lower()
+        if not el or el in _TOOL_ENTITY_STOP or _INTERNAL_ID_ENT_RE.match(el):
+            continue
+        for w in _ENT_TOKEN_RE.findall(el):
+            wl = w.lower()
+            if wl not in _TOOL_ENTITY_STOP and not _INTERNAL_ID_ENT_RE.match(wl):
+                toks.add(wl)
+    return sorted(toks)
 
 
 def normalize_organizer_config(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -288,7 +312,12 @@ def _collect_step_profiles(
             for ent in n.get("entities") or ():
                 if isinstance(ent, str):
                     ek = ent.strip().lower()
-                    if len(ek) >= 3 and ek not in seen_ent:
+                    if (
+                        len(ek) >= 3
+                        and ek not in seen_ent
+                        and ek not in _TOOL_ENTITY_STOP
+                        and not _INTERNAL_ID_ENT_RE.match(ek)
+                    ):
                         seen_ent.add(ek)
                         step_entities.append(ek)
                         if len(step_entities) >= 8:
@@ -298,6 +327,17 @@ def _collect_step_profiles(
         is_dead_end = bool(tool_counts) and not fact_ids and (
             (tool_result_nodes > 0 and bad_tool_results == tool_result_nodes) or tool_result_nodes == 0
         )
+        is_analytical = (not is_dead_end) and (
+            has_conclusion
+            or any(t in _ANALYTICAL_TOOLS for t in tool_counts)
+            or (not tool_counts and bool(fact_ids))
+        )
+        step_kind = (
+            "DEAD-END" if is_dead_end
+            else "DEEP-READ/ANALYSIS" if is_analytical
+            else "SEARCH/PREVIEW"
+        )
+        cleaned_entities = step_entities[:8]
         profiles.append({
             "step": s,
             "turn_ids": list(step_turn_ids[s]),
@@ -309,8 +349,11 @@ def _collect_step_profiles(
             "reused_by_steps": reused_list,
             "last_reused_step": reused_list[-1] if reused_list else s,
             "is_dead_end": is_dead_end,
+            "is_analytical": is_analytical,
+            "step_kind": step_kind,
             "has_unresolved_contradiction": s in contradiction_steps,
-            "entities": step_entities[:8],
+            "entities": cleaned_entities,
+            "entity_tokens": _domain_entity_tokens(cleaned_entities),
             "task_ids": sorted(step_tasks),
             "max_node_id": max_nid,
             "has_conclusion": has_conclusion,
@@ -600,15 +643,32 @@ def should_organize_task_state(
     if any(p.get("has_closure") for p in new_steps):
         return True, "closure_event"
 
-    # Topic / focus shift: latest step shares neither entities nor task anchors with prior 2 raw steps.
+    # Topic / focus shift: latest step shares NO domain entity tokens, NO task anchors,
+    # and NO cached source handles (Sx) with the prior 2 raw steps.
     if len(raw_steps) >= 3:
         cur = raw_steps[-1]
         prev_two = raw_steps[-3:-1]
-        cur_ents = set(cur.get("entities") or ())
-        prev_ents = {e for p in prev_two for e in (p.get("entities") or ())}
+        cur_toks = set(cur.get("entity_tokens") or _domain_entity_tokens(cur.get("entities") or []))
+        prev_toks = {
+            tok
+            for p in prev_two
+            for tok in (p.get("entity_tokens") or _domain_entity_tokens(p.get("entities") or []))
+        }
         cur_tasks = set(cur.get("task_ids") or ())
         prev_tasks = {t for p in prev_two for t in (p.get("task_ids") or ())}
-        if cur_ents and prev_ents and not (cur_ents & prev_ents) and not (cur_tasks & prev_tasks):
+        cur_srcs = set(cur.get("created_sources") or ()) | set(cur.get("reused_sources") or ())
+        prev_srcs = {
+            sid
+            for p in prev_two
+            for sid in (*(p.get("created_sources") or ()), *(p.get("reused_sources") or ()))
+        }
+        if (
+            cur_toks
+            and prev_toks
+            and not (cur_toks & prev_toks)
+            and not (cur_tasks & prev_tasks)
+            and not (cur_srcs & prev_srcs)
+        ):
             return True, "topic_shift_event"
 
     uncompacted_dead = [p for p in raw_steps if p["step"] < latest_step and p.get("is_dead_end")]
@@ -777,9 +837,10 @@ def build_organizer_prompt(
             elif p.get("is_dead_end"):
                 heat_tags.append("DEAD-END")
             heat = "+".join(heat_tags) if heat_tags else "cold"
+            kind = str(p.get("step_kind") or ("DEAD-END" if p.get("is_dead_end") else "SEARCH/PREVIEW"))
             tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
             catalog_lines.append(
-                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok) | {heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
+                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok) | {kind} | {heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
             )
         sections.extend([
             "",
@@ -815,11 +876,11 @@ def build_organizer_prompt(
         sections.extend([
             "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\"|\"synthesis_flush\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
             "   Autonomously manage working memory by choosing WHEN to compact and WHICH specific raw steps from UNCOMPACTED RAW STEPS to fold into compact `<belief_graph>` blocks (non-contiguous targeted selection is encouraged!).",
-            "   - Choose `\"hold\"` (`compact_step_ids: []`) when working memory is still comfortable and most raw steps remain actively needed, OR when only 1 small step is cold (avoid frequent tiny compactions that break prefix KV cache!).",
-            "   - Choose `\"compact\"` when a meaningful batch (>= 2 cold/settled/dead-end steps, or working memory is getting heavy) can be folded together:",
-            "     * INCLUDE in `compact_step_ids`: DEAD-END/blocked steps, superseded search-list steps, and cold steps whose useful facts are already captured in `covered` deliverables or Candidate Findings (cached sources `S1..Sk` stay accessible via `find_in_source`/`read_source` after compaction).",
-            "     * KEEP RAW (exclude): the latest step, steps marked `HOT` or `CONFLICT`, and steps whose raw tables/details are still actively needed for `partial`/`missing` deliverables right now.",
-            "   - Choose `\"synthesis_flush\"` when `ready_to_write` is `true` to fold exploration history into concise evidence blocks before writing the final report.",
+            "   - Choose `\"hold\"` (`compact_step_ids: []`) when working memory still has ample headroom (< 70% of limit) unless a substantial batch (>= 3 DEAD-END / SEARCH/PREVIEW steps) can be cleaned up together — avoiding frequent small compactions preserves BOTH prefix KV cache and rich analytical prose.",
+            "   - Choose `\"compact\"` when working memory is getting heavy or a large settled batch can be folded together, strictly following this priority order:",
+            "     1) FIRST fold `DEAD-END` (blocked/empty) steps and cold `SEARCH/PREVIEW` steps whose leads/facts are already captured in Candidate Findings or `covered` deliverables (cached sources `S1..Sk` stay accessible via `find_in_source`/`read_source`).",
+            "     2) PRESERVE RAW whenever budget permits: the latest step, steps marked `HOT` or `CONFLICT`, AND `DEEP-READ/ANALYSIS` steps (`read_source`, `find_in_source`, `run_python_code`, conclusions) whose nuanced theoretical/mechanistic reasoning helps final analysis — only fold older cold `DEEP-READ/ANALYSIS` steps when context is genuinely tight (>= 75% of limit).",
+            "   - When `ready_to_write` is `true`: if working memory already fits comfortably (< 78% of limit), choose `\"hold\"` so the agent writes the final report with full analytical detail intact! Choose `\"synthesis_flush\"` ONLY when context is tight and needs headroom for final synthesis (folding `DEAD-END` and `SEARCH/PREVIEW` steps first).",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.")
@@ -1062,12 +1123,43 @@ def parse_and_validate_organized_state(
         newly_compacted: list[int] = []
         guardrail = ""
 
+        est_cur = 1600 + len(prev_compacted) * 260 + sum(
+            p["est_tokens"] for s, p in p_by_step.items() if s not in prev_compacted
+        )
+        ample_headroom = context_limit_tokens > 0 and est_cur < int(context_limit_tokens * 0.70)
+        under_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.78)
+        analytical_steps = {s for s, p in p_by_step.items() if p.get("is_analytical")}
+        dead_steps = {s for s, p in p_by_step.items() if p.get("is_dead_end")}
+
         if decision == "synthesis_flush":
             if ready_to_write:
-                newly_compacted = sorted(eligible_raw)
-                if not newly_compacted:
-                    decision = "hold"
-                    guardrail = "nothing_to_flush"
+                if context_limit_tokens > 0 and not under_pressure:
+                    # Never wipe rich analytical raw steps right before writing when context fits comfortably.
+                    dead_eligible = sorted(eligible_raw & dead_steps)
+                    if len(dead_eligible) >= 2:
+                        decision = "compact"
+                        newly_compacted = dead_eligible
+                        guardrail = "synthesis_flush_dead_only"
+                    else:
+                        decision = "hold"
+                        newly_compacted = []
+                        guardrail = "synthesis_flush_ample_headroom"
+                else:
+                    # Under genuine pressure before synthesis: fold non-analytical steps first;
+                    # only fold older analytical steps if needed or explicitly proposed.
+                    non_analytical = sorted(eligible_raw - analytical_steps)
+                    if non_analytical:
+                        newly_compacted = non_analytical
+                        after_non_ana = est_cur - sum(
+                            max(0, p_by_step[s]["est_tokens"] - 240) for s in non_analytical
+                        )
+                        if context_limit_tokens > 0 and after_non_ana > int(context_limit_tokens * 0.78):
+                            newly_compacted = sorted(eligible_raw)
+                    else:
+                        newly_compacted = sorted(eligible_raw)
+                    if not newly_compacted:
+                        decision = "hold"
+                        guardrail = "nothing_to_flush"
             else:
                 # Anti-premature-stop downgraded ready_to_write: fall back to proposed IDs if any.
                 decision = "compact" if proposed_ids else "hold"
@@ -1075,14 +1167,17 @@ def parse_and_validate_organized_state(
 
         if decision == "compact":
             newly_compacted = list(proposed_ids)
-            est_cur = 1600 + len(prev_compacted) * 260 + sum(
-                p["est_tokens"] for s, p in p_by_step.items() if s not in prev_compacted
-            )
-            under_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.78)
+            if ample_headroom:
+                # Preserve DEEP-READ/ANALYSIS raw steps while ample headroom remains.
+                newly_compacted = [s for s in newly_compacted if s not in analytical_steps]
             net_savings = sum(max(0, p_by_step[s]["est_tokens"] - 240) for s in newly_compacted)
             if not newly_compacted:
                 decision = "hold"
-                guardrail = "no_eligible_steps"
+                guardrail = "ample_headroom_protect_analysis" if (ample_headroom and proposed_ids) else "no_eligible_steps"
+            elif ample_headroom and len(newly_compacted) < 3 and net_savings < 7500:
+                decision = "hold"
+                newly_compacted = []
+                guardrail = "headroom_batch_coalesce_hold"
             elif not under_pressure and len(newly_compacted) < 2 and net_savings < 4500:
                 # KV-cache anti-thrash coalescing: avoid mutating prefix for a single tiny step.
                 decision = "hold"
@@ -1102,6 +1197,7 @@ def parse_and_validate_organized_state(
                 "step": p["step"],
                 "est_tokens": p["est_tokens"],
                 "is_dead_end": p["is_dead_end"],
+                "is_analytical": p.get("is_analytical", False),
                 "last_reused_step": p["last_reused_step"],
                 "has_unresolved_contradiction": p["has_unresolved_contradiction"],
             }
