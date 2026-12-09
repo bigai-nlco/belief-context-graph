@@ -204,7 +204,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
                 {"item": "OVX series & correlation statistics", "status": "partial", "evidence_ids": [41],
                  "missing_detail": "Inspect S1 and compute summary stats"},
             ],
-            "verify_finding_ids": [40, 99999],
+            "verify_finding_ids": [40, 41, 99999],  # 41 is untainted high-confidence -> guardrail drops it!
             "backbone_finding_ids": [15, 41, 40],  # 40 already in verify_finding_ids -> deduplicated
             "focus": "Inspect S1 (/sources/S1.txt) for OVX series and reconcile [B20] vs [B15].",
             "resolved_conflict_ids": [],
@@ -222,7 +222,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     all_vis = {10, 15, 20, 40, 41, 42}
     org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
     assert "up to date through your latest turn" in org_fresh
-    assert "without unnecessary hedging" in org_fresh
+    assert "synthesize clear causal mechanisms" in org_fresh
     assert "### Deliverables & evidence strength" in org_fresh
     assert "### Verification & conflict radar" in org_fresh and "[R9]" in org_fresh and "taints [B40]" in org_fresh
     assert "Verify [B40] (low 0.48, tainted by [R9])" in org_fresh

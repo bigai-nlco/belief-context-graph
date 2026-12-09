@@ -1187,13 +1187,13 @@ def _render_organized_task_state(
         header = (
             "## Task state\n"
             f"Live BCG reasoning state ({freshness}). "
-            "Confidence tiers reflect propagated source authority and graph relations; use them to prioritize empirical verification and resolve conflicts, while providing comprehensive domain explanations and analytical synthesis without unnecessary hedging."
+            "Confidence tiers reflect propagated source authority and graph relations; rely on high-confidence findings to synthesize clear causal mechanisms, structural trends, and comparative conclusions, and cross-check only genuinely low-confidence or conflicted items."
         )
     else:
         header = (
             "## Task state\n"
             "Live BCG reasoning state. "
-            "Confidence tiers reflect propagated source authority and graph relations; use them to prioritize empirical verification and resolve conflicts, while providing comprehensive domain explanations and analytical synthesis without unnecessary hedging."
+            "Confidence tiers reflect propagated source authority and graph relations; rely on high-confidence findings to synthesize clear causal mechanisms, structural trends, and comparative conclusions, and cross-check only genuinely low-confidence or conflicted items."
         )
 
     resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
@@ -1283,7 +1283,11 @@ def _render_organized_task_state(
     verify_ids = [
         i for i in (organized.get("verify_finding_ids") or ())
         if type(i) is int and i in nodes
-    ][:4]
+        and not (
+            (epistemic.get(i) or {}).get("tier") == "high"
+            and not (epistemic.get(i) or {}).get("tainted_by_conflicts")
+        )
+    ][:3]
     for order_idx, vid in enumerate(verify_ids):
         sig = epistemic.get(vid) or {}
         meta_bits: list[str] = []
@@ -1295,8 +1299,6 @@ def _render_organized_task_state(
             meta_bits.append(f"tainted by {', '.join(f'[R{rid}]' for rid in sig['tainted_by_conflicts'][:2])}")
         elif sig.get("independent_sources", 0) == 0:
             meta_bits.append("uncorroborated")
-        elif sig.get("independent_sources", 0) == 1:
-            meta_bits.append("single-source")
         meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
         add(
             1,

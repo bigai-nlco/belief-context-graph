@@ -730,9 +730,9 @@ def build_organizer_prompt(
     )
 
     sections: list[str] = [
-        "You are the global Belief Context Graph (BCG) Reasoning Auditor for a long-horizon Deep Research agent.",
+        "You are the global Belief Context Graph (BCG) Reasoning & Synthesis Advisor for a long-horizon Deep Research agent.",
         "Unlike raw linear chat history, BCG gives you propagated confidence scores (`high >= 0.70`, `medium 0.50-0.69`, `low < 0.50`), source authority categories (`primary_official`, `scholarly_publisher`, `general_web`, `assistant`), independent external source counts (`indep_src`), and conflict-tainted downstream dependency chains (`TAINTED_BY:[Rn]`).",
-        "Use these graph-level epistemic signals to guide the main agent toward higher-quality empirical verification, deep reading, and synthesis choices — exposing single-source empirical figures, unverified policy/source claims, and conflict-tainted premises without suppressing thorough domain synthesis — and (when enabled) manage autonomous context compaction.",
+        "Use these graph-level signals for TWO balanced goals: (1) help the agent resolve genuine factual gaps, unread primary sources, low-confidence guesses, and active `[Rn]` contradictions; and (2) catalyze deep analytical synthesis by connecting high-confidence cross-step findings into explicit causal mechanisms, structural trends, and comparative insights — NEVER acting as an over-skeptical critic that discourages drawing reasoned domain conclusions.",
         "",
         "## ORIGINAL USER REQUEST (ROOT)",
         _bounded_root(original_task),
@@ -916,14 +916,14 @@ def build_organizer_prompt(
         "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
         "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
         "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite at most the 3 to 5 strongest `[Bn]` IDs per deliverable in `evidence_ids`.",
-        "   - Mark `\"strong\"` when core requested empirical/factual sub-dimensions are substantively supported by `high`-confidence (`primary_official`/`scholarly_publisher`) or independently corroborated (`indep_src >= 2`) findings without active contradictions. Once solidly supported, mark `\"strong\"` and do not nitpick wording or require external citations for standard textbook definitions, established domain mechanisms, or consensus conceptual frameworks.",
-        "   - Mark `\"partial\"` when key empirical statistics, dated/quantitative claims, primary regulatory/policy texts, concrete entity/URL references, or direct empirical comparisons rely only on single secondary/general-web or `low`-confidence claims (`indep_src <= 1`) or remain missing (`missing_detail` <= 110 chars specifying the exact empirical gap). Do NOT keep a deliverable `\"partial\"` or tell the agent to hedge/omit well-established textbook concepts, standard analytical explanations, or normative policy-design proposals explicitly requested by ROOT.",
+        "   - Mark `\"strong\"` when core requested empirical/factual sub-dimensions are substantively supported by `high`-confidence (`primary_official`/`scholarly_publisher`) or solid empirical findings without active contradictions. Once solidly supported, mark `\"strong\"` — do NOT hold a deliverable `\"partial\"` merely because exhaustive cross-study prevalence counts or every sub-period denominator are unavailable, and NEVER require external citations for standard textbook definitions, established domain mechanisms, or consensus conceptual frameworks.",
+        "   - Mark `\"partial\"` when concrete requested empirical data, primary policy/regulatory rules, specific named entities/URLs, or core analytical dimensions are still missing or backed only by `low`-confidence guesses (`missing_detail` <= 110 chars naming ONE concrete actionable search/read target or specific analytical comparison/mechanism to develop). NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\" — let the agent state clear analytical trends/mechanisms from available evidence while noting empirical scope cleanly.",
         "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflict to resolve).",
         "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 110 chars).",
         "   - Mark `\"blocked\"` ONLY when an external dataset/series has already been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible (`missing_detail` objectively states what is unavailable).",
-        "2. `verify_finding_ids`: array of 0 to 4 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS where an empirical statistic, dated/quantitative claim, specific source/policy attribution, or `TAINTED_BY` premise is fragile (`low` confidence, contradicted, or single-source secondary `indep_src <= 1`) and genuinely requires external cross-checking. Return `[]` if none; NEVER use verification slots on standard textbook definitions, established domain mechanisms, or normative design proposals requested by ROOT.",
-        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or well-grounded syntheses, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
-        "4. `focus`: single concise reasoning recommendation (<= 200 chars, same language as ROOT) leveraging BCG graph signals — e.g. settling a `TAINTED_BY` conflict chain, inspecting an unread primary `Sx` to upgrade a weak empirical deliverable, or cross-checking a fragile single-source figure. NEVER instruct the agent to omit or over-hedge established domain knowledge or requested analytical/policy designs, NEVER chase an unfindable raw table after multiple failed searches, and NEVER command the agent to stop searching early; when core empirical dimensions are `\"strong\"` and no fragile empirical claim remains, objectively note that core dimensions are well-supported.",
+        "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
+        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or key cross-step analytical insights, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
+        "4. `focus`: single concise constructive recommendation (<= 200 chars, same language as ROOT) leveraging BCG graph signals: during active research, point to the highest-value unread primary `Sx`, concrete missing empirical fact, or active `[Rn]` conflict; once core empirical evidence is rich, pivot `focus` to high-leverage analytical synthesis — explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons to articulate in the report. NEVER issue \"do not generalize / avoid concluding\" cautions, NEVER chase an unfindable raw table after multiple failed searches, and NEVER command the agent to stop searching early.",
         "5. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have now been settled by newer authoritative findings or superseded tentative guesses (return `[]` if none).",
     ])
     if memory_control:
@@ -1056,9 +1056,13 @@ def parse_and_validate_organized_state(
         seen_v: set[int] = set()
         for i in raw_verify:
             if type(i) is int and i in allowed_evidence and i not in seen_v:
+                fmeta = finding_by_id.get(i) or {}
+                # Guardrail: never raise verification alarms on untainted high-confidence findings.
+                if fmeta.get("tier") == "high" and not fmeta.get("tainted_by_conflicts"):
+                    continue
                 seen_v.add(i)
                 verify_finding_ids.append(i)
-                if len(verify_finding_ids) >= 4:
+                if len(verify_finding_ids) >= 3:
                     break
 
     raw_backbone = parsed.get("backbone_finding_ids")
