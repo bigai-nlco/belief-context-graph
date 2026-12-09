@@ -1745,6 +1745,7 @@ def extract_nodes(
         "nodes": out_nodes,
         "beliefs": out_beliefs,
         "decisions": out_decisions,
+        "phase_boundary": bool(parsed.get("phase_boundary") is True),
         "raw_output": raw,
         "skipped": False,
     }

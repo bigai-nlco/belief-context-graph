@@ -349,6 +349,7 @@ class StreamingBeliefBuilder:
         self._organizer_calls = 0
         self._organizer_client: Any = None
         self._client_context_state: dict[str, Any] | None = None
+        self._phase_boundary_steps: set[int] = set()
         # Results prepared by one batch extraction call and consumed later by
         # the normal per-turn pipeline. Keys are future flat turn indices;
         # values retain independent nodes/evidence for exactly one tool turn.
@@ -453,6 +454,7 @@ class StreamingBeliefBuilder:
             last_organized_node_id=self._last_organized_node_id,
             previous_organized=self.graph.task_state_organized,
             context_state=self._client_context_state,
+            phase_boundary_steps=self._phase_boundary_steps,
         )
         if not should_run:
             return False
@@ -1007,6 +1009,7 @@ class StreamingBeliefBuilder:
                 ],
                 "decisions": list(thinking_result.get("decisions", [])),
                 "relations": [],
+                "phase_boundary": bool(thinking_result.get("phase_boundary")),
                 "raw_output": thinking_result.get("raw_output"),
                 "skipped": bool(thinking_result.get("skipped", False)),
                 "extraction_method": "split_thinking_and_rule_tool_call",
@@ -1389,6 +1392,16 @@ class StreamingBeliefBuilder:
         report["skipped"] = node_res.get("skipped", False)
         if node_res.get("skip_reason"):
             report["skip_reason"] = node_res["skip_reason"]
+        if role == "assistant" and node_res.get("phase_boundary") is True:
+            assistant_step = sum(
+                1
+                for entry in self._trajectory
+                if normalize_role(entry.get("role", "")) == "assistant"
+                and (entry.get("content") or "").strip()
+            )
+            if assistant_step > 0:
+                self._phase_boundary_steps.add(assistant_step)
+                report["phase_boundary"] = True
 
         # Semantic nodes already carry stance and entities from the same graph
         # model response that extracted their text. Deterministic Tool Call nodes

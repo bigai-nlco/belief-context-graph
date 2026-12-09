@@ -599,7 +599,7 @@ _OUTPUT_FORMAT_EXCERPT_NODES = """\
       "entities": ["<specific entity>", "..."],
       "supporting_excerpts": ["<verbatim excerpt copied character-for-character from the content>"]
     }
-  ]
+  ]{PHASE_BOUNDARY_FIELD}
 }
 """
 
@@ -622,7 +622,7 @@ _OUTPUT_FORMAT_SENTENCES_NODES = """\
       "entities": ["<specific entity>", "..."],
       "supporting_sentence_indices": [3]
     }
-  ]
+  ]{PHASE_BOUNDARY_FIELD}
 }
 """
 
@@ -788,6 +788,7 @@ def build_node_extraction_prompt(
         if part
     )
     task_fields = ""
+    phase_boundary_field = ""
     if task_state_enabled and key in {"user", "assistant"}:
         from .task_state import extraction_guidance, shown_task_texts, shown_workflow
 
@@ -809,6 +810,13 @@ def build_node_extraction_prompt(
         else:
             root, open_gaps = shown_workflow(graph_nodes) if key == "assistant" else ("", set())
             parts.append(extraction_guidance(has_parents, grounded_assistant=bool(root)))
+            if key == "assistant":
+                parts.append(
+                    "Also set top-level \"phase_boundary\": true ONLY if this turn marks a clear phase transition "
+                    "(completed a deliverable/subtask, reached a substantive synthesis/conclusion, shifted to a "
+                    "distinct topic/source thread, or hit a dead end requiring a pivot); otherwise set false."
+                )
+                phase_boundary_field = ',\n  "phase_boundary": false'
             if root:
                 task_fields = _grounded_output_fields(parents=has_parents, gaps=bool(open_gaps))
             elif has_parents:
@@ -872,7 +880,7 @@ def build_node_extraction_prompt(
                      'Return [] inside nodes when empty. Do not label them; classification is separate. '
                      'IDs below are examples, never default IDs.\n{"nodes":[{"text":"<self-contained claim '
                      'or final answer>","entities":["..."],' + evidence + refs + '}]}\n')
-    prompt = "\n".join(parts).replace(_TASK_FIELDS, task_fields)
+    prompt = "\n".join(parts).replace(_TASK_FIELDS, task_fields).replace("{PHASE_BOUNDARY_FIELD}", phase_boundary_field)
     # Kept in the function signature for caller compatibility. Event metadata is
     # assigned deterministically when the graph node is created, not by the LLM.
     _ = current_date

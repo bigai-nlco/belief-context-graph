@@ -932,7 +932,13 @@ def render_task_state(
         if loose:
             add(0, 0, 0, [f"- Latest reported progress [B{max(loose)}]: {_display(nodes[max(loose)])}"], {max(loose)})
     if organized and organized.get("deliverables"):
-        deliv_lines = ["- Deliverable coverage (against original request):"]
+        org_step = organized.get("assistant_turns")
+        step_note = (
+            f"; assessed through Step {org_step} — reconcile with any newer steps above"
+            if type(org_step) is int and org_step > 0
+            else ""
+        )
+        deliv_lines = [f"- Deliverable coverage (against original request{step_note}):"]
         deliv_refs: set[int] = set()
         for entry in organized["deliverables"]:
             if not isinstance(entry, dict) or not entry.get("item"):

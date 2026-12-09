@@ -441,9 +441,9 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     res6 = await mem.prepare(h6)
     ev6 = mem.last_event
     assert ev6["compacted_step_nums"] == [2, 4, 5]
-    # Verify exact chronological in-place layout:
-    # Step 1 (raw assistant+tool) -> Step 2 (<belief_graph>) -> Step 3 (raw) -> Step 4 (<belief_graph>)
-    # -> Step 5 (<belief_graph>) -> <task_state> -> Step 6 (raw)
+    # Verify exact chronological in-place layout with live trailing <task_state>:
+    # Step 1 (raw) -> Step 2 (<belief_graph>) -> Step 3 (raw) -> Step 4 (<belief_graph>)
+    # -> Step 5 (<belief_graph>) -> Step 6 (raw) -> <task_state> (trailing live dashboard)
     markers = []
     for m in res6:
         c = str(m.get("content") or "")
@@ -462,11 +462,17 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         "RAW_A:call-2-0",
         "BG:Step 4",
         "BG:Step 5",
-        "TS",
         "RAW_A:call-5-0",
+        "TS",
     ]
+    assert ev6["task_state"]["placement"] == "trailing_live"
+    # Even before the first compaction (Phase 1 HOLD), organized <task_state> was injected live at the tail!
+    assert ev4["task_state"]["injected"] is True
+    assert ev4["task_state"]["placement"] == "trailing_live"
+    assert str(res4[-1].get("content") or "").startswith("<task_state>")
 
-    # Phase 3: Next turn TSG says HOLD -> EVERY message before new Step 7 is byte-for-byte identical (100% KV Cache!)
+    # Phase 3: Next turn TSG says HOLD -> ALL history before trailing <task_state> stays byte-for-byte
+    # identical (prefix KV cache preserved through Step 6), while trailing <task_state> refreshes live!
     mem.backend.memory_action = {
         "decision": "hold",
         "newly_compacted_step_ids": [],
@@ -475,7 +481,8 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     }
     h7 = [*h6, *step(6)]
     res7 = await mem.prepare(h7)
-    assert res7[: len(res6)] == res6
+    assert res7[: len(res6) - 1] == res6[:-1]
+    assert str(res7[-1].get("content") or "").startswith("<task_state>")
 
     # Phase 4: Next batch compacts Step 6 -> Early untouched prefix BEFORE Step 6 (Step 1..Step 5) stays byte-identical!
     mem.backend.memory_action = {
@@ -486,8 +493,12 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     }
     h8 = [*h7, *step(7)]
     res8 = await mem.prepare(h8)
-    ts_idx_in_res7 = next(i for i, m in enumerate(res7) if str(m.get("content", "")).startswith("<task_state>"))
-    assert res8[:ts_idx_in_res7] == res7[:ts_idx_in_res7]
+    step6_idx_in_res7 = next(
+        i for i, m in enumerate(res7)
+        if m.get("role") == "assistant" and m.get("tool_calls", [{}])[0].get("id") == "call-5-0"
+    )
+    assert res8[:step6_idx_in_res7] == res7[:step6_idx_in_res7]
+    assert str(res8[-1].get("content") or "").startswith("<task_state>")
 
     # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
     mem_reloaded = BCGMemory(mem.settings, tmp_path, "scope-semantic_targeted", backend=mem.backend, render_style="v1")

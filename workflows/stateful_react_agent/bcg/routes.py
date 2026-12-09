@@ -574,11 +574,18 @@ def project_semantic_targeted(
     """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with immutable blocks.
 
     Untouched hot steps remain verbatim at their original chronological indices so early
-    raw turns stay KV-cached even across compaction batches. ``<task_state>`` is frozen
-    by ``(tuple(evicted_step_nums), omit_through)`` and placed after the last compacted step.
+    raw turns stay KV-cached across batches. ``<task_state>`` is decoupled from compaction:
+    whenever task-state guidance is available (even before the first compaction or on ``hold``
+    turns), it is freshly rendered and appended as a transient trailing message right before
+    the agent's next decision so the entire preceding history prefix stays KV-cacheable.
     """
+    _ = cached_task_msg  # Kept in signature for caller compatibility; live trailing TSG is never stale-frozen.
     step_nums = list(plan.evicted_step_nums or range(1, plan.evicted_steps + 1))
-    if not step_nums:
+    evicted_set = set(step_nums)
+    ts_raw = snapshot.get("task_state") if isinstance(snapshot, dict) else None
+    has_organized_ts = isinstance(ts_raw, dict) and isinstance(ts_raw.get("organized"), dict)
+
+    if not step_nums and not has_organized_ts:
         return list(plan.retained), {
             "context_mode": "bcg_compaction",
             "compaction_route": "semantic_targeted",
@@ -590,7 +597,7 @@ def project_semantic_targeted(
             "graph_chars": 0,
             "compacted_messages": [],
             "task_state_message": None,
-            "task_state": {"available": True, "injected": False, "scope": "full_graph", "chars": 0},
+            "task_state": {"available": isinstance(ts_raw, dict), "injected": False, "scope": "full_graph", "chars": 0},
             **({"memory_decision": decision_meta} if decision_meta else {}),
         }
 
@@ -611,7 +618,6 @@ def project_semantic_targeted(
     replacements: dict[int, Message] = {}
     visible_nodes: list[int] = []
     visible_rels: list[int] = []
-    evicted_set = set(step_nums)
 
     for idx, step_num in enumerate(step_nums):
         if step_num <= omit_through:
@@ -640,42 +646,31 @@ def project_semantic_targeted(
         visible_nodes.extend(cached["node_ids"])
         visible_rels.extend(cached["relation_ids"])
 
-    cache_key = (tuple(step_nums), omit_through)
-    if (
-        cached_task_msg is not None
-        and cached_task_msg.get("cache_key") == cache_key
-        and cached_task_msg.get("message") is not None
-    ):
-        task_msg = cached_task_msg["message"]
-        task_text = task_msg["content"]
-        task_nodes = cached_task_msg.get("nodes", [])
-        task_edges = cached_task_msg.get("edges", [])
-        task_ids = cached_task_msg.get("task_ids", [])
-    else:
-        # Selective dedup: skip role=="tool" findings already shown in compacted blocks OR
-        # still verbatim in uncompacted raw hot steps; always preserve assistant syntheses.
-        visible_tool_nodes = {
-            nid for nid in visible_nodes if nodes.get(nid, {}).get("role") == "tool"
-        }
-        for snum, s_nids in grouped.items():
-            if snum not in evicted_set:
-                for nid in s_nids:
-                    if nodes.get(nid, {}).get("role") == "tool":
-                        visible_tool_nodes.add(nid)
-        task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
-            snapshot, task_state_budget, already_visible_node_ids=visible_tool_nodes,
-        )
-        task_msg = {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
-        if cached_task_msg is not None:
-            cached_task_msg.update(
-                cache_key=cache_key,
-                message=task_msg,
-                nodes=task_nodes,
-                edges=task_edges,
-                task_ids=task_ids,
-            )
+    # Selective dedup: skip role=="tool" findings already shown in compacted blocks OR
+    # still verbatim in uncompacted raw steps; always preserve assistant syntheses & sources.
+    visible_tool_nodes = {
+        nid for nid in visible_nodes if nodes.get(nid, {}).get("role") == "tool"
+    }
+    for snum, s_nids in grouped.items():
+        if snum not in evicted_set:
+            for nid in s_nids:
+                if nodes.get(nid, {}).get("role") == "tool":
+                    visible_tool_nodes.add(nid)
+    task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
+        snapshot, task_state_budget, already_visible_node_ids=visible_tool_nodes,
+    )
+    task_msg: Message | None = (
+        {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
+    )
 
-    result = _assemble_with_prefix_and_tail(messages, plan, replacements, task_msg, place_state_after_graph=True)
+    result = (
+        _assemble_with_prefix_and_tail(messages, plan, replacements, None, place_state_after_graph=False)
+        if step_nums
+        else list(plan.retained)
+    )
+    if task_msg is not None:
+        result.append(task_msg)
+
     return result, {
         "context_mode": "bcg_compaction",
         "compaction_route": "semantic_targeted",
@@ -691,7 +686,7 @@ def project_semantic_targeted(
             "available": True,
             "injected": task_msg is not None,
             "scope": "full_graph",
-            "placement": "after_graph_before_raw",
+            "placement": "trailing_live",
             "task_ids": task_ids,
             "source_node_ids": task_nodes,
             "relation_ids": task_edges,

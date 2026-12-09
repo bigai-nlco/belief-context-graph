@@ -163,7 +163,7 @@ def test_render_task_state_applies_organizer_pruning_and_incremental_overlay() -
     snap["task_state"]["organized"] = organized
 
     org_text, org_ids, _, _ = render_task_state(snap, None)
-    assert "Deliverable coverage (against original request):" in org_text
+    assert "Deliverable coverage (against original request; assessed through Step 4" in org_text
     assert "[covered] VIX &amp; GVZ definitions and daily series [B15, B20]" in org_text
     assert "Priority focus: Obtain OVX series and compute full/COVID statistics next." in org_text
     assert "Strategy note: DataHub CSV failed [B30]; fetch OVX from CBOE directly." in org_text
@@ -484,12 +484,17 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     )
     assert ok0 is True and r0 == "initial_event"
 
-    # Topic shift fires after >= 2 steps since last organize (Step 6 switched DomainX -> DomainY)
-    ok_shift, r_shift = should_organize_task_state(
+    # Phase boundary from Graph LLM wakes organizer after >= 2 steps since last organize
+    ok_no, r_no = should_organize_task_state(
         cfg, assistant_turns=6, last_organized_assistant_turn=4,
-        candidates=candidates, last_organized_node_id=8,
+        candidates=candidates, last_organized_node_id=8, phase_boundary_steps={3, 4},
     )
-    assert ok_shift is True and r_shift == "topic_shift_event"
+    assert ok_no is False and r_no == "no_bcg_event"
+    ok_pb, r_pb = should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=4,
+        candidates=candidates, last_organized_node_id=8, phase_boundary_steps={6},
+    )
+    assert ok_pb is True and r_pb == "phase_boundary_event"
 
     # Prompt includes Working Memory Catalog and instruction 7
     from bcg.construct.unified.task_state_organizer import build_organizer_prompt
@@ -642,7 +647,24 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert org_legacy["memory_action"]["compacted_step_ids"] == []
 
 
-def test_topic_shift_eliminates_tool_name_same_source_and_token_variant_false_positives() -> None:
+def test_graph_llm_phase_boundary_prompt_and_minimal_wakeup_contract() -> None:
+    from bcg.construct.unified.prompts import build_node_extraction_prompt
+
+    asst_prompt = build_node_extraction_prompt(
+        "assistant",
+        mode="sentences",
+        sentences_block="[0] Finished verifying domain X and shifting to domain Y.",
+        task_state_enabled=True,
+    )
+    assert asst_prompt is not None and '"phase_boundary": false' in asst_prompt
+    user_prompt = build_node_extraction_prompt(
+        "user",
+        mode="sentences",
+        sentences_block="[0] Analyze X and Y.",
+        task_state_enabled=True,
+    )
+    assert user_prompt is not None and "phase_boundary" not in user_prompt
+
     cfg = normalize_organizer_config({
         "enabled": True,
         "min_turns": 3,
@@ -650,58 +672,36 @@ def test_topic_shift_eliminates_tool_name_same_source_and_token_variant_false_po
         "memory_control": True,
         "context_limit_tokens": 53248,
     })
-
-    def _base_cands(profiles: list[dict[str, Any]]) -> dict[str, Any]:
-        return {
-            "max_node_id": 20,
-            "candidate_findings": [{"id": 10, "turn": 4, "role": "evidence", "text": "x"}],
-            "candidate_gaps": [],
-            "step_profiles": profiles,
-        }
-
-    # Case 1: Tool-name-only entities ("find_in_source", "web_fetch") must NOT trigger topic_shift_event
-    ok1, r1 = should_organize_task_state(
+    cands = {
+        "max_node_id": 20,
+        "candidate_findings": [{"id": 10, "turn": 4, "role": "evidence", "text": "x"}],
+        "candidate_gaps": [],
+        "step_profiles": [
+            {"step": 3, "est_tokens": 1000, "entities": ["alpha"], "task_ids": [], "created_sources": [], "reused_sources": []},
+            {"step": 4, "est_tokens": 1000, "entities": ["beta"], "task_ids": [], "created_sources": [], "reused_sources": []},
+            {"step": 5, "est_tokens": 1000, "entities": ["gamma"], "task_ids": [], "created_sources": [], "reused_sources": []},
+        ],
+    }
+    # Without phase_boundary, pressure, or heartbeat, no noisy heuristic triggers fire.
+    assert should_organize_task_state(
         cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=10,
-        candidates=_base_cands([
-            {"step": 3, "est_tokens": 1000, "entities": ["climate bonds initiative"], "task_ids": [], "created_sources": ["S1"], "reused_sources": []},
-            {"step": 4, "est_tokens": 1000, "entities": ["green bond assurance"], "task_ids": [], "created_sources": [], "reused_sources": ["S1"]},
-            {"step": 5, "est_tokens": 1000, "entities": ["find_in_source"], "task_ids": [], "created_sources": [], "reused_sources": []},
-        ]),
-    )
-    assert ok1 is False and r1 == "no_bcg_event"
-
-    # Case 2: Token-level overlap ("land transfer revenues" vs "land-related extrabudgetary revenue sources") is same topic
-    ok2, r2 = should_organize_task_state(
+        candidates=cands, phase_boundary_steps=set(),
+    ) == (False, "no_bcg_event")
+    # Model-emitted phase_boundary wakes organizer cleanly.
+    assert should_organize_task_state(
         cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=10,
-        candidates=_base_cands([
-            {"step": 3, "est_tokens": 1000, "entities": ["land-related extrabudgetary revenue sources"], "task_ids": [], "created_sources": [], "reused_sources": []},
-            {"step": 4, "est_tokens": 1000, "entities": ["subnational governments"], "task_ids": [], "created_sources": [], "reused_sources": []},
-            {"step": 5, "est_tokens": 1000, "entities": ["land transfer revenues"], "task_ids": [], "created_sources": [], "reused_sources": []},
-        ]),
-    )
-    assert ok2 is False and r2 == "no_bcg_event"
-
-    # Case 3: Drilling deeper into the exact same cached source S4 is NOT a topic shift even if entity wording differs
-    ok3, r3 = should_organize_task_state(
-        cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=10,
-        candidates=_base_cands([
-            {"step": 3, "est_tokens": 1000, "entities": ["alpha methodology"], "task_ids": [], "created_sources": ["S4"], "reused_sources": []},
-            {"step": 4, "est_tokens": 1000, "entities": ["beta overview"], "task_ids": [], "created_sources": [], "reused_sources": ["S4"]},
-            {"step": 5, "est_tokens": 1000, "entities": ["gamma appendix"], "task_ids": [], "created_sources": [], "reused_sources": ["S4"]},
-        ]),
-    )
-    assert ok3 is False and r3 == "no_bcg_event"
-
-    # Case 4: Genuine topic shift (disjoint domain tokens, tasks, and sources) STILL fires topic_shift_event!
-    ok4, r4 = should_organize_task_state(
-        cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=10,
-        candidates=_base_cands([
-            {"step": 3, "est_tokens": 1000, "entities": ["estonia bürokratt chatbot"], "task_ids": [], "created_sources": ["S2"], "reused_sources": []},
-            {"step": 4, "est_tokens": 1000, "entities": ["estonia digital government"], "task_ids": [], "created_sources": [], "reused_sources": ["S2"]},
-            {"step": 5, "est_tokens": 1000, "entities": ["white house executive order 14110"], "task_ids": [], "created_sources": ["S7"], "reused_sources": []},
-        ]),
-    )
-    assert ok4 is True and r4 == "topic_shift_event"
+        candidates=cands, phase_boundary_steps={5},
+    ) == (True, "phase_boundary_event")
+    # Cooldown prevents back-to-back wakeups even if phase_boundary is set on consecutive steps.
+    assert should_organize_task_state(
+        cfg, assistant_turns=4, last_organized_assistant_turn=3, last_organized_node_id=10,
+        candidates=cands, phase_boundary_steps={4},
+    ) == (False, "event_cooldown")
+    # Heartbeat fallback still wakes after 6 steps.
+    assert should_organize_task_state(
+        cfg, assistant_turns=9, last_organized_assistant_turn=3, last_organized_node_id=10,
+        candidates=cands, phase_boundary_steps=set(),
+    ) == (True, "heartbeat_event")
 
 
 def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_path, monkeypatch) -> None:
@@ -738,7 +738,7 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
                     },
                 }]
             })
-        return json.dumps({"beliefs": []})
+        return json.dumps({"beliefs": [], "phase_boundary": True})
 
     monkeypatch.setattr(extract.llm, "call_model", fake_call_model)
     monkeypatch.setattr(stream, "extract_layered_relations", lambda *a, **kw: {"relations": []})
@@ -802,3 +802,4 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
     assert sess._builder is not None
     assert sess._builder._client_context_state["headroom_steps"] == 10.9
     assert sess._builder._client_context_state["current_tokens"] == 18500
+    assert 2 in sess._builder._phase_boundary_steps

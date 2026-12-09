@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from collections.abc import Collection
 from typing import Any
 
 from . import llm
@@ -64,32 +65,11 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _BREF_RE = re.compile(r"\[B(\d+)\]")
 _REUSE_NOTE_RE = re.compile(r"^\[(?:reuses_source|same_source):(S\d{1,3})\]", re.I)
-_INTERNAL_ID_ENT_RE = re.compile(r"^(?:s\d{1,3}|b\d{1,4}|t\d{1,4}|step\s*\d+)$", re.I)
-_ENT_TOKEN_RE = re.compile(r"[a-z0-9]{3,}|[\u4e00-\u9fff]{2,}", re.I)
-_TOOL_ENTITY_STOP = frozenset({
-    "web_search", "web_fetch", "read_source", "find_in_source", "run_python_code",
-    "bcg_recover", "bash", "grep_search", "glob_search", "download_file", "recover_result",
-    "tool", "search", "fetch", "source", "sources", "python", "code", "script",
-})
 # Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
 _CONCRETE_LEAD_RE = re.compile(
     r"https?://|\bS\d{1,3}(?:\.txt)?\b|\.(?:csv|xlsx?|tsv|zip|parquet)\b|fredgraph|raw\.githubusercontent",
     re.I,
 )
-
-
-def _domain_entity_tokens(entities: list[str]) -> list[str]:
-    """Tokenize cleaned domain entities so phrase variants share topic tokens."""
-    toks: set[str] = set()
-    for ent in entities:
-        el = ent.strip().lower()
-        if not el or el in _TOOL_ENTITY_STOP or _INTERNAL_ID_ENT_RE.match(el):
-            continue
-        for w in _ENT_TOKEN_RE.findall(el):
-            wl = w.lower()
-            if wl not in _TOOL_ENTITY_STOP and not _INTERNAL_ID_ENT_RE.match(wl):
-                toks.add(wl)
-    return sorted(toks)
 
 
 def normalize_organizer_config(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -309,12 +289,7 @@ def _collect_step_profiles(
             for ent in n.get("entities") or ():
                 if isinstance(ent, str):
                     ek = ent.strip().lower()
-                    if (
-                        len(ek) >= 3
-                        and ek not in seen_ent
-                        and ek not in _TOOL_ENTITY_STOP
-                        and not _INTERNAL_ID_ENT_RE.match(ek)
-                    ):
+                    if len(ek) >= 3 and ek not in seen_ent:
                         seen_ent.add(ek)
                         step_entities.append(ek)
                         if len(step_entities) >= 8:
@@ -324,7 +299,6 @@ def _collect_step_profiles(
         is_dead_end = bool(tool_counts) and not fact_ids and (
             (tool_result_nodes > 0 and bad_tool_results == tool_result_nodes) or tool_result_nodes == 0
         )
-        cleaned_entities = step_entities[:8]
         profiles.append({
             "step": s,
             "turn_ids": list(step_turn_ids[s]),
@@ -337,8 +311,7 @@ def _collect_step_profiles(
             "last_reused_step": reused_list[-1] if reused_list else s,
             "is_dead_end": is_dead_end,
             "has_unresolved_contradiction": s in contradiction_steps,
-            "entities": cleaned_entities,
-            "entity_tokens": _domain_entity_tokens(cleaned_entities),
+            "entities": step_entities[:8],
             "task_ids": sorted(step_tasks),
             "max_node_id": max_nid,
             "has_conclusion": has_conclusion,
@@ -679,8 +652,9 @@ def should_organize_task_state(
     last_organized_node_id: int,
     previous_organized: dict[str, Any] | None = None,
     context_state: dict[str, Any] | None = None,
+    phase_boundary_steps: Collection[int] = (),
 ) -> tuple[bool, str]:
-    """Decide whether to wake TSG Organizer (periodic cadence or BCG event-driven)."""
+    """Decide whether to wake TSG Organizer (periodic cadence or model-guided phase boundary)."""
     if not cfg.get("enabled"):
         return False, "disabled"
     min_turns = int(cfg.get("min_turns", 4))
@@ -699,9 +673,14 @@ def should_organize_task_state(
             return True, "interval"
         return False, "cooldown"
 
-    # Event-driven wakeup guided purely by deterministic BCG signals.
+    # Model-guided event wakeup: initial setup, low headroom pressure,
+    # Graph-LLM phase_boundary flag, or periodic heartbeat fallback.
     if last_organized_assistant_turn <= 0:
         return True, "initial_event"
+
+    steps_since = assistant_turns - last_organized_assistant_turn
+    if steps_since < 2:
+        return False, "event_cooldown"
 
     profiles = candidates.get("step_profiles") or []
     ctx_limit = int(cfg.get("context_limit_tokens") or 0)
@@ -711,66 +690,16 @@ def should_organize_task_state(
         context_limit_tokens=ctx_limit,
         context_state=context_state,
     )
-    raw_steps = wm["raw_steps"]
-    latest_step = wm["latest_step"] or assistant_turns
-    steps_since = assistant_turns - last_organized_assistant_turn
-
     eff_limit = wm["limit_tokens"]
     headroom_steps = wm["headroom_steps"]
-    if eff_limit > 0 and steps_since >= 2 and (
+    if eff_limit > 0 and (
         (headroom_steps is not None and headroom_steps <= 3.0)
         or wm["current_tokens"] >= int(eff_limit * 0.85)
     ):
         return True, "pressure_event"
-    if steps_since < 2:
-        return False, "event_cooldown"
 
-    new_steps = [p for p in profiles if p["step"] > last_organized_assistant_turn]
-    if any(p.get("has_closure") for p in new_steps):
-        return True, "closure_event"
-
-    # Topic / focus shift: latest step shares NO domain entity tokens, NO task anchors,
-    # and NO cached source handles (Sx) with the prior 2 raw steps.
-    if len(raw_steps) >= 3:
-        cur = raw_steps[-1]
-        prev_two = raw_steps[-3:-1]
-        cur_toks = set(cur.get("entity_tokens") or _domain_entity_tokens(cur.get("entities") or []))
-        prev_toks = {
-            tok
-            for p in prev_two
-            for tok in (p.get("entity_tokens") or _domain_entity_tokens(p.get("entities") or []))
-        }
-        cur_tasks = set(cur.get("task_ids") or ())
-        prev_tasks = {t for p in prev_two for t in (p.get("task_ids") or ())}
-        cur_srcs = set(cur.get("created_sources") or ()) | set(cur.get("reused_sources") or ())
-        prev_srcs = {
-            sid
-            for p in prev_two
-            for sid in (*(p.get("created_sources") or ()), *(p.get("reused_sources") or ()))
-        }
-        if (
-            cur_toks
-            and prev_toks
-            and not (cur_toks & prev_toks)
-            and not (cur_tasks & prev_tasks)
-            and not (cur_srcs & prev_srcs)
-        ):
-            return True, "topic_shift_event"
-
-    uncompacted_dead = [p for p in raw_steps if p["step"] < latest_step and p.get("is_dead_end")]
-    if len(uncompacted_dead) >= 2 and any(p["step"] > last_organized_assistant_turn for p in uncompacted_dead):
-        return True, "dead_end_event"
-
-    if any(p.get("has_conclusion") for p in new_steps) and (steps_since >= 3 or len(raw_steps) >= 5):
-        return True, "conclusion_event"
-
-    cold_raw = [
-        p for p in raw_steps
-        if p["step"] < latest_step and int(p.get("last_reused_step", p["step"])) < max(1, latest_step - 1)
-    ]
-    cold_tokens = sum(p["est_tokens"] for p in cold_raw)
-    if len(cold_raw) >= 2 and cold_tokens >= 10_000 and steps_since >= 3:
-        return True, "cold_mass_event"
+    if any(type(s) is int and s > last_organized_assistant_turn for s in phase_boundary_steps):
+        return True, "phase_boundary_event"
 
     if steps_since >= 6:
         return True, "heartbeat_event"
@@ -986,12 +915,12 @@ def build_organizer_prompt(
     if memory_control:
         sections.extend([
             "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
-            "   Autonomously decide whether to leave the live raw transcript untouched (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
-            "   Weigh the BCG step signals together with `estimated headroom` and prefix-cache cost:",
-            "   - Prefix-cache & detail trade-off: folding an earlier step invalidates KV-cache prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces verbatim tables/quotes with concise belief nodes (cached `/sources/Sx.txt` files remain readable via `find_in_source`/`read_source`). Fewer, larger consolidations preserve far better cache efficiency and analytical depth than frequent piecemeal folds.",
-            "   - Prefer `\"hold\"` (`compact_step_ids: []`) when `estimated headroom` is still comfortable AND folding a small cold prefix would force a much larger active `downstream_raw` span to re-prefill, or while the active investigation thread is still mid-flight. Choosing `\"hold\"` still updates `<task_state>` on the server without disrupting the agent's cached context.",
-            "   - Choose `\"compact\"` when `estimated headroom` is tightening OR a substantial volume of settled/dead-end steps has accumulated at a natural research boundary (completed deliverable, topic shift, or failed branch). When compacting, consolidate ALL currently cold, settled, and `DEAD-END` steps in a single sweep so subsequent turns can run undisturbed for several steps.",
-            "   - Always KEEP RAW (exclude from `compact_step_ids`): the latest step, `HOT` steps referenced by recent turns, `CONFLICT` steps with unresolved contradictions, and raw steps whose exact tables/figures are actively needed for `partial` or `missing` deliverables.",
+            "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
+            "   Weigh `estimated headroom`, BCG step heat, and prefix-cache cost:",
+            "   - Raw fidelity & prefix-cache principle: verbatim history preserves maximum recall and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces full prose/tables with concise belief nodes (cached `/sources/Sx.txt` files stay readable via `find_in_source`/`read_source`).",
+            "   - Prefer `\"hold\"` (`compact_step_ids: []`) whenever `estimated headroom` is still comfortable (plenty of steps left before the window limit) — even if several cold or settled steps exist, keeping raw history avoids unnecessary detail loss and cache resets. Choosing `\"hold\"` still refreshes the live `<task_state>` delivered to the agent immediately.",
+            "   - Choose `\"compact\"` when `estimated headroom` is genuinely tightening and space must be reclaimed for upcoming turns (especially at a phase boundary). Once you decide to compact, consolidate ALL currently cold, settled, and `DEAD-END` steps together in a single sweep so subsequent turns can run undisturbed with high prefix-cache reuse.",
+            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions. Normally keep `HOT` steps and raw tables actively needed for `partial`/`missing` deliverables; however, if `estimated headroom` is nearly exhausted and cold steps alone cannot free enough budget, fold the earliest `HOT` steps first (their cached `/sources/Sx.txt` handles remain accessible) rather than letting the window overflow.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.")

@@ -591,6 +591,7 @@ class BCGMemory:
         self._targeted_decision_meta: dict[str, Any] = {}
         self._last_prompt_tokens = 0
         self._last_estimated_tokens = 0
+        self._last_task_state_tokens = 0
         self._token_calibration_offset = 0
         self._last_compaction_step = 0
         self._load()
@@ -711,6 +712,7 @@ class BCGMemory:
         self._cached_subgraph = {}
         self._last_prompt_tokens = 0
         self._last_estimated_tokens = 0
+        self._last_task_state_tokens = 0
         self._token_calibration_offset = 0
         self._last_compaction_step = 0
 
@@ -739,8 +741,7 @@ class BCGMemory:
         for s in compacted:
             blk = self._frozen_blocks.get(s)
             archived_toks += (len(blk["content"]) // 4 + 12) if blk else 220
-        ts_msg = self._cached_watermark_ts.get("message") if isinstance(self._cached_watermark_ts, dict) else None
-        ts_toks = _tokens_of([ts_msg]) if isinstance(ts_msg, dict) else (1600 if compacted else 0)
+        ts_toks = self._last_task_state_tokens if self._last_task_state_tokens > 0 else (1200 if compacted else 0)
         overhead = self._token_calibration_offset if self._last_prompt_tokens > 0 else 2200
         current_tokens = retained_toks + archived_toks + ts_toks + overhead
 
@@ -1172,6 +1173,8 @@ class BCGMemory:
                 from .routes import _tokens_of
 
                 self._last_estimated_tokens = _tokens_of(result)
+                ts_msg = event.get("task_state_message")
+                self._last_task_state_tokens = _tokens_of([ts_msg]) if isinstance(ts_msg, dict) else 0
             event["graph_usage_cumulative"] = self.snapshot.get("token_usage", {})
             event["duration_ms"] = round((time.monotonic() - started) * 1_000)
             self.last_event = self._cached_event = event
