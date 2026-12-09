@@ -13,6 +13,7 @@ from collections import Counter, deque
 from collections.abc import Collection, Sequence
 from html import escape
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 ANCHOR_ROLES = frozenset({"task"})
 TASK_ROLES = ANCHOR_ROLES | {"plan", "evidence", "progress", "conclusion", "other"}
@@ -632,6 +633,15 @@ _PROCESS_META_RE = re.compile(
     r"|^(?:from search results|search results include|finding mentions of)\b",
     re.I,
 )
+# Self-referential chatter about the graph/memory overlay itself (not domain facts).
+_SELF_META_CHATTER_RE = re.compile(
+    r"\b(?:earlier|previous|prior)\s+graph\b"
+    r"|\b(?:task_state|belief_graph)\b"
+    r"|\b(?:direct\s+IDs?|node\s+IDs?|belief\s+IDs?)\b"
+    r"|\b(?:source\s+evidence|evidence|beliefs?)\s+B\d+\b"
+    r"|\btool\s+budgets?\b",
+    re.I,
+)
 _TOOL_BLOCKED_RE = re.compile(r"\[BLOCKED\]|source is unavailable|blocked for this task|unavailable for this task", re.I)
 _TOOL_FAILED_RE = re.compile(r"fetch unavailable|failed to fetch|\bHTTP [45]\d\d\b|timed out", re.I)
 
@@ -732,9 +742,29 @@ def _distinct(
 _DISTILLED_TOOL_METHODS = frozenset({"compact_llm_body_result", "compact_llm_tool_result"})
 
 
+_ORGANIZED_SECTIONS = (
+    "### Deliverables",
+    "### Unresolved conflicts",
+    "### Earlier key findings (omitted from visible history)",
+    "### Cached sources (query with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
+    "### Recent blocked / failed attempts (do not repeat as-is)",
+)
+
+
+def is_meta_graph_chatter(text: str) -> bool:
+    """True for self-referential chatter about graph overlays, belief IDs, or tool budgets."""
+    return bool(_SELF_META_CHATTER_RE.search(text or ""))
+
+
 def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
     """Keep conclusion-grade or multi-fact/quantitative syntheses, not scratchpad chatter."""
-    if _PROCESS_META_RE.search(text) or _PROCESS_META_RE.search(str(node.get("belief") or "")):
+    raw_belief = str(node.get("belief") or "")
+    if (
+        _PROCESS_META_RE.search(text)
+        or _PROCESS_META_RE.search(raw_belief)
+        or is_meta_graph_chatter(text)
+        or is_meta_graph_chatter(raw_belief)
+    ):
         return False
     if node["task_role"] == "conclusion":
         return True
@@ -798,20 +828,393 @@ def _call_target(text: str) -> str:
     return quoted[1] if quoted else ""
 
 
+def format_cached_source_label(title: str, url: str) -> str:
+    """Compact human-readable source label: strips noisy query parameters while preserving host/filename."""
+    clean_title = " ".join((title or "").split()).strip()
+    clean_url = (url or "").strip()
+    host = ""
+    tail = ""
+    if clean_url:
+        try:
+            parsed = urlsplit(clean_url)
+            host = (parsed.hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            path_segs = [unquote(seg) for seg in parsed.path.split("/") if seg]
+            if path_segs:
+                tail = "/".join(path_segs[-2:]) if len(path_segs[-1]) < 12 and len(path_segs) >= 2 else path_segs[-1]
+        except ValueError:
+            host = ""
+            tail = ""
+    if clean_title and clean_title != clean_url:
+        short_title = clean_title[:70].rstrip()
+        return f"{short_title} ({host})" if host else short_title
+    if host and tail:
+        short_tail = tail if len(tail) <= 72 else tail[:69].rstrip() + "..."
+        return f"{host} — {short_tail}"
+    if host:
+        return host
+    return clean_url[:90]
+
+
+def collect_cached_sources(
+    nodes: dict[int, dict[str, Any]],
+    *,
+    min_lines: int = 10,
+    max_items: int = 20,
+) -> list[dict[str, Any]]:
+    """Collect deduplicated cached sources, filtering uninspected stub/challenge pages."""
+    cached_sources: dict[str, dict[str, Any]] = {}
+    for nid, n in sorted(nodes.items()):
+        sc = n.get("source_cache")
+        if not isinstance(sc, dict):
+            continue
+        sid = str(sc.get("source_id") or "").strip()
+        if not sid:
+            continue
+        entry = cached_sources.setdefault(
+            sid,
+            {
+                "source_id": sid,
+                "url": "",
+                "title": "",
+                "python_path": "",
+                "total_lines": None,
+                "inspected": False,
+                "preview_truncated": False,
+                "first_nid": nid,
+            },
+        )
+        if sc.get("url") and not entry["url"]:
+            entry["url"] = str(sc["url"])
+        if sc.get("title") and not entry["title"]:
+            entry["title"] = str(sc["title"])
+        if sc.get("python_path") and not entry["python_path"]:
+            entry["python_path"] = str(sc["python_path"])
+        if isinstance(sc.get("total_lines"), int) and entry["total_lines"] is None:
+            entry["total_lines"] = sc["total_lines"]
+        tname = str(sc.get("tool_name") or n.get("tool_name") or "")
+        if tname in {"read_source", "find_in_source"}:
+            entry["inspected"] = True
+        if sc.get("preview_truncated"):
+            entry["preview_truncated"] = True
+
+    def _sid_key(sid: str) -> tuple[int, str]:
+        m = re.match(r"^[A-Za-z]+(\d+)$", sid)
+        return (int(m.group(1)) if m else 10**9, sid)
+
+    out: list[dict[str, Any]] = []
+    for sid in sorted(cached_sources, key=_sid_key):
+        entry = cached_sources[sid]
+        lines_n = entry["total_lines"]
+        if isinstance(lines_n, int) and lines_n < min_lines and not entry["inspected"]:
+            continue
+        entry["label"] = format_cached_source_label(entry["title"], entry["url"])
+        out.append(entry)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def collect_substantive_conflicts(
+    nodes: dict[int, dict[str, Any]],
+    edges: dict[int, dict[str, Any]],
+    *,
+    resolved_conflict_ids: Collection[int] = (),
+) -> list[dict[str, Any]]:
+    """Return unresolved factual contradictions between substantive evidence/conclusion nodes."""
+    resolved = {i for i in resolved_conflict_ids if type(i) is int}
+    out: list[dict[str, Any]] = []
+    for rid, e in sorted(edges.items()):
+        if rid in resolved or e.get("type") != "contradicts":
+            continue
+        a, b = e.get("from_id"), e.get("to_id")
+        if a not in nodes or b not in nodes:
+            continue
+        na, nb = nodes[a], nodes[b]
+        if na.get("task_role") not in {"evidence", "conclusion"} or nb.get("task_role") not in {"evidence", "conclusion"}:
+            continue
+        if any(
+            _PROCESS_META_RE.search(str(end.get("belief") or ""))
+            or is_meta_graph_chatter(str(end.get("belief") or ""))
+            or _ATTEMPT_FAILURE_RE.search(str(end.get("belief") or ""))
+            or "[exit code" in str(end.get("belief") or "")
+            or "Traceback (most recent call last)" in str(end.get("belief") or "")
+            for end in (na, nb)
+        ):
+            continue
+        out.append({
+            "id": rid,
+            "from_id": a,
+            "to_id": b,
+            "from_text": _display(na),
+            "to_text": _display(nb),
+            "note": str(e.get("note") or "").strip(),
+        })
+    return out
+
+
+def collect_failed_attempts(
+    nodes: dict[int, dict[str, Any]],
+    *,
+    max_items: int | None = None,
+    target_limit: int = 160,
+    exclude_ids: Collection[int] = (),
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """Cluster failed/blocked tool calls newest-first; return (chronological clusters, raw_attempt_ids)."""
+    excluded = set(exclude_ids)
+    calls = {
+        n["tool_call_id"]: i
+        for i, n in nodes.items()
+        if n.get("extraction_method") == "rule_tool_call" and n.get("tool_call_id")
+    }
+    raw_attempts: list[tuple[int, str, str, str, str, frozenset[str]]] = []
+    for _, n in sorted(nodes.items()):
+        body = str(n.get("belief") or "")
+        if n.get("role") != "tool" or n.get("tool_call_id") not in calls:
+            continue
+        outcome = (
+            "blocked" if _TOOL_BLOCKED_RE.search(body)
+            else "failed" if _TOOL_FAILED_RE.search(body)
+            else ""
+        )
+        aid = calls[n["tool_call_id"]]
+        action = nodes[aid]
+        tname = str(action.get("tool_name") or "tool")
+        target = str(
+            action.get("query") or action.get("url") or _call_target(str(action.get("belief") or ""))
+        ).strip()
+        if not outcome or not target or aid in excluded:
+            continue
+        norm = _normalize_attempt_target(tname, target)
+        raw_attempts.append((aid, tname, outcome, target, norm, _content_tokens(target)))
+
+    clusters: list[list[Any]] = []
+    for aid, tname, outcome, target, norm, sig in reversed(raw_attempts):
+        matched = None
+        for cluster in clusters:
+            c_tname, c_outcome, c_norms, c_sig = cluster[1], cluster[2], cluster[4], cluster[5]
+            if tname != c_tname or outcome != c_outcome:
+                continue
+            if norm in c_norms or (
+                tname == "web_search"
+                and sig
+                and c_sig
+                and (
+                    len(sig & c_sig) / max(1, len(sig | c_sig)) >= 0.50
+                    or len(sig & c_sig) / len(sig) >= 0.65
+                )
+            ):
+                matched = cluster
+                break
+        if matched is not None:
+            matched[4].add(norm)
+            matched[6] += 1
+        else:
+            clusters.append([aid, tname, outcome, target, {norm}, sig, 0])
+
+    if max_items is not None and len(clusters) > max_items:
+        clusters = clusters[:max_items]
+    formatted = [
+        {
+            "id": aid,
+            "tool": tname,
+            "outcome": outcome,
+            "target": target if len(target) <= target_limit else target[: max(20, target_limit - 3)].rstrip() + "...",
+            "extra_count": extra_count,
+        }
+        for aid, tname, outcome, target, _, _, extra_count in reversed(clusters)
+    ]
+    return formatted, [a[0] for a in raw_attempts]
+
+
+def _render_organized_task_state(
+    state: dict[str, Any],
+    nodes: dict[int, dict[str, Any]],
+    edges: dict[int, dict[str, Any]],
+    organized: dict[str, Any],
+    budget: int | None,
+    *,
+    visible_elsewhere: set[int],
+    current_step: int | None,
+) -> tuple[str, list[int], list[int], list[str]]:
+    """Render compact, non-overlapping `<task_state>` owned cleanly by TSG Organizer + live graph facts."""
+    org_step = organized.get("assistant_turns")
+    cur_step = (
+        current_step
+        if type(current_step) is int and current_step > 0
+        else len({t for n in nodes.values() if n.get("role") == "assistant" and (t := _turn(n)) is not None})
+    )
+    if type(org_step) is int and org_step > 0:
+        lag = max(0, cur_step - org_step) if cur_step >= org_step else 0
+        if lag == 0:
+            freshness = "up to date through your latest turn"
+        elif lag == 1:
+            freshness = "assessed before your latest turn — reconcile with your last turn above"
+        else:
+            freshness = f"assessed {lag} turns ago — reconcile with your last {lag} turns above"
+        header = f"## Task state\nLive research state reconstructed from the graph ({freshness})."
+    else:
+        header = "## Task state\nLive research state reconstructed from the graph."
+
+    # (section, priority, order, lines, belief ids, edge ids)
+    items: list[tuple[int, int, int, list[str], set[int], set[int]]] = []
+
+    def add(section: int, priority: int, order: int, lines: list[str], ids: set[int],
+            edge_ids: set[int] = frozenset()) -> None:
+        items.append((section, priority, order, lines, set(ids), set(edge_ids)))
+
+    # 0. Deliverables & Focus (owned by TSG Organizer)
+    deliv_lines: list[str] = []
+    deliv_refs: set[int] = set()
+    for entry in organized.get("deliverables") or ():
+        if not isinstance(entry, dict) or not entry.get("item"):
+            continue
+        d_status = str(entry.get("status") or "missing")
+        eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
+        shown_eids = eids[-4:]
+        deliv_refs.update(shown_eids)
+        ref_suffix = f" [{', '.join(f'B{eid}' for eid in shown_eids)}]" if shown_eids else ""
+        if d_status == "blocked":
+            detail_text = escape(str(entry.get("missing_detail") or "unavailable in environment"), quote=False)
+            missing_suffix = f" — unavailable ({detail_text}; note limitation in report)"
+        elif d_status != "covered" and entry.get("missing_detail"):
+            missing_suffix = f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
+        else:
+            missing_suffix = ""
+        deliv_lines.append(
+            f"- [{escape(d_status, quote=False)}] "
+            f"{escape(str(entry['item']), quote=False)}{ref_suffix}{missing_suffix}"
+        )
+    if deliv_lines:
+        add(0, 0, 0, deliv_lines, deliv_refs)
+    focus = str(
+        organized.get("focus")
+        or organized.get("readiness_reason")
+        or organized.get("strategy_note")
+        or ""
+    ).strip()
+    if focus:
+        add(0, 0, 1, [f"- Focus: {escape(focus, quote=False)}"], set())
+
+    # 1. Unresolved substantive conflicts (live graph minus Organizer-resolved IDs)
+    resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
+    conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)
+
+    def ref(v: int) -> str:
+        return f"[B{v}]" if v in visible_elsewhere else f'[B{v}] "{_display(nodes[v])}"'
+
+    for c in conflicts[-8:]:
+        note = f": {escape(c['note'], quote=False)}" if c["note"] else ""
+        add(
+            1,
+            1,
+            c["id"],
+            [f"- [R{c['id']}] {ref(c['from_id'])} contradicts {ref(c['to_id'])}{note}"],
+            {c["from_id"], c["to_id"]},
+            {c["id"]},
+        )
+
+    # 2. Earlier key findings omitted from visible history (safety net when older blocks are omitted)
+    closed_gaps = {c.get("gap_id") for c in state.get("gap_closures", []) if isinstance(c, dict)}
+    org_as_of = organized["as_of_node_id"]
+    org_keep_findings = {i for i in organized.get("keep_finding_ids", ()) if type(i) is int}
+    omitted_candidates = [
+        i for i, n in nodes.items()
+        if i not in visible_elsewhere
+        and (not n.get("gap_quote") or i in closed_gaps)
+        and not _ATTEMPT_FAILURE_RE.search(str(n.get("belief") or ""))
+        and is_eligible_finding_node(n, _display(n))
+    ]
+    if org_keep_findings:
+        omitted_candidates = [
+            i for i in omitted_candidates
+            if (i <= org_as_of and i in org_keep_findings) or i > org_as_of
+        ]
+    omitted_kept = _distinct(
+        omitted_candidates,
+        nodes,
+        cover_threshold=0.60,
+        jaccard_threshold=0.50,
+        extra_stop=_INVENTORY_WORDS,
+    )
+    if len(omitted_kept) > 12:
+        ranked = sorted(
+            omitted_kept,
+            key=lambda i: (nodes[i].get("task_role") == "conclusion", i),
+        )
+        omitted_kept = sorted(ranked[-12:])
+    for i in omitted_kept:
+        add(2, 4, i, [f"- [B{i}] {_display(nodes[i])}"], {i})
+
+    # 3. Cached sources (live deterministic registry, filtered & compacted)
+    for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=10, max_items=20)):
+        meta_parts: list[str] = []
+        if entry["python_path"]:
+            meta_parts.append(entry["python_path"])
+        if entry["total_lines"] is not None:
+            meta_parts.append(f"{entry['total_lines']} lines")
+        if entry["inspected"]:
+            meta_parts.append("inspected")
+        elif entry["preview_truncated"]:
+            meta_parts.append("preview only — unread")
+        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
+        add(3, 2, order_idx, [f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"], {entry["first_nid"]})
+
+    # 4. Recent blocked / failed tool attempts (live deterministic registry, bounded to 6 recent clusters)
+    failed_clusters, _ = collect_failed_attempts(nodes, max_items=6, target_limit=140)
+    for order_idx, item in enumerate(failed_clusters):
+        suffix = f" (+{item['extra_count']} similar)" if item["extra_count"] else ""
+        add(
+            4,
+            3,
+            order_idx,
+            [f"- [B{item['id']}]{suffix} {item['tool']}: \"{escape(item['target'], quote=False)}\" → {item['outcome']}"],
+            {item["id"]},
+        )
+
+    if not items:
+        return "", [], [], []
+    selected = items
+    if budget is not None:
+        selected, size, used = [], len(header) + 1, set()
+        for item in sorted(items, key=lambda x: (x[1], x[2])):
+            extra = sum(len(line) + 1 for line in item[3]) + (
+                0 if item[0] in used else len(_ORGANIZED_SECTIONS[item[0]]) + 1
+            )
+            if size + extra > budget:
+                continue
+            size += extra
+            used.add(item[0])
+            selected.append(item)
+        if not selected:
+            return "", [], [], []
+
+    lines = [header]
+    for section, title in enumerate(_ORGANIZED_SECTIONS):
+        block = sorted((x for x in selected if x[0] == section), key=lambda x: (x[1], x[2]))
+        if block:
+            lines.append(title)
+            lines.extend(line for x in block for line in x[3])
+    ids = sorted(set().union(*(x[4] for x in selected))) if selected else []
+    edge_ids = sorted(set().union(*(x[5] for x in selected))) if selected else []
+    return "\n".join(lines), ids, edge_ids, []
+
+
 def render_task_state(
     snapshot: dict[str, Any],
     budget: int | None,
     *,
     already_visible_node_ids: Collection[int] = (),
+    current_step: int | None = None,
 ) -> tuple[str, list[int], list[int], list[str]]:
-    """Render the workspace in five fixed sections; subtasks are a tree inside the first.
+    """Render the workspace task state.
 
-    Every rendered item cites its real [Bn]; one belief body appears once. Nodes
-    already shown verbatim in preceding ``<belief_graph>`` blocks may be passed in
-    ``already_visible_node_ids`` so their full prose is not duplicated in Section 2
-    while Deliverable pointers ([Bn]) stay intact; once older blocks are omitted
-    from the context window, their IDs drop out of ``already_visible_node_ids``
-    and their key findings automatically resurface here.
+    When TSG Organizer output is available (with deliverables or focus), renders the
+    compact non-overlapping dashboard (Deliverables + Focus, Unresolved conflicts,
+    omitted Earlier key findings, Cached sources, Recent blocked attempts). Otherwise
+    falls back to the deterministic five-section graph projection.
     """
     state = snapshot.get("task_state") or {}
     if state.get("version") not in READABLE_VERSIONS:
@@ -831,6 +1234,16 @@ def render_task_state(
         and type(raw_org.get("as_of_node_id")) is int
         else None
     )
+    if organized is not None and (organized.get("deliverables") or organized.get("focus")):
+        return _render_organized_task_state(
+            state,
+            nodes,
+            edges,
+            organized,
+            budget,
+            visible_elsewhere=visible_elsewhere,
+            current_step=current_step,
+        )
     org_as_of = organized["as_of_node_id"] if organized else -1
     org_done_subtasks = set(organized.get("completed_subtask_ids", ())) if organized else set()
     org_keep_findings = set(organized.get("keep_finding_ids", ())) if organized else set()
@@ -1079,50 +1492,14 @@ def render_task_state(
     if organized and organized.get("strategy_note"):
         add(3, 5, 0, [f"- Strategy note: {escape(str(organized['strategy_note']), quote=False)}"],
             set(), mark_shown=False)
-    calls = {n["tool_call_id"]: i for i, n in nodes.items()
-             if n.get("extraction_method") == "rule_tool_call" and n.get("tool_call_id")}
-    raw_attempts: list[tuple[int, str, str, str, str, frozenset[str]]] = []
-    for _, n in sorted(nodes.items()):
-        body = str(n.get("belief") or "")
-        if n.get("role") != "tool" or n.get("tool_call_id") not in calls:
-            continue
-        outcome = "blocked" if _TOOL_BLOCKED_RE.search(body) else "failed" if _TOOL_FAILED_RE.search(body) else ""
-        aid = calls[n["tool_call_id"]]
-        action = nodes[aid]
-        tname = str(action.get("tool_name") or "tool")
-        target = str(action.get("query") or action.get("url") or _call_target(str(action.get("belief") or ""))).strip()
-        if not outcome or not target or aid in shown:
-            continue
-        norm = _normalize_attempt_target(tname, target)
-        raw_attempts.append((aid, tname, outcome, target, norm, _content_tokens(target)))
-
-    # Cluster newest-first so the representative line cites the latest attempt ID and wording.
-    clusters: list[list[Any]] = []
-    for aid, tname, outcome, target, norm, sig in reversed(raw_attempts):
-        matched = None
-        for cluster in clusters:
-            c_tname, c_outcome, c_norms, c_sig = cluster[1], cluster[2], cluster[4], cluster[5]
-            if tname != c_tname or outcome != c_outcome:
-                continue
-            if norm in c_norms or (
-                tname == "web_search" and sig and c_sig and (
-                    len(sig & c_sig) / max(1, len(sig | c_sig)) >= 0.50
-                    or len(sig & c_sig) / len(sig) >= 0.65
-                )
-            ):
-                matched = cluster
-                break
-        if matched is not None:
-            matched[4].add(norm)
-            matched[6] += 1
-        else:
-            clusters.append([aid, tname, outcome, target, {norm}, sig, 0])
-    for aid, tname, outcome, target, _, _, extra_count in reversed(clusters):
-        suffix = f" (+{extra_count} similar)" if extra_count else ""
+    failed_clusters, _ = collect_failed_attempts(nodes, max_items=None, target_limit=1000, exclude_ids=shown)
+    for item in failed_clusters:
+        aid = item["id"]
+        suffix = f" (+{item['extra_count']} similar)" if item["extra_count"] else ""
         add(3, 5, 10**9 + aid, [
-            f"- [B{aid}]{suffix} {tname}: \"{escape(target, quote=False)}\" → {outcome}"], {aid})
+            f"- [B{aid}]{suffix} {item['tool']}: \"{escape(item['target'], quote=False)}\" → {item['outcome']}"], {aid})
 
-    if not clusters:
+    if not failed_clusters:
         for i in _distinct(failure_notes, nodes):
             add(3, 5, i, [f"- [B{i}]{tag(nodes[i])} {_display(nodes[i])}"], {i})
     else:
@@ -1151,47 +1528,7 @@ def render_task_state(
         add(1, 6, max(a, b), [f"- Conflict: {ref(a)} contradicts {ref(b)}{note}"], {a, b}, {rid})
 
     # 6. Cached sources registry: deterministic Source ID / Python file handles preserved across graph compaction.
-    cached_sources: dict[str, dict[str, Any]] = {}
-    for nid, n in sorted(nodes.items()):
-        sc = n.get("source_cache")
-        if not isinstance(sc, dict):
-            continue
-        sid = str(sc.get("source_id") or "").strip()
-        if not sid:
-            continue
-        entry = cached_sources.setdefault(
-            sid,
-            {
-                "source_id": sid,
-                "url": "",
-                "title": "",
-                "python_path": "",
-                "total_lines": None,
-                "inspected": False,
-                "preview_truncated": False,
-                "first_nid": nid,
-            },
-        )
-        if sc.get("url") and not entry["url"]:
-            entry["url"] = str(sc["url"])
-        if sc.get("title") and not entry["title"]:
-            entry["title"] = str(sc["title"])
-        if sc.get("python_path") and not entry["python_path"]:
-            entry["python_path"] = str(sc["python_path"])
-        if isinstance(sc.get("total_lines"), int) and entry["total_lines"] is None:
-            entry["total_lines"] = sc["total_lines"]
-        tname = str(sc.get("tool_name") or n.get("tool_name") or "")
-        if tname in {"read_source", "find_in_source"}:
-            entry["inspected"] = True
-        if sc.get("preview_truncated"):
-            entry["preview_truncated"] = True
-
-    def _sid_key(sid: str) -> tuple[int, str]:
-        m = re.match(r"^[A-Za-z]+(\d+)$", sid)
-        return (int(m.group(1)) if m else 10**9, sid)
-
-    for order_idx, sid in enumerate(sorted(cached_sources, key=_sid_key)[:30]):
-        entry = cached_sources[sid]
+    for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=0, max_items=30)):
         meta_parts: list[str] = []
         if entry["python_path"]:
             meta_parts.append(entry["python_path"])
@@ -1202,11 +1539,8 @@ def render_task_state(
         elif entry["preview_truncated"]:
             meta_parts.append("preview only — unread")
         meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-        label = entry["title"] or entry["url"]
-        if entry["title"] and entry["url"] and entry["title"] != entry["url"]:
-            label = f"{entry['title'][:70]} — {entry['url']}"
-        suffix = f": {escape(label, quote=False)}" if label else ""
-        add(5, 3, order_idx, [f"- {escape(sid, quote=False)}{meta_str}{suffix}"], {entry["first_nid"]}, mark_shown=False)
+        suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
+        add(5, 3, order_idx, [f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"], {entry["first_nid"]}, mark_shown=False)
 
     if not items:
         return "", [], [], []

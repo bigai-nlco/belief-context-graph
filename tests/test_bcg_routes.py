@@ -345,19 +345,15 @@ def test_render_task_state_preserves_deliverable_refs_assistant_syntheses_and_ca
         "version": 1,
         "as_of_node_id": 4,
         "deliverables": [{"item": "Effect size of X", "status": "covered", "evidence_ids": [2]}],
-        "keep_finding_ids": [2, 3, 4],
-        "keep_gap_ids": [],
-        "retired_gap_ids": [],
-        "completed_subtask_ids": [],
-        "ready_to_write": False,
-        "readiness_reason": "",
+        "focus": "Inspect S4 for full methodology details.",
+        "resolved_conflict_ids": [],
     }
     snap["task_state"] = ts
     rendered, *_ = render_task_state(snap, None, already_visible_node_ids={2, 4})
     assert "[B2]" in rendered  # Deliverable citation pointer stays intact!
     assert "Study X reports 42% effect size" not in rendered  # Visible tool prose not duplicated!
-    assert "- [B3]" in rendered and "Study Y reports 18% baseline" in rendered  # Non-visible tool finding retained!
-    assert "- [B4]" in rendered and "24pp mechanistic gap" in rendered  # Assistant synthesis preserved even when visible!
+    assert "24pp mechanistic gap" not in rendered  # Visible assistant prose not duplicated!
+    assert "- [B3]" in rendered and "Study Y reports 18% baseline" in rendered  # Omitted finding resurfaces!
     assert "### Cached sources" in rendered
     assert "S4 (/sources/S4.txt, 821 lines, preview only — unread)" in rendered
 
@@ -389,15 +385,16 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
             seen_context_states.append(copy.deepcopy(turns[-1]["context_state"]))
         snap = await orig_push(problem_id, turns)
         if mem.backend.memory_action is not None:
+            tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
             snap.setdefault("task_state", {})["organized"] = {
                 "version": 1,
                 "as_of_node_id": 999,
-                "deliverables": [],
-                "keep_finding_ids": [n["id"] for n in snap["nodes"] if n.get("role") == "tool"],
-                "keep_gap_ids": [],
-                "retired_gap_ids": [],
-                "completed_subtask_ids": [],
-                "ready_to_write": False,
+                "assistant_turns": 4,
+                "deliverables": [
+                    {"item": "Verify cohort metrics", "status": "partial", "evidence_ids": tool_nids[-2:], "missing_detail": "Cross-check remaining cohorts"},
+                ],
+                "focus": "Cross-check remaining cohorts.",
+                "resolved_conflict_ids": [],
                 "memory_action": copy.deepcopy(mem.backend.memory_action),
                 "step_profiles": getattr(mem.backend, "step_profiles", []),
             }

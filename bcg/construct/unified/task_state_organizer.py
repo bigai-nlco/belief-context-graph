@@ -1,19 +1,13 @@
-"""Grounded, periodic LLM task-state organizer for Unified BCG.
+"""Grounded LLM task-state organizer for Unified BCG.
 
-Instead of rewriting raw transcripts or inventing free-form summaries, this
-stage inspects the deterministic candidate pool already anchored to real
-``[Bn]`` belief IDs and ``ROOT`` (the original user request), then emits a
-strictly validated JSON overlay:
+Inspects the structured BCG candidate pool anchored to real ``[Bn]`` belief IDs,
+``[Rn]`` conflict edges, ``Sx`` cached sources, and ``ROOT`` (the original user
+request), then emits a compact validated JSON overlay:
   * deliverable checklist mapped to supporting ``[Bn]`` IDs (`covered` /
     `partial` / `missing` / `blocked`),
-  * conservative ``drop_finding_ids`` (pruning only superseded duplicates or
-    disproved process chatter while preserving concrete URLs, source IDs, and
-    quantitative findings by default),
-  * semantically unresolved ``keep_gap_ids`` vs ``retired_gap_ids``,
-  * ``completed_subtask_ids``,
-  * optional tactical ``strategy_note`` on repeated tool blocks/loops, and
-  * stagnation circuit breaker + ``ready_to_write`` + ``readiness_reason`` so
-    tasks with unobtainable external series stop burning search quota.
+  * concise tactical ``focus`` (objective priority / unread source / caution),
+  * ``resolved_conflict_ids`` retiring contradictions settled by newer evidence,
+  * optional autonomous ``memory_action`` (`hold` vs targeted `compact`).
 
 Every output ID is verified against the candidate snapshot; invalid IDs are
 dropped and malformed responses fall back cleanly without failing the turn.
@@ -29,24 +23,20 @@ from typing import Any
 from . import llm
 from .extract import _extraction_token_limit
 from .task_state import (
-    _ACTIVE_GAP_HORIZON,
     _ATTEMPT_FAILURE_RE,
-    _DONE_STATUSES,
-    _GAP_BOILERPLATE_WORDS,
     _INVENTORY_WORDS,
     _TOOL_BLOCKED_RE,
     _TOOL_FAILED_RE,
     READABLE_VERSIONS,
     _call_target,
-    _content_tokens,
     _display,
     _distinct,
-    _gap_text,
-    _is_generic_action,
-    _normalize_attempt_target,
     _task_node_view,
     _turn,
     build_task_state,
+    collect_cached_sources,
+    collect_failed_attempts,
+    collect_substantive_conflicts,
     is_eligible_finding_node,
 )
 
@@ -156,8 +146,9 @@ def _collect_step_profiles(
     *,
     eligible_finding_ids: set[int],
     closed_gap_sources: set[int],
+    unresolved_conflicts: list[dict[str, Any]] | None = None,
     trajectory: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
     """Build deterministic per-step profiles from BCG nodes, edges, and raw turn lengths."""
     turn_to_step: dict[int, int] = {}
     step_turn_ids: dict[int, list[int]] = {}
@@ -200,7 +191,7 @@ def _collect_step_profiles(
                 turn_to_step[tidx] = step
 
     if not step_turn_ids:
-        return []
+        return [], {}
 
     node_step: dict[int, int] = {}
     step_nodes: dict[int, list[dict[str, Any]]] = {s: [] for s in step_turn_ids}
@@ -214,6 +205,13 @@ def _collect_step_profiles(
     reused_by: dict[int, set[int]] = {s: set() for s in step_turn_ids}
     reused_sources: dict[int, set[str]] = {s: set() for s in step_turn_ids}
     contradiction_steps: set[int] = set()
+    if unresolved_conflicts is not None:
+        for c in unresolved_conflicts:
+            fid, tid = c.get("from_id"), c.get("to_id")
+            if fid in node_step:
+                contradiction_steps.add(node_step[fid])
+            if tid in node_step:
+                contradiction_steps.add(node_step[tid])
     for edge in snapshot.get("relations") or ():
         if not isinstance(edge, dict):
             continue
@@ -223,8 +221,9 @@ def _collect_step_profiles(
         fs, ts = node_step[fid], node_step[tid]
         etype = edge.get("type")
         if etype == "contradicts":
-            contradiction_steps.add(fs)
-            contradiction_steps.add(ts)
+            if unresolved_conflicts is None:
+                contradiction_steps.add(fs)
+                contradiction_steps.add(ts)
             continue
         if fs > ts and etype in {"depends_on", "supplements"}:
             reused_by[ts].add(fs)
@@ -317,15 +316,16 @@ def _collect_step_profiles(
             "has_conclusion": has_conclusion,
             "has_closure": has_closure,
         })
-    return profiles
+    return profiles, node_step
 
 
 def collect_organizer_candidates(
     snapshot: dict[str, Any],
     *,
     trajectory: list[dict[str, Any]] | None = None,
+    previous_organized: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the grounded `[Bn]` candidate pool from the full graph snapshot."""
+    """Build the grounded `[Bn]` / `[Rn]` / `Sx` candidate pool from the full graph snapshot."""
     state = snapshot.get("task_state") or {}
     if state.get("version") not in READABLE_VERSIONS:
         state = build_task_state(snapshot)
@@ -334,6 +334,7 @@ def collect_organizer_candidates(
         state = build_task_state(snapshot, max_hops=hops if type(hops) is int and hops >= 0 else 3)
 
     nodes = _task_node_view(snapshot.get("nodes", []))
+    edges = {r["id"]: r for r in snapshot.get("relations", []) if isinstance(r, dict) and type(r.get("id")) is int}
     max_node_id = max(nodes.keys(), default=-1)
     root = state.get("root") or {}
     tasks = {
@@ -341,23 +342,7 @@ def collect_organizer_candidates(
         for t in state.get("nodes", [])
         if t.get("kind") == "task" and t.get("belief_id") in nodes
     }
-    active_tasks = {i: t for i, t in tasks.items() if t["status"] not in _DONE_STATUSES}
-
-    constraints: list[tuple[int, str]] = []
-    distinct_active_task_ids = _distinct(
-        list(active_tasks), nodes, cover_threshold=0.72, jaccard_threshold=0.62,
-    )[-24:]
-    active_subtasks = [
-        {
-            "id": active_tasks[i]["id"],
-            "belief_id": i,
-            "status": active_tasks[i]["status"],
-            "text": _display(nodes[i]),
-        }
-        for i in distinct_active_task_ids
-    ]
-
-    task_gap_ids = {i for t in active_tasks.values() for i in t.get("open_gap_ids", []) if i in nodes}
+    task_gap_ids = {i for t in tasks.values() for i in t.get("open_gap_ids", []) if i in nodes}
     global_gap_ids = {
         i for i in (*root.get("open_gap_ids", []), *state.get("unassigned_gap_ids", [])) if i in nodes
     }
@@ -372,7 +357,7 @@ def collect_organizer_candidates(
             failure_notes.add(i)
 
     closed_gaps = {c.get("gap_id") for c in state.get("gap_closures", []) if isinstance(c, dict)}
-    shown_header = {i for i, _ in constraints} | set(tasks)
+    shown_header = set(tasks)
     if root.get("status_source_id") in nodes:
         shown_header.add(root["status_source_id"])
 
@@ -392,21 +377,38 @@ def collect_organizer_candidates(
         jaccard_threshold=0.62,
         extra_stop=_INVENTORY_WORDS,
     )
-    if len(dedup_findings) > 44:
-        conclusions = [i for i in dedup_findings if nodes[i]["task_role"] == "conclusion"]
-        evidences = [i for i in dedup_findings if nodes[i]["task_role"] != "conclusion"]
-        keep_concl = conclusions[-16:]
-        remaining_slots = 44 - len(keep_concl)
-        # Prioritize concrete URL/source-ID/quantitative evidence alongside recent findings.
-        ranked_ev = sorted(
-            evidences,
+
+    prev_as_of = -1
+    prev_cited: set[int] = set()
+    prev_resolved_conflicts: set[int] = set()
+    if isinstance(previous_organized, dict):
+        if type(previous_organized.get("as_of_node_id")) is int:
+            prev_as_of = previous_organized["as_of_node_id"]
+        for d in previous_organized.get("deliverables") or ():
+            if isinstance(d, dict):
+                prev_cited.update(i for i in (d.get("evidence_ids") or ()) if type(i) is int)
+        prev_resolved_conflicts = {
+            i for i in (previous_organized.get("resolved_conflict_ids") or ()) if type(i) is int
+        }
+
+    # Incremental-first bounded pool (56 slots): guarantee newly added findings since prev_as_of
+    # are never squeezed out on long runs, while preserving cited evidence and high-value leads.
+    if len(dedup_findings) > 56:
+        new_ids = [i for i in dedup_findings if i > prev_as_of][-32:]
+        keep_set = set(new_ids)
+        remaining = 56 - len(keep_set)
+        older = [i for i in dedup_findings if i not in keep_set]
+        ranked_older = sorted(
+            older,
             key=lambda i: (
+                i in prev_cited,
+                nodes[i]["task_role"] == "conclusion",
                 bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
                 nodes[i].get("role") == "tool",
                 i,
             ),
         )
-        keep_set = set(keep_concl) | set(ranked_ev[-remaining_slots:])
+        keep_set.update(ranked_older[-remaining:])
         dedup_findings = sorted(keep_set)
 
     candidate_findings = [
@@ -416,98 +418,19 @@ def collect_organizer_candidates(
             "role": nodes[i]["task_role"],
             "source_role": nodes[i].get("role") or "assistant",
             "text": _display(nodes[i]),
+            "is_new": i > prev_as_of,
             "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
         }
         for i in dedup_findings
     ]
 
-    active_task_gaps = [
-        i for i in sorted(task_gap_ids - failure_notes)
-        if i not in shown_header and not _is_generic_action(_display(nodes[i]))
-    ]
-    recent_global_gaps = sorted(
-        (
-            i for i in global_gap_ids - task_gap_ids - failure_notes
-            if i not in shown_header and not _is_generic_action(_display(nodes[i]))
-        ),
-        reverse=True,
-    )[: max(_ACTIVE_GAP_HORIZON, 12)]
-    dedup_gaps = _distinct(
-        [*active_task_gaps, *recent_global_gaps],
+    conflicts = collect_substantive_conflicts(
         nodes,
-        cover_threshold=0.80,
-        jaccard_threshold=0.70,
-        extra_stop=_GAP_BOILERPLATE_WORDS,
-    )[-18:]
-    candidate_gaps = [
-        {
-            "id": i,
-            "turn": _turn(nodes[i]),
-            "text": _gap_text(nodes[i]) or _display(nodes[i]),
-        }
-        for i in dedup_gaps
-    ]
-
-    calls = {
-        n["tool_call_id"]: i
-        for i, n in nodes.items()
-        if n.get("extraction_method") == "rule_tool_call" and n.get("tool_call_id")
-    }
-    raw_attempts: list[tuple[int, str, str, str, str, frozenset[str]]] = []
-    for _, n in sorted(nodes.items()):
-        body = str(n.get("belief") or "")
-        if n.get("role") != "tool" or n.get("tool_call_id") not in calls:
-            continue
-        outcome = (
-            "blocked" if _TOOL_BLOCKED_RE.search(body)
-            else "failed" if _TOOL_FAILED_RE.search(body)
-            else ""
-        )
-        aid = calls[n["tool_call_id"]]
-        action = nodes[aid]
-        tname = str(action.get("tool_name") or "tool")
-        target = str(
-            action.get("query") or action.get("url") or _call_target(str(action.get("belief") or ""))
-        ).strip()
-        if not outcome or not target:
-            continue
-        norm = _normalize_attempt_target(tname, target)
-        raw_attempts.append((aid, tname, outcome, target, norm, _content_tokens(target)))
-
-    clusters: list[list[Any]] = []
-    for aid, tname, outcome, target, norm, sig in reversed(raw_attempts):
-        matched = None
-        for cluster in clusters:
-            c_tname, c_outcome, c_norms, c_sig = cluster[1], cluster[2], cluster[4], cluster[5]
-            if tname != c_tname or outcome != c_outcome:
-                continue
-            if norm in c_norms or (
-                tname == "web_search"
-                and sig
-                and c_sig
-                and (
-                    len(sig & c_sig) / max(1, len(sig | c_sig)) >= 0.50
-                    or len(sig & c_sig) / len(sig) >= 0.65
-                )
-            ):
-                matched = cluster
-                break
-        if matched is not None:
-            matched[4].add(norm)
-            matched[6] += 1
-        else:
-            clusters.append([aid, tname, outcome, target, {norm}, sig, 0])
-
-    failed_attempts = [
-        {
-            "id": aid,
-            "tool": tname,
-            "outcome": outcome,
-            "target": target[:220],
-            "extra_count": extra_count,
-        }
-        for aid, tname, outcome, target, _, _, extra_count in reversed(clusters)
-    ]
+        edges,
+        resolved_conflict_ids=prev_resolved_conflicts,
+    )
+    cached_sources = collect_cached_sources(nodes, min_lines=10, max_items=20)
+    failed_attempts, raw_attempt_ids = collect_failed_attempts(nodes, max_items=8, target_limit=180)
 
     all_tool_actions = [
         (i, n) for i, n in sorted(nodes.items()) if n.get("extraction_method") == "rule_tool_call"
@@ -526,24 +449,26 @@ def collect_organizer_candidates(
         for c in state.get("gap_closures", [])
         if isinstance(c, dict) and type(c.get("source_id")) is int
     }
-    step_profiles = _collect_step_profiles(
+    step_profiles, node_step = _collect_step_profiles(
         snapshot,
         nodes,
         eligible_finding_ids=set(raw_findings),
         closed_gap_sources=closed_gap_sources,
+        unresolved_conflicts=conflicts,
         trajectory=trajectory,
     )
+    for c in conflicts:
+        c["steps"] = sorted({s for nid in (c["from_id"], c["to_id"]) if (s := node_step.get(nid)) is not None})
 
     return {
         "max_node_id": max_node_id,
         "all_node_ids": set(nodes.keys()),
         "all_evidence_ids": set(raw_findings),
-        "constraints": constraints,
-        "active_subtasks": active_subtasks,
         "candidate_findings": candidate_findings,
-        "candidate_gaps": candidate_gaps,
+        "conflicts": conflicts,
+        "cached_sources": cached_sources,
         "failed_attempts": failed_attempts,
-        "raw_attempt_ids": [a[0] for a in raw_attempts],
+        "raw_attempt_ids": raw_attempt_ids,
         "tool_counts": tool_counts,
         "total_tool_calls": len(all_tool_actions),
         "recent_actions": recent_actions,
@@ -664,7 +589,12 @@ def should_organize_task_state(
     max_node_id = int(candidates.get("max_node_id", -1))
     if max_node_id <= last_organized_node_id:
         return False, "no_new_nodes"
-    if not candidates.get("candidate_findings") and not candidates.get("candidate_gaps"):
+    if (
+        not candidates.get("candidate_findings")
+        and not candidates.get("conflicts")
+        and not candidates.get("cached_sources")
+        and not candidates.get("failed_attempts")
+    ):
         return False, "empty_candidates"
     if cfg.get("trigger_mode") != "event":
         if last_organized_assistant_turn <= 0:
@@ -739,15 +669,37 @@ def build_organizer_prompt(
     context_limit_tokens: int = 0,
     context_state: dict[str, Any] | None = None,
 ) -> str:
-    prev_deliverables = []
+    prev_state: dict[str, Any] = {}
     prev_stagnant = 0
     if isinstance(previous_organized, dict):
         prev_stagnant = int(previous_organized.get("stagnant_cycles", 0))
+        prev_deliverables = []
         for d in previous_organized.get("deliverables") or ():
             if isinstance(d, dict) and d.get("item"):
-                prev_deliverables.append(
-                    {"item": d["item"], "status": d.get("status"), "evidence_ids": d.get("evidence_ids", [])}
-                )
+                entry: dict[str, Any] = {
+                    "item": d["item"],
+                    "status": d.get("status"),
+                    "evidence_ids": d.get("evidence_ids", []),
+                }
+                if d.get("missing_detail"):
+                    entry["missing_detail"] = d["missing_detail"]
+                prev_deliverables.append(entry)
+        if prev_deliverables:
+            prev_state["deliverables"] = prev_deliverables
+        prev_focus = str(
+            previous_organized.get("focus")
+            or previous_organized.get("readiness_reason")
+            or previous_organized.get("strategy_note")
+            or ""
+        ).strip()
+        if prev_focus:
+            prev_state["focus"] = prev_focus
+        prev_resolved = [
+            i for i in (previous_organized.get("resolved_conflict_ids") or ())
+            if type(i) is int
+        ]
+        if prev_resolved:
+            prev_state["resolved_conflict_ids"] = prev_resolved
 
     tool_counts = candidates.get("tool_counts") or {}
     budget_summary = (
@@ -756,65 +708,79 @@ def build_organizer_prompt(
     )
 
     sections: list[str] = [
-        "You organize the injected `<task_state>` working memory for a long-horizon Deep Research agent.",
-        "Your goal is to improve research efficiency WITHOUT losing concrete leads: help the agent see which ROOT deliverables are already satisfied, retire duplicate/resolved gaps, preserve actionable URLs/source IDs/data leads, and stop futile search loops when external datasets are genuinely unobtainable.",
+        "You maintain the live `<task_state>` navigation overlay for a long-horizon Deep Research agent.",
+        "Your job is to track objective ROOT deliverable coverage and concrete missing gaps, point out high-value next priorities or unread cached sources, retire contradictions settled by newer evidence, and (when enabled) manage context compaction — WITHOUT overriding the main agent's judgment on when research depth is sufficient.",
         "",
         "## ORIGINAL USER REQUEST (ROOT)",
         _bounded_root(original_task),
         "",
         f"## EXECUTION PROGRESS METRICS\n{budget_summary}",
     ]
-    if prev_deliverables:
+    if prev_state:
         sections.extend([
             "",
-            "## PREVIOUS DELIVERABLE CHECKLIST (keep decomposition stable)",
-            json.dumps(prev_deliverables, ensure_ascii=False),
-        ])
-    if candidates["constraints"]:
-        sections.extend([
-            "",
-            "## CONSTRAINTS",
-            *(f"- [B{i}] {text}" for i, text in candidates["constraints"]),
-        ])
-    if candidates["active_subtasks"]:
-        sections.extend([
-            "",
-            "## ACTIVE SUBTASKS",
-            *(
-                f"- [{t['id']}] (belief_id={t['belief_id']}, status={t['status']}) {_clip_organizer_item(t['text'], 240)}"
-                for t in candidates["active_subtasks"]
-            ),
+            "## PREVIOUS ORGANIZED STATE (keep deliverable decomposition stable; update incrementally)",
+            json.dumps(prev_state, ensure_ascii=False),
         ])
     sections.extend([
         "",
         "## CANDIDATE FINDINGS",
         *(
             [
-                f"- [B{f['id']}] (turn={f['turn']}, {f['role']}) {_clip_organizer_item(f['text'], 360)}"
-                for f in candidates["candidate_findings"]
+                f"- [B{f['id']}] ({'NEW, ' if f.get('is_new') and prev_state else ''}turn={f['turn']}, {f['role']}) {_clip_organizer_item(f['text'], 360)}"
+                for f in candidates.get("candidate_findings") or ()
             ]
             or ["(none yet)"]
         ),
+    ])
+    conflicts = candidates.get("conflicts") or []
+    if conflicts:
+        conflict_lines = []
+        for c in conflicts[-12:]:
+            note = f" (note: {_clip_organizer_item(c['note'], 140)})" if c.get("note") else ""
+            conflict_lines.append(
+                f"- [R{c['id']}] [B{c['from_id']}] \"{_clip_organizer_item(c['from_text'], 160)}\" "
+                f"vs [B{c['to_id']}] \"{_clip_organizer_item(c['to_text'], 160)}\"{note}"
+            )
+        sections.extend([
+            "",
+            "## UNRESOLVED CONFLICTS",
+            *conflict_lines,
+        ])
+    cached_sources = candidates.get("cached_sources") or []
+    if cached_sources:
+        src_lines = []
+        for s in cached_sources:
+            meta: list[str] = []
+            if s.get("total_lines") is not None:
+                meta.append(f"{s['total_lines']} lines")
+            if s.get("inspected"):
+                meta.append("inspected")
+            elif s.get("preview_truncated"):
+                meta.append("preview only — unread")
+            meta_str = f" ({', '.join(meta)})" if meta else ""
+            label_str = f": {s['label']}" if s.get("label") else ""
+            src_lines.append(f"- {s['source_id']}{meta_str}{label_str}")
+        sections.extend([
+            "",
+            "## CACHED SOURCES",
+            *src_lines,
+        ])
+    sections.extend([
         "",
-        "## CANDIDATE OPEN GAPS",
-        *(
-            [f"- [B{g['id']}] (turn={g['turn']}) {_clip_organizer_item(g['text'], 240)}" for g in candidates["candidate_gaps"]]
-            or ["(none)"]
-        ),
-        "",
-        "## BLOCKED OR FAILED TOOL ATTEMPTS",
+        "## RECENT BLOCKED OR FAILED TOOL ATTEMPTS",
         *(
             [
                 f"- [B{a['id']}] (+{a['extra_count']} similar) {a['tool']}: \"{a['target']}\" -> {a['outcome']}"
                 if a["extra_count"]
                 else f"- [B{a['id']}] {a['tool']}: \"{a['target']}\" -> {a['outcome']}"
-                for a in candidates["failed_attempts"]
+                for a in candidates.get("failed_attempts") or ()
             ]
             or ["(none)"]
         ),
         "",
         "## RECENT TOOL CALLS",
-        *([f"- {line}" for line in candidates["recent_actions"]] or ["(none)"]),
+        *([f"- {line}" for line in candidates.get("recent_actions") or ()] or ["(none)"]),
     ])
 
     if memory_control and candidates.get("step_profiles"):
@@ -894,36 +860,26 @@ def build_organizer_prompt(
         "Return ONLY one valid JSON object with these exact keys:",
         "1. `deliverables`: array of 3 to 7 checkable deliverables required by ROOT, in the SAME language as ROOT.",
         "   Each element: `{\"item\": \"...\", \"status\": \"covered\"|\"partial\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
-        "   - Mark `\"covered\"` as soon as Candidate Findings contain substantive facts/definitions/figures answering that deliverable (`evidence_ids` non-empty). Do NOT nitpick minor wording/acronym trivia on definitional items once core definitions are found — marking solved definitions `partial` wastes search quota!",
-        "   - Mark `\"partial\"` when part of the required scope/calculations is present (`evidence_ids`) and obtainable work remains (`missing_detail` <= 90 chars).",
-        "   - Mark `\"missing\"` when not yet attempted or still obtainable via untried sources/code (`missing_detail` <= 90 chars).",
-        "   - Mark `\"blocked\"` when an external raw dataset/series has ALREADY been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible/truncated in the sandbox (`missing_detail` explains what is unavailable so the agent stops burning search quota and documents the limitation cleanly).",
-        "2. `drop_finding_ids`: array of integer IDs from CANDIDATE FINDINGS to REMOVE (conservative blacklist).",
-        "   - By default KEEP findings! ONLY put an ID in `drop_finding_ids` if it is (a) an older partial/duplicate statement superseded by a more complete `[Bm]` in Candidate Findings, or (b) generic process narration with zero domain facts.",
-        "   - NEVER drop a finding that names specific URLs, cached source IDs (`S5`, `S12`, `S15`), downloadable CSV/GitHub/API paths, file formats, or quantitative numbers unless a newer `[Bm]` already contains that exact information.",
-        "3. `keep_gap_ids` and `retired_gap_ids`: partition CANDIDATE OPEN GAPS.",
-        "   - Retire any gap already answered by Candidate Findings (including cross-language matches) OR belonging to a `blocked` unobtainable dataset.",
-        "   - Collapse duplicate gaps expressing the same missing work to the single clearest ID in `keep_gap_ids`.",
-        "4. `completed_subtask_ids`: integer `belief_id`s from ACTIVE SUBTASKS already fulfilled by Candidate Findings.",
-        "5. `strategy_note`: string (<= 180 chars, same language as ROOT). Leave `\"\"` if progress is healthy.",
-        "   - If raw CSV/series download is needed, suggest concrete direct file endpoints (e.g. `fred.stlouisfed.org/graph/fredgraph.csv?id=...`, `cdn.cboe.com/api/global/us_indices/daily_prices/...`, GitHub raw CSV, or writing Python on cached `S*` files) rather than repeating broad web_search queries.",
-        "   - If datasets are `blocked` after extensive searches, explicitly tell the agent to STOP searching and write the structured final report using available literature/cached evidence.",
-        "6. `ready_to_write`: boolean, and `readiness_reason`: string (<= 140 chars, same language as ROOT).",
-        "   - Set `ready_to_write: true` when every deliverable is `\"covered\"` OR every non-covered deliverable is `\"blocked\"` after sufficient multi-channel attempts.",
-        "   - Otherwise `false`, and `readiness_reason` names the single most productive next action (e.g. direct CSV fetch / Python calculation, NOT re-searching covered definitions).",
+        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided.",
+        "   - Cite at most the 3 to 5 most substantive `[Bn]` IDs per deliverable in `evidence_ids` (never dump dozens of IDs).",
+        "   - Mark `\"covered\"` ONLY when the required sub-dimensions, figures, comparisons, or named items for that deliverable are substantively supported by Candidate Findings. If only preliminary leads exist or specific requested figures/items/cross-checks remain unverified, mark `\"partial\"` and specify what is still missing (`missing_detail` <= 110 chars).",
+        "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 110 chars).",
+        "   - Mark `\"blocked\"` ONLY when an external raw dataset/series has already been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible in the environment (`missing_detail` objectively states what is unavailable).",
+        "2. `focus`: single concise sentence (<= 180 chars, same language as ROOT) naming the highest-leverage next priority, an unread cached `Sx` worth inspecting, or a tactical caution (such as avoiding forbidden sources or repeating blocked queries). Leave `\"\"` if nothing specific needs pointing out. NEVER command the agent to stop searching or finish early — report gaps and leads objectively so the main agent decides when depth is sufficient.",
+        "3. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have now been settled by newer authoritative findings or superseded tentative guesses (return `[]` if none).",
     ])
     if memory_control:
         sections.extend([
-            "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
+            "4. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
             "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
             "   Weigh `estimated headroom`, BCG step heat, and prefix-cache cost:",
             "   - Raw fidelity & prefix-cache principle: verbatim history preserves maximum recall and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces full prose/tables with concise belief nodes (cached `/sources/Sx.txt` files stay readable via `find_in_source`/`read_source`).",
             "   - Prefer `\"hold\"` (`compact_step_ids: []`) whenever `estimated headroom` is still comfortable (plenty of steps left before the window limit) — even if several cold or settled steps exist, keeping raw history avoids unnecessary detail loss and cache resets. Choosing `\"hold\"` still refreshes the live `<task_state>` delivered to the agent immediately.",
             "   - Choose `\"compact\"` when `estimated headroom` is genuinely tightening and space must be reclaimed for upcoming turns (especially at a phase boundary). Once you decide to compact, consolidate ALL currently cold, settled, and `DEAD-END` steps together in a single sweep so subsequent turns can run undisturbed with high prefix-cache reuse.",
-            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions. Normally keep `HOT` steps and raw tables actively needed for `partial`/`missing` deliverables; however, if `estimated headroom` is nearly exhausted and cold steps alone cannot free enough budget, fold the earliest `HOT` steps first (their cached `/sources/Sx.txt` handles remain accessible) rather than letting the window overflow.",
+            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions (unless you also settle them via `resolved_conflict_ids`). Normally keep `HOT` steps and raw tables actively needed for `partial`/`missing` deliverables; however, if `estimated headroom` is nearly exhausted and cold steps alone cannot free enough budget, fold the earliest `HOT` steps first (their cached `/sources/Sx.txt` handles remain accessible) rather than letting the window overflow.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
-    sections.append("Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.")
+    sections.append("Never invent `[Bn]` or `[Rn]` IDs outside the lists above. Output raw JSON only.")
     return "\n".join(sections)
 
 
@@ -974,27 +930,22 @@ def parse_and_validate_organized_state(
     context_limit_tokens: int = 0,
     context_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Validate every ID and enforce grounding + anti-premature-stop + stagnation invariants."""
+    """Validate every ID and enforce grounding + monotonic conflict/compaction invariants."""
     parsed = _extract_json_dict(raw_text)
     if parsed is None:
         return None
 
     finding_by_id = {f["id"]: f for f in candidates.get("candidate_findings", ())}
     allowed_findings = set(finding_by_id)
-    allowed_gaps = {g["id"] for g in candidates.get("candidate_gaps", ())}
-    allowed_subtasks = {t["belief_id"] for t in candidates.get("active_subtasks", ())}
     allowed_all = set(candidates.get("all_node_ids", ()))
     all_evidence_ids = set(candidates.get("all_evidence_ids", ()))
     allowed_evidence = (
         allowed_findings
         | all_evidence_ids
-        | allowed_subtasks
-        | {c[0] for c in candidates.get("constraints", ())}
         | {a["id"] for a in candidates.get("failed_attempts", ())}
     )
 
     clean_deliverables: list[dict[str, Any]] = []
-    cited_findings: set[int] = set()
     raw_deliverables = parsed.get("deliverables")
     if isinstance(raw_deliverables, list):
         for entry in raw_deliverables[:8]:
@@ -1008,6 +959,8 @@ def parse_and_validate_organized_state(
                 i for i in (raw_eids if isinstance(raw_eids, list) else [])
                 if type(i) is int and i in allowed_evidence
             })
+            if len(eids) > 5:
+                eids = eids[-5:]
             status = str(entry.get("status") or "missing").strip().lower()
             if status not in {"covered", "partial", "missing", "blocked"}:
                 status = "missing"
@@ -1021,7 +974,6 @@ def parse_and_validate_organized_state(
                 "" if status == "covered"
                 else _sanitize_note(entry.get("missing_detail"), allowed_all, 110)
             )
-            cited_findings.update(i for i in eids if i in allowed_findings)
             clean_deliverables.append({
                 "item": item,
                 "status": status,
@@ -1029,60 +981,29 @@ def parse_and_validate_organized_state(
                 **({"missing_detail": missing_detail} if missing_detail else {}),
             })
 
-    # Protect concrete URL/source-ID/CSV leads from accidental pruning unless superseded by newer leads.
-    protected_leads = {
-        fid for fid, f in finding_by_id.items() if f.get("has_concrete_lead")
-    }
-    has_drop = isinstance(parsed.get("drop_finding_ids"), list)
-    has_keep = isinstance(parsed.get("keep_finding_ids"), list)
-    if has_drop:
-        dropped = {
-            i for i in parsed["drop_finding_ids"]
-            if type(i) is int and i in allowed_findings
-        } - protected_leads
-        keep_findings = (allowed_findings - dropped) | cited_findings
-    elif has_keep:
-        keep_findings = (
-            {
-                i for i in parsed["keep_finding_ids"]
-                if type(i) is int and i in allowed_findings
-            }
-            | cited_findings
-            | protected_leads
-        )
-    else:
+    if not clean_deliverables:
         return None
 
-    if allowed_findings and not keep_findings and not clean_deliverables:
-        return None
+    focus = _sanitize_note(
+        parsed.get("focus") or parsed.get("readiness_reason") or parsed.get("strategy_note"),
+        allowed_all,
+        200,
+    )
 
-    has_keep_gaps = isinstance(parsed.get("keep_gap_ids"), list)
-    has_retired_gaps = isinstance(parsed.get("retired_gap_ids"), list)
-    raw_keep_gaps = {
-        i for i in (parsed.get("keep_gap_ids") if has_keep_gaps else [])
-        if type(i) is int and i in allowed_gaps
+    prev_resolved = {
+        i for i in ((previous_organized or {}).get("resolved_conflict_ids") or ())
+        if type(i) is int
+    } if isinstance(previous_organized, dict) else set()
+    active_conflicts = candidates.get("conflicts") or []
+    allowed_conflict_ids = {c["id"] for c in active_conflicts if type(c.get("id")) is int}
+    raw_resolved = parsed.get("resolved_conflict_ids")
+    newly_resolved = {
+        i for i in (raw_resolved if isinstance(raw_resolved, list) else [])
+        if type(i) is int and i in allowed_conflict_ids
     }
-    raw_retired_gaps = {
-        i for i in (parsed.get("retired_gap_ids") if has_retired_gaps else [])
-        if type(i) is int and i in allowed_gaps
-    }
-    if has_keep_gaps:
-        keep_gaps = raw_keep_gaps - raw_retired_gaps
-        retired_gaps = allowed_gaps - keep_gaps
-    elif has_retired_gaps:
-        retired_gaps = raw_retired_gaps
-        keep_gaps = allowed_gaps - retired_gaps
-    else:
-        keep_gaps = set(allowed_gaps)
-        retired_gaps = set()
+    resolved_conflicts = prev_resolved | newly_resolved
 
-    raw_subtasks = parsed.get("completed_subtask_ids")
-    completed_subtasks = {
-        i for i in (raw_subtasks if isinstance(raw_subtasks, list) else [])
-        if type(i) is int and i in allowed_subtasks
-    }
-
-    # Honest stagnation accounting across BOTH assistant and tool evidence (never forcibly mutating missing -> blocked).
+    # Honest stagnation accounting across both assistant and tool evidence.
     covered_count = sum(1 for d in clean_deliverables if d["status"] == "covered")
     stagnant_cycles = 0
     if isinstance(previous_organized, dict):
@@ -1091,24 +1012,9 @@ def parse_and_validate_organized_state(
             if isinstance(d, dict) and d.get("status") == "covered"
         )
         prev_as_of = int(previous_organized.get("as_of_node_id", -1))
-        new_evidence_count = sum(1 for fid in (keep_findings | all_evidence_ids) if fid > prev_as_of)
+        new_evidence_count = sum(1 for fid in (allowed_findings | all_evidence_ids) if fid > prev_as_of)
         if covered_count <= prev_covered and new_evidence_count == 0:
             stagnant_cycles = int(previous_organized.get("stagnant_cycles", 0)) + 1
-
-    strategy_note = _sanitize_note(parsed.get("strategy_note"), allowed_all, 220)
-    readiness_reason = _sanitize_note(parsed.get("readiness_reason"), allowed_all, 180)
-    ready_to_write = bool(parsed.get("ready_to_write") is True)
-    searches_used = int((candidates.get("tool_counts") or {}).get("web_search", 0))
-
-    # Anti-premature-stop invariant: never signal ready_to_write if actionable missing deliverables remain.
-    if not clean_deliverables or any(d["status"] == "missing" for d in clean_deliverables):
-        ready_to_write = False
-    elif all(d["status"] == "blocked" for d in clean_deliverables):
-        ready_to_write = assistant_turns >= 14 and (stagnant_cycles >= 2 or searches_used >= 20)
-    elif not any(d["status"] == "covered" for d in clean_deliverables) or (
-        any(d["status"] == "partial" for d in clean_deliverables) and assistant_turns < 10
-    ):
-        ready_to_write = False
 
     out: dict[str, Any] = {
         "version": 1,
@@ -1117,13 +1023,8 @@ def parse_and_validate_organized_state(
         "trigger": trigger_reason,
         "stagnant_cycles": stagnant_cycles,
         "deliverables": clean_deliverables,
-        "keep_finding_ids": sorted(keep_findings),
-        "keep_gap_ids": sorted(keep_gaps),
-        "retired_gap_ids": sorted(retired_gaps),
-        "completed_subtask_ids": sorted(completed_subtasks),
-        "strategy_note": strategy_note,
-        "ready_to_write": ready_to_write,
-        "readiness_reason": readiness_reason,
+        "focus": focus,
+        "resolved_conflict_ids": sorted(resolved_conflicts),
     }
 
     if memory_control:
@@ -1137,9 +1038,19 @@ def parse_and_validate_organized_state(
         )
         latest_step = wm["latest_step"]
         prev_compacted = wm["compacted_set"]
-        conflict_steps = {
-            s for s, p in p_by_step.items() if p.get("has_unresolved_contradiction")
-        }
+        # Recompute still-active conflict steps after honoring newly resolved conflicts.
+        if active_conflicts:
+            conflict_steps = {
+                s
+                for c in active_conflicts
+                if c.get("id") not in resolved_conflicts
+                for s in (c.get("steps") or ())
+                if type(s) is int
+            }
+        else:
+            conflict_steps = {
+                s for s, p in p_by_step.items() if p.get("has_unresolved_contradiction")
+            }
         eligible_raw = {
             s for s in p_by_step
             if s < latest_step and s not in prev_compacted and s not in conflict_steps
@@ -1186,7 +1097,7 @@ def parse_and_validate_organized_state(
                 "est_tokens": p["est_tokens"],
                 "is_dead_end": p["is_dead_end"],
                 "last_reused_step": p["last_reused_step"],
-                "has_unresolved_contradiction": p["has_unresolved_contradiction"],
+                "has_unresolved_contradiction": p["step"] in conflict_steps,
             }
             for p in profiles
         ]
@@ -1213,7 +1124,11 @@ def organize_task_state(
     """Run one grounded organizer LLM call and return the validated overlay."""
     if not original_task.strip():
         return None
-    pool = candidates if candidates is not None else collect_organizer_candidates(snapshot)
+    pool = (
+        candidates
+        if candidates is not None
+        else collect_organizer_candidates(snapshot, previous_organized=previous_organized)
+    )
     memory_control = bool(organizer_cfg.get("memory_control"))
     context_limit_tokens = int(organizer_cfg.get("context_limit_tokens") or 0)
     prompt = build_organizer_prompt(

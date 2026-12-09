@@ -201,11 +201,17 @@ def _ensure_task_state_text(
     budget: int | None,
     *,
     already_visible_node_ids: Collection[int] = (),
+    current_step: int | None = None,
 ) -> tuple[str, list[int], list[int], list[str]]:
     state = snapshot.get("task_state")
     if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
         snapshot = {**snapshot, "task_state": build_task_state(snapshot)}
-    return render_task_state(snapshot, budget, already_visible_node_ids=already_visible_node_ids)
+    return render_task_state(
+        snapshot,
+        budget,
+        already_visible_node_ids=already_visible_node_ids,
+        current_step=current_step,
+    )
 
 
 def _assemble_with_prefix_and_tail(
@@ -646,18 +652,22 @@ def project_semantic_targeted(
         visible_nodes.extend(cached["node_ids"])
         visible_rels.extend(cached["relation_ids"])
 
-    # Selective dedup: skip role=="tool" findings already shown in compacted blocks OR
-    # still verbatim in uncompacted raw steps; always preserve assistant syntheses & sources.
-    visible_tool_nodes = {
-        nid for nid in visible_nodes if nodes.get(nid, {}).get("role") == "tool"
-    }
+    # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>
+    # blocks OR verbatim in uncompacted raw steps; only genuinely omitted steps resurface.
+    visible_all_nodes = set(visible_nodes)
     for snum, s_nids in grouped.items():
         if snum not in evicted_set:
-            for nid in s_nids:
-                if nodes.get(nid, {}).get("role") == "tool":
-                    visible_tool_nodes.add(nid)
+            visible_all_nodes.update(s_nids)
+    current_step = (
+        len(plan.all_step_turn_indices)
+        if plan.all_step_turn_indices
+        else sum(1 for m in messages if m.get("role") == "assistant")
+    )
     task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
-        snapshot, task_state_budget, already_visible_node_ids=visible_tool_nodes,
+        snapshot,
+        task_state_budget,
+        already_visible_node_ids=visible_all_nodes,
+        current_step=current_step,
     )
     task_msg: Message | None = (
         {"role": "developer", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None

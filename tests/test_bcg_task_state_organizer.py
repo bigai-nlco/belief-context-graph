@@ -94,57 +94,97 @@ def test_organizer_schema_is_opt_in_and_backwards_compatible() -> None:
     assert off_opts.to_dict()["task_state"] == {"enabled": True}
 
 
-def test_validation_strips_hallucinated_ids_and_prevents_premature_stop() -> None:
+def test_validation_strips_hallucinated_ids_and_enforces_grounding() -> None:
     snap = _sample_snapshot()
+    # Add a substantive factual conflict [R7] and a fake task-vs-evidence conflict [R8]
+    snap["nodes"].append(_node(42, "task", "Confirm OVX source list", turn_id=5))
+    snap["relations"] = [
+        {"id": 7, "from_id": 20, "to_id": 15, "type": "contradicts", "note": "Date range mismatch"},
+        {"id": 8, "from_id": 20, "to_id": 42, "type": "contradicts", "note": "Fake task conflict"},
+    ]
+    snap["task_state"] = build_task_state(snap)
     candidates = collect_organizer_candidates(snap)
+    # Only substantive evidence/conclusion conflict [R7] enters candidate conflicts; fake task conflict [R8] is ignored.
+    assert [c["id"] for c in candidates["conflicts"]] == [7]
+
     raw = json.dumps({
         "deliverables": [
-            {"item": "Definitions of VIX, GVZ, OVX", "status": "covered", "evidence_ids": [15, 99999]},
+            {"item": "Definitions of VIX, GVZ, OVX", "status": "covered",
+             "evidence_ids": [10, 15, 20, 40, 15, 99999]},
             # Claiming "covered" without valid evidence must downgrade to "missing".
             {"item": "Descriptive statistics & correlation matrix", "status": "covered", "evidence_ids": [88888],
              "missing_detail": "Need OVX data and stats"},
         ],
-        "keep_finding_ids": [20, 77777],  # 15 must be auto-retained because deliverable #1 cites it!
-        "keep_gap_ids": [24],
-        "retired_gap_ids": [22, 25],
-        "completed_subtask_ids": [12345],
-        "strategy_note": "Stop retrying DataHub [B30] [B99999]; use CBOE CSV instead.",
-        "ready_to_write": True,  # Must be forced False because deliverable #2 downgraded to missing!
-        "readiness_reason": "Focus on OVX download and stats calculation.",
+        "focus": "DataHub failed [B30] [B99999]; inspect CBOE CSV directly for OVX.",
+        "resolved_conflict_ids": [7, 999],
     })
     validated = parse_and_validate_organized_state(
         raw, candidates, assistant_turns=4, trigger_reason="initial"
     )
     assert validated is not None
     assert validated["deliverables"][0]["status"] == "covered"
-    assert validated["deliverables"][0]["evidence_ids"] == [15]
+    assert validated["deliverables"][0]["evidence_ids"] == [10, 15, 20, 40]
     assert validated["deliverables"][1]["status"] == "missing"
-    assert validated["keep_finding_ids"] == [15, 20]
-    assert validated["keep_gap_ids"] == [24]
-    assert set(validated["retired_gap_ids"]) == {22, 25}
-    assert validated["ready_to_write"] is False
-    assert "[B99999]" not in validated["strategy_note"] and "[B30]" in validated["strategy_note"]
+    assert "[B99999]" not in validated["focus"] and "[B30]" in validated["focus"]
+    assert validated["resolved_conflict_ids"] == [7]
+    assert "ready_to_write" not in validated
+    assert "keep_finding_ids" not in validated
 
 
-def test_render_task_state_applies_organizer_pruning_and_incremental_overlay() -> None:
+def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() -> None:
     snap = _sample_snapshot()
-    _baseline_text, baseline_ids, _, _ = render_task_state(snap, None)
-    assert 10 in baseline_ids and 22 in baseline_ids
+    # Add cached sources: one valid (120 lines, unread preview with noisy query string) + one 5-line stub
+    snap["nodes"].extend([
+        {
+            "id": 41, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
+            "extraction_method": "compact_llm_body_result", "source": {"turn_id": 4},
+            "source_cache": {
+                "source_id": "S1", "url": "https://cdn.cboe.com/data/OVX_History.csv?token=abc&foo=bar",
+                "python_path": "/sources/S1.txt", "total_lines": 120, "preview_truncated": True,
+            },
+            "belief": "CBOE OVX daily history starts 2007 [S1].",
+        },
+        {
+            "id": 42, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
+            "extraction_method": "compact_llm_body_result", "source": {"turn_id": 4},
+            "source_cache": {
+                "source_id": "S2", "url": "https://example.org/challenge?redirect=1",
+                "python_path": "/sources/S2.txt", "total_lines": 5, "preview_truncated": False,
+            },
+            "belief": "Stub redirect page.",
+        },
+        # Self-referential meta-chatter must be filtered from findings
+        _node(43, "conclusion", "Information in the earlier graph may be sufficient, making direct IDs unnecessary.", turn_id=4),
+    ])
+    snap["relations"] = [
+        {"id": 9, "from_id": 20, "to_id": 15, "type": "contradicts", "note": "Window count 2760 vs 2756"},
+    ]
+    snap["task_state"] = build_task_state(snap)
 
     candidates = collect_organizer_candidates(snap)
+    assert all(f["id"] != 43 for f in candidates["candidate_findings"])
+    assert [s["source_id"] for s in candidates["cached_sources"]] == ["S1"]  # 5-line stub S2 filtered out
+
+    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+
+    prompt = build_organizer_prompt("Compare VIX, GVZ, OVX.", candidates, None, assistant_turns=4)
+    assert "## UNRESOLVED CONFLICTS" in prompt and "[R9]" in prompt
+    assert "## CACHED SOURCES" in prompt and "S1 (120 lines, preview only — unread)" in prompt
+    assert "token=abc" not in prompt
+    assert "## ACTIVE SUBTASKS" not in prompt
+    assert "## CANDIDATE OPEN GAPS" not in prompt
+    assert "ready_to_write" not in prompt
+
     organized = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
-                {"item": "VIX & GVZ definitions and daily series", "status": "covered", "evidence_ids": [15, 20]},
-                {"item": "OVX series & correlation statistics", "status": "missing", "evidence_ids": [],
-                 "missing_detail": "Fetch OVX and run Python stats"},
+                {"item": "VIX & GVZ definitions and daily series", "status": "covered",
+                 "evidence_ids": [10, 15, 20, 40, 41]},
+                {"item": "OVX series & correlation statistics", "status": "partial", "evidence_ids": [41],
+                 "missing_detail": "Inspect S1 and compute summary stats"},
             ],
-            "keep_finding_ids": [15, 20],  # Prunes obsolete scaffolding B10
-            "keep_gap_ids": [24],          # Retires resolved B22 and duplicate B25
-            "retired_gap_ids": [22, 25],
-            "strategy_note": "DataHub CSV failed [B30]; fetch OVX from CBOE directly.",
-            "ready_to_write": False,
-            "readiness_reason": "Obtain OVX series and compute full/COVID statistics next.",
+            "focus": "Inspect S1 (/sources/S1.txt) for OVX series and reconcile [B20] vs [B15].",
+            "resolved_conflict_ids": [],
         }),
         candidates,
         assistant_turns=4,
@@ -153,34 +193,52 @@ def test_render_task_state_applies_organizer_pruning_and_incremental_overlay() -
     assert organized is not None
     snap["task_state"]["organized"] = organized
 
-    # Simulate an intermediate turn BEFORE the next organizer call (node_id > as_of_node_id=40):
-    snap["nodes"].append(
-        _node(45, "intermediate_conclusion",
-              "COVID-19 subsample VIX-GVZ correlation rose to 0.48 from 0.19.",
-              turn_id=9)
+    # Lag == 0 (just assessed): up to date
+    all_vis = {10, 15, 20, 40, 41, 42}
+    org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
+    assert "up to date through your latest turn" in org_fresh
+    assert "### Deliverables" in org_fresh
+    assert "### Unresolved conflicts" in org_fresh and "[R9]" in org_fresh
+    assert "### Earlier key findings" not in org_fresh  # All findings visible elsewhere -> zero duplication!
+    assert "### Cached sources" in org_fresh and "S1 (/sources/S1.txt, 120 lines, preview only — unread)" in org_fresh
+    assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
+    assert "token=abc" not in org_fresh  # Query string stripped
+    assert "### Recent blocked / failed attempts" in org_fresh and "[B30]" in org_fresh
+    assert "Subtasks:" not in org_fresh and "Open gaps" not in org_fresh and "Latest plan" not in org_fresh
+    assert "Readiness:" not in org_fresh
+    # Deliverable citations capped to at most 4 most recent IDs in rendering (no 30-ID waterfalls)
+    assert "[B15, B20, B40, B41]" in org_fresh and "[B10, B15" not in org_fresh
+
+    # Lag == 2 (two turns later before next organizer call): relative turn lag shown cleanly
+    org_lag, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
+    assert "assessed 2 turns ago — reconcile with your last 2 turns above" in org_lag
+
+    # Once Organizer resolves conflict [R9], it disappears from <task_state> and prompt carries previous focus/missing_detail
+    prompt2 = build_organizer_prompt("Compare VIX, GVZ, OVX.", candidates, organized, assistant_turns=6)
+    assert "## PREVIOUS ORGANIZED STATE" in prompt2
+    assert "Inspect S1 and compute summary stats" in prompt2
+    assert "Inspect S1 (/sources/S1.txt)" in prompt2
+
+    organized2 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": organized["deliverables"],
+            "focus": "Compute full-sample correlation matrix.",
+            "resolved_conflict_ids": [9],
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="interval",
+        previous_organized=organized,
     )
-    snap["task_state"] = build_task_state(snap)
-    snap["task_state"]["organized"] = organized
-
-    org_text, org_ids, _, _ = render_task_state(snap, None)
-    assert "Deliverable coverage (against original request; assessed through Step 4" in org_text
-    assert "[covered] VIX &amp; GVZ definitions and daily series [B15, B20]" in org_text
-    assert "Priority focus: Obtain OVX series and compute full/COVID statistics next." in org_text
-    assert "Strategy note: DataHub CSV failed [B30]; fetch OVX from CBOE directly." in org_text
-    assert 10 not in org_ids  # Obsolete FRED/WRDS speculation pruned
-    assert 15 in org_ids and "- [B15]" in org_text  # Cited evidence still prints its full body in Findings!
-    assert 20 in org_ids and "- [B20]" in org_text
-    assert 22 not in org_ids and 25 not in org_ids  # Resolved + duplicate gaps retired
-    assert 24 in org_ids  # Genuine open gap kept
-    assert 45 in org_ids and "- [B45]" in org_text  # Incremental finding > as_of_node_id preserved!
-
-    seeds = _active_task_state_seeds(snap, org_ids)
-    assert 22 not in seeds and 25 not in seeds and 24 in seeds
+    assert organized2 is not None and organized2["resolved_conflict_ids"] == [9]
+    snap["task_state"]["organized"] = organized2
+    org_resolved, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
+    assert "### Unresolved conflicts" not in org_resolved
 
 
 def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch: Any) -> None:
     cfg = normalize_organizer_config({"enabled": True, "min_turns": 2, "interval_turns": 2})
-    cands = {"max_node_id": 12, "candidate_findings": [{"id": 5}], "candidate_gaps": [], "raw_attempt_ids": []}
+    cands = {"max_node_id": 12, "candidate_findings": [{"id": 5}], "conflicts": [], "cached_sources": [], "raw_attempt_ids": []}
     assert should_organize_task_state(
         cfg, assistant_turns=1, last_organized_assistant_turn=0, candidates=cands, last_organized_node_id=-1
     ) == (False, "before_min_turns")
@@ -227,13 +285,8 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
             organizer_prompts.append(prompt)
             return json.dumps({
                 "deliverables": [{"item": "Compare A and B", "status": "covered", "evidence_ids": [1, 2]}],
-                "keep_finding_ids": [1, 2],
-                "keep_gap_ids": [],
-                "retired_gap_ids": [],
-                "completed_subtask_ids": [],
-                "strategy_note": "",
-                "ready_to_write": True,
-                "readiness_reason": "Both A and B metrics are verified.",
+                "focus": "Cross-check sample definitions for Metric A and Metric B.",
+                "resolved_conflict_ids": [],
             })
         text = turn_texts[min(extract_idx, len(turn_texts) - 1)]
         extract_idx += 1
@@ -277,7 +330,7 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
         {"problem_id": "org_test", "role": "assistant", "content": turn_texts[2]},
     ])
     assert len(organizer_prompts) == 1, "triggered once at assistant turn 2"
-    assert snap2["task_state"]["organized"]["ready_to_write"] is True
+    assert snap2["task_state"]["organized"]["focus"] == "Cross-check sample definitions for Metric A and Metric B."
     by_label = snap2["token_usage"]["by_label"]
     assert any("task_state_organizer" in k for k in by_label)
 
@@ -286,7 +339,7 @@ def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch
     assert len(organizer_prompts) == 1
 
 
-def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -> None:
+def test_tool_evidence_parity_and_honest_stagnation_accounting() -> None:
     snap = _sample_snapshot()
     # Add a distilled tool evidence node and a concrete CSV/source-index lead node.
     snap["nodes"].extend([
@@ -312,7 +365,7 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
     candidates["total_tool_calls"] = 28
     candidates["tool_counts"] = {"web_search": 22, "web_fetch": 6}
 
-    # 1) Concrete URL/S15.txt lead protection retains B21 and tool evidence B42 can cover deliverables.
+    # 1) Tool evidence B42 can cover deliverables cleanly.
     org1 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
@@ -320,25 +373,18 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "Unavailable raw series"},
             ],
-            "drop_finding_ids": [10, 21],
-            "keep_gap_ids": [24],
-            "retired_gap_ids": [22, 25],
-            "strategy_note": "",
-            "ready_to_write": False,
-            "readiness_reason": "Try direct CSV.",
+            "focus": "Try direct CSV download for remaining daily series.",
+            "resolved_conflict_ids": [],
         }),
         candidates,
         assistant_turns=12,
         trigger_reason="interval",
     )
     assert org1 is not None
-    assert 10 not in org1["keep_finding_ids"]
-    assert 21 in org1["keep_finding_ids"]
     assert 42 in org1["deliverables"][0]["evidence_ids"]
     assert org1["stagnant_cycles"] == 0
 
-    # 2) Stagnation accounting tracks cycles honestly WITHOUT forcibly mutating "missing" into "blocked"
-    #    or fabricating ready_to_write=True when deliverables are still missing.
+    # 2) Stagnation accounting tracks cycles honestly WITHOUT forcibly mutating "missing" into "blocked".
     org2 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
@@ -346,16 +392,15 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "No full daily series"},
             ],
-            "drop_finding_ids": [10],
-            "keep_gap_ids": [24],
-            "retired_gap_ids": [22, 25],
+            "focus": "Check alternative public repositories.",
+            "resolved_conflict_ids": [],
         }),
         candidates,
         assistant_turns=16,
         trigger_reason="interval",
         previous_organized=org1,
     )
-    assert org2 is not None and org2["stagnant_cycles"] == 1 and org2["ready_to_write"] is False
+    assert org2 is not None and org2["stagnant_cycles"] == 1
 
     org3 = parse_and_validate_organized_state(
         json.dumps({
@@ -364,9 +409,8 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
                 {"item": "13-index daily series", "status": "missing", "evidence_ids": [],
                  "missing_detail": "No full daily series"},
             ],
-            "drop_finding_ids": [10],
-            "keep_gap_ids": [24],
-            "retired_gap_ids": [22, 25],
+            "focus": "Document series availability gap.",
+            "resolved_conflict_ids": [],
         }),
         candidates,
         assistant_turns=20,
@@ -376,9 +420,9 @@ def test_tool_evidence_parity_concrete_lead_protection_and_no_false_blocking() -
     assert org3 is not None
     assert org3["stagnant_cycles"] == 2
     assert org3["deliverables"][1]["status"] == "missing"
-    assert org3["ready_to_write"] is False
 
     snap["task_state"]["organized"] = org3
+    # When already_visible_node_ids is empty (e.g. omitted early history), key omitted findings resurface.
     rendered, ids, _, _ = render_task_state(snap, None)
     assert 42 in ids and "StVG §18" in rendered
     assert "[missing] 13-index daily series" in rendered
@@ -537,6 +581,32 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert ma["decision"] == "compact"
     assert ma["newly_compacted_step_ids"] == [2, 3]
     assert ma["compacted_step_ids"] == [2, 3]
+
+    # Resolving conflict [R2] immediately unlocks Step 4 for compaction in the same or later cycle!
+    org_resolved_conflict = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
+                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
+            ],
+            "focus": "Investigate Domain Y next.",
+            "resolved_conflict_ids": [2],
+            "memory_action": {
+                "decision": "compact",
+                "compact_step_ids": [4],
+                "reason": "Conflict R2 settled by S1 table; Step 4 can now be folded",
+            },
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="phase_boundary_event",
+        memory_control=True,
+        context_limit_tokens=53248,
+    )
+    assert org_resolved_conflict is not None
+    assert org_resolved_conflict["resolved_conflict_ids"] == [2]
+    assert org_resolved_conflict["memory_action"]["decision"] == "compact"
+    assert org_resolved_conflict["memory_action"]["newly_compacted_step_ids"] == [4]
 
     # Guardrail 2: respects autonomous model decision without hardcoded ratio overrides;
     # only converts to hold when zero eligible steps survive filtering (e.g., latest/conflict only).

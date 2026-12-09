@@ -445,7 +445,11 @@ class StreamingBeliefBuilder:
 
         cfg = normalize_organizer_config(self.options.task_state_organizer)
         snap = self.graph.snapshot()
-        candidates = collect_organizer_candidates(snap, trajectory=self._trajectory)
+        candidates = collect_organizer_candidates(
+            snap,
+            trajectory=self._trajectory,
+            previous_organized=self.graph.task_state_organized,
+        )
         should_run, reason = should_organize_task_state(
             cfg,
             assistant_turns=assistant_turns,
@@ -522,10 +526,8 @@ class StreamingBeliefBuilder:
                 "trigger": reason,
                 "seconds": elapsed,
                 "deliverables": len(organized["deliverables"]),
-                "kept_findings": len(organized["keep_finding_ids"]),
-                "kept_gaps": len(organized["keep_gap_ids"]),
-                "retired_gaps": len(organized["retired_gap_ids"]),
-                "ready_to_write": organized["ready_to_write"],
+                "resolved_conflicts": len(organized.get("resolved_conflict_ids") or ()),
+                "has_focus": bool(organized.get("focus")),
                 **(
                     {"memory_action": organized["memory_action"]}
                     if isinstance(organized.get("memory_action"), dict)
@@ -541,10 +543,11 @@ class StreamingBeliefBuilder:
         )
         hs_val = (self._client_context_state or {}).get("headroom_steps")
         hs_str = f" headroom={hs_val}s" if isinstance(hs_val, (int, float)) else ""
+        cov_n = sum(1 for d in organized["deliverables"] if d.get("status") == "covered")
         print(
             f"  [task-state-organizer] model={org_model} step={assistant_turns} trigger={reason} "
-            f"findings={len(organized['keep_finding_ids'])} gaps={len(organized['keep_gap_ids'])} "
-            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']}{ma_str}{hs_str} ({elapsed:.2f}s)"
+            f"deliv={cov_n}/{len(organized['deliverables'])} "
+            f"resolved_conflicts={len(organized.get('resolved_conflict_ids') or ())}{ma_str}{hs_str} ({elapsed:.2f}s)"
         )
         return True
 
