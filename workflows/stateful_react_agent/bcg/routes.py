@@ -1,17 +1,19 @@
 """Pluggable BCG context architectures sharing one graph, TSG, and token-window foundation.
 
-Four clean routes are supported alongside the existing ``legacy`` compaction view:
+Five clean routes are supported alongside the existing ``legacy`` compaction view:
+  - ``semantic_targeted`` (Route T): BCG/TSG-guided non-contiguous in-place folding of
+    settled steps into immutable confidence-free ``v1`` ``<belief_graph>`` blocks, with
+    hot/active steps kept verbatim and a live trailing ``role="developer"`` ``<task_state>``.
   - ``watermark`` (Route W): Lazy token-watermark compaction; keeps raw history verbatim
-    up to a high watermark, then batch-evicts oldest steps into immutable fact blocks.
+    up to a high watermark, then batch-evicts oldest steps into immutable ``v1`` blocks.
   - ``graph_workspace`` (Route A): True Graph-as-State; periodically consolidates all
     prior steps into a single task/topic-clustered Knowledge Graph workspace (frozen
     between checkpoints for prefix cache reuse), with 1..K recent raw turns after it.
   - ``subgraph_retrieval`` (Route B): Task & entity k-hop subgraph projection during
     exploration, automatically expanding to the full deduplicated evidence graph for
     report synthesis.
-  - ``delta_stream`` (Route C): Dual-layer graph; immutable append-only step fact
-    deltas (stripped of tool-call boilerplate & dynamic confidence) as the prefix,
-    followed by the live evolving global ``<task_state>``.
+  - ``delta_stream`` (Route C): Dual-layer graph; immutable append-only ``v1`` step
+    blocks as the prefix, followed by the live evolving global ``<task_state>``.
 """
 
 from __future__ import annotations
@@ -109,20 +111,6 @@ def _dedup_node_ids(
             seen_sigs.append(sig)
         kept.append(nid)
     return sorted(kept)
-
-
-def _is_substantive_fact(node: dict[str, Any]) -> bool:
-    """True for factual evidence/conclusions/tasks worth carrying in compact graph blocks."""
-    if _v1_action(node) or _v1_blocked_result(node):
-        return False
-    if node.get("extraction_method") == "rule_tool_call":
-        return False
-    role = node.get("task_role")
-    if role in {"conclusion", "decision"}:
-        return True
-    if role == "evidence":
-        return is_eligible_finding_node(node)
-    return role in {"task", "progress"}
 
 
 def _relations_between(
@@ -263,6 +251,54 @@ def _assemble_with_prefix_and_tail(
     return result
 
 
+def _project_compacted_step_blocks(
+    step_nums: list[int],
+    plan: Projection,
+    grouped: dict[int, list[int]],
+    nodes: dict[int, dict[str, Any]],
+    all_rels: list[dict[str, Any]],
+    *,
+    frozen_blocks: dict[int, dict[str, Any]],
+    node_steps: dict[int, int],
+    omit_through: int,
+) -> tuple[list[dict[str, Any]], dict[int, Message], list[int], list[int]]:
+    """Render and cache immutable step blocks for a sequence of compacted steps."""
+    compacted: list[dict[str, Any]] = []
+    replacements: dict[int, Message] = {}
+    visible_nodes: list[int] = []
+    visible_rels: list[int] = []
+
+    for idx, step_num in enumerate(step_nums):
+        if step_num <= omit_through:
+            continue
+        cached = frozen_blocks.get(step_num)
+        if cached is None:
+            step_nids = grouped.get(step_num, [])
+            step_nids_set = set(step_nids)
+            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
+            block_text, kept_nids, kept_rids = _render_immutable_step_delta(
+                step_num, step_nids, nodes, step_rels, node_steps=node_steps,
+            )
+            cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
+            frozen_blocks[step_num] = cached
+        if not cached["content"]:
+            continue
+        pos = plan.evicted_step_message_indices[idx]
+        replacements[pos] = {"role": "user", "content": cached["content"]}
+        compacted.append({
+            "agent_step": step_num,
+            "original_message_index": pos,
+            "graph_turn_ids": [i + 1 for i in plan.evicted_step_turn_indices[idx]],
+            "role": "user",
+            "content": cached["content"],
+            "node_ids": cached["node_ids"],
+            "relation_ids": cached["relation_ids"],
+        })
+        visible_nodes.extend(cached["node_ids"])
+        visible_rels.extend(cached["relation_ids"])
+    return compacted, replacements, visible_nodes, visible_rels
+
+
 # =====================================================================
 # Route C: Dual-Layer Graph (Immutable Fact Delta Stream + Live TSG)
 # =====================================================================
@@ -304,44 +340,20 @@ def project_delta_stream(
         and e.get("from_id") in nodes and e.get("to_id") in nodes
     ]
 
-    compacted: list[dict[str, Any]] = []
-    replacements: dict[int, Message] = {}
-    visible_nodes: list[int] = []
-    visible_rels: list[int] = []
-
     node_steps = _node_step_owners_from_plan(snapshot, plan)
     for nid, step_idx in owners.items():
         node_steps.setdefault(nid, step_idx + 1)
 
-    for step_idx in range(plan.evicted_steps):
-        step_num = step_idx + 1
-        if step_num <= omit_through:
-            continue
-        cached = frozen_blocks.get(step_num)
-        if cached is None:
-            step_nids = grouped.get(step_num, [])
-            step_nids_set = set(step_nids)
-            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
-            block_text, kept_nids, kept_rids = _render_immutable_step_delta(
-                step_num, step_nids, nodes, step_rels, node_steps=node_steps,
-            )
-            cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
-            frozen_blocks[step_num] = cached
-        if not cached["content"]:
-            continue
-        pos = plan.evicted_step_message_indices[step_idx]
-        replacements[pos] = {"role": "user", "content": cached["content"]}
-        compacted.append({
-            "agent_step": step_num,
-            "original_message_index": pos,
-            "graph_turn_ids": [i + 1 for i in plan.evicted_step_turn_indices[step_idx]],
-            "role": "user",
-            "content": cached["content"],
-            "node_ids": cached["node_ids"],
-            "relation_ids": cached["relation_ids"],
-        })
-        visible_nodes.extend(cached["node_ids"])
-        visible_rels.extend(cached["relation_ids"])
+    compacted, replacements, visible_nodes, visible_rels = _project_compacted_step_blocks(
+        list(range(1, plan.evicted_steps + 1)),
+        plan,
+        grouped,
+        nodes,
+        all_rels,
+        frozen_blocks=frozen_blocks,
+        node_steps=node_steps,
+        omit_through=omit_through,
+    )
 
     cache_key = (plan.evicted_steps, omit_through)
     if (
@@ -647,39 +659,16 @@ def project_semantic_targeted(
         and e.get("from_id") in nodes and e.get("to_id") in nodes
     ]
 
-    compacted: list[dict[str, Any]] = []
-    replacements: dict[int, Message] = {}
-    visible_nodes: list[int] = []
-    visible_rels: list[int] = []
-
-    for idx, step_num in enumerate(step_nums):
-        if step_num <= omit_through:
-            continue
-        cached = frozen_blocks.get(step_num)
-        if cached is None:
-            step_nids = grouped.get(step_num, [])
-            step_nids_set = set(step_nids)
-            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
-            block_text, kept_nids, kept_rids = _render_immutable_step_delta(
-                step_num, step_nids, nodes, step_rels, node_steps=owners,
-            )
-            cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
-            frozen_blocks[step_num] = cached
-        if not cached["content"]:
-            continue
-        pos = plan.evicted_step_message_indices[idx]
-        replacements[pos] = {"role": "user", "content": cached["content"]}
-        compacted.append({
-            "agent_step": step_num,
-            "original_message_index": pos,
-            "graph_turn_ids": [i + 1 for i in plan.evicted_step_turn_indices[idx]],
-            "role": "user",
-            "content": cached["content"],
-            "node_ids": cached["node_ids"],
-            "relation_ids": cached["relation_ids"],
-        })
-        visible_nodes.extend(cached["node_ids"])
-        visible_rels.extend(cached["relation_ids"])
+    compacted, replacements, visible_nodes, visible_rels = _project_compacted_step_blocks(
+        step_nums,
+        plan,
+        grouped,
+        nodes,
+        all_rels,
+        frozen_blocks=frozen_blocks,
+        node_steps=owners,
+        omit_through=omit_through,
+    )
 
     # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>
     # blocks OR verbatim in uncompacted raw steps; only genuinely omitted steps resurface.

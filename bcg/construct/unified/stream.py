@@ -77,13 +77,33 @@ from .source_policy import tool_source_metadata
 
 BELIEF_ROLES = {"user", "assistant", "tool"}
 
-_SOURCE_ID_REF_RE = re.compile(r"\b(S\d{1,3})\b")
 _SOURCE_PATH_REF_RE = re.compile(r"/sources/(S\d{1,3})\.txt\b", re.I)
 _SOURCE_CREATED_RE = re.compile(
     r"\[Source\s+(S\d{1,3})\b|cached\s+as\s+(S\d{1,3})\b|/sources/(S\d{1,3})\.txt\b",
     re.I,
 )
 _URL_REF_RE = re.compile(r"https?://[^\s\])>\"',]+")
+
+
+def _extract_tool_call_source_refs(args: Any) -> set[str]:
+    """Collect cached source IDs (`S1`, `S2`, ...) referenced by a tool call's arguments."""
+    if not isinstance(args, dict):
+        return set()
+    ref_sids: set[str] = set()
+    raw_sid = args.get("source_id")
+    if isinstance(raw_sid, str) and raw_sid.strip():
+        ref_sids.add(raw_sid.strip().upper())
+    raw_sids = args.get("source_ids")
+    if isinstance(raw_sids, list):
+        for item in raw_sids:
+            if isinstance(item, str) and item.strip():
+                ref_sids.add(item.strip().upper())
+    for key in ("code", "script", "command", "path", "file_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            for m in _SOURCE_PATH_REF_RE.finditer(val):
+                ref_sids.add(m.group(1).upper())
+    return ref_sids
 
 
 def _normalize_ref_url(url: str) -> str:
@@ -1953,22 +1973,7 @@ class StreamingBeliefBuilder:
             if role == "assistant" and node.get("extraction_method") == "rule_tool_call":
                 args = node.get("tool_arguments") or {}
                 tname = str(node.get("tool_name") or "")
-                ref_sids: set[str] = set()
-                if isinstance(args, dict):
-                    raw_sid = args.get("source_id")
-                    if isinstance(raw_sid, str) and raw_sid.strip():
-                        ref_sids.add(raw_sid.strip().upper())
-                    raw_sids = args.get("source_ids")
-                    if isinstance(raw_sids, list):
-                        for item in raw_sids:
-                            if isinstance(item, str) and item.strip():
-                                ref_sids.add(item.strip().upper())
-                    for key in ("code", "script", "command", "path", "file_path"):
-                        val = args.get(key)
-                        if isinstance(val, str) and val:
-                            for m in _SOURCE_PATH_REF_RE.finditer(val):
-                                ref_sids.add(m.group(1).upper())
-                for sid in sorted(ref_sids):
+                for sid in sorted(_extract_tool_call_source_refs(args)):
                     anchor = sid_anchor.get(sid)
                     if anchor is not None and anchor != nid:
                         proposed.append(

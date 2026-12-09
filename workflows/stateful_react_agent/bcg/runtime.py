@@ -403,6 +403,87 @@ def _with_system_memory(messages: list[Message], memory: str) -> list[Message]:
     return result
 
 
+def _build_compaction_context_guide(
+    settings: BCGSettings,
+    render_style: str,
+    intro: str,
+    use: str,
+) -> str:
+    """Build the system-level context guide matching the active compaction route."""
+    route = settings.compaction_route
+    if route == "graph_workspace":
+        return (
+            "<context_blocks_guide>\n"
+            "All user inputs remain verbatim. Completed earlier research steps are periodically "
+            "consolidated into one structured <belief_graph_workspace> block organized by deliverables, "
+            "emergent subtasks, and topic/entity-clustered evidence (with exact figures and [Sx url] "
+            "provenance), contradictions, and deduplicated failed attempts. The most recent raw "
+            "interactions follow verbatim after the workspace.\n"
+            "Use [Bn] entries and [Sx url] links directly when synthesizing; call bcg_recover(node_id) "
+            "only if you need verbatim original text beyond what is shown.\n"
+            "</context_blocks_guide>"
+        )
+    if route == "subgraph_retrieval":
+        return (
+            "<context_blocks_guide>\n"
+            "All user inputs remain verbatim. Completed interactions older than the last "
+            f"{settings.recent_turns} are stored in your Belief Context Graph. During exploration, "
+            "<belief_graph> projects the most relevant k-hop task/entity subgraph for your current focus; "
+            "as deliverables are covered for final synthesis, it expands to the full deduplicated evidence "
+            "graph with [Sx url] provenance. <task_state> tracks global deliverable coverage, open subtasks, "
+            "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
+            "</context_blocks_guide>"
+        )
+    if route in {"delta_stream", "watermark", "semantic_targeted"}:
+        if route == "semantic_targeted":
+            mode_desc = (
+                "Settled, superseded, or dead-end completed steps are selectively folded in-place "
+                "into immutable <belief_graph> step blocks, while actively referenced working steps "
+                "remain verbatim in their original positions."
+            )
+        elif route == "watermark":
+            mode_desc = (
+                "When total context nears the window watermark, the oldest completed steps are batch-archived "
+                "into immutable <belief_graph> step blocks; newer interactions remain verbatim."
+            )
+        else:
+            mode_desc = (
+                f"Completed interactions older than the last {settings.recent_turns} are archived as "
+                "immutable <belief_graph> step blocks; recent interactions remain verbatim."
+            )
+        return (
+            "<context_blocks_guide>\n"
+            f"All user inputs remain verbatim. {mode_desc} Each <belief_graph> block uses chronological "
+            "Step N headings with Thought: nodes, compact tool actions (→ BLOCKED marks unsuccessful "
+            "calls), paired Findings: carrying [Sx url] provenance, and inline semantic relations "
+            "([Bfrom] depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
+            "with (Step K) or (user request)).\n"
+            "The trailing <task_state> developer message provides live propagated confidence tiers, "
+            "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
+            "backbone, cached sources (/sources/Sx.txt), and deduplicated failed attempts.\n"
+            "When a cached source is marked 'preview only — unread' or you need exact methodology, "
+            "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
+            "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
+            "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
+            "repeating broad web searches. Call bcg_recover(node_id) if you need verbatim raw text "
+            "for an archived [Bn] node.\n"
+            "</context_blocks_guide>"
+        )
+    if render_style in GUIDE_BY_STYLE:
+        guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(
+            _GRAPH_USE_GUIDE, use, 1
+        )
+        if render_style == "v1":
+            guide = guide.replace(_V1_RELATIVE_STEPS, _V1_ABSOLUTE_STEPS, 1)
+        return guide
+    return (
+        "<context_blocks_guide>\n" + intro
+        + "\n\nA belief is a self-contained claim or reasoning unit, not a verified fact.\n"
+        + _NUMERIC_CONFIDENCE_GUIDE + "\n" + _RELATION_GUIDE
+        + "\n\n" + use + "\n</context_blocks_guide>"
+    )
+
+
 class BCGMemory:
     """One session's graph ledger. Only acknowledged history may be omitted."""
 
@@ -495,76 +576,9 @@ class BCGMemory:
                 "queries were already tried, do not repeat near-duplicate searches—use web_fetch on "
                 "promising non-blocked URLs in Findings or pivot to uncovered subjects and mechanisms.",
             )
-            if render_style in GUIDE_BY_STYLE:
-                self.context_guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(
-                    _GRAPH_USE_GUIDE, use, 1)
-                if render_style == "v1":
-                    self.context_guide = self.context_guide.replace(_V1_RELATIVE_STEPS, _V1_ABSOLUTE_STEPS, 1)
-            else:
-                self.context_guide = (
-                    "<context_blocks_guide>\n" + intro
-                    + "\n\nA belief is a self-contained claim or reasoning unit, not a verified fact.\n"
-                    + _NUMERIC_CONFIDENCE_GUIDE + "\n" + _RELATION_GUIDE
-                    + "\n\n" + use + "\n</context_blocks_guide>"
-                )
-            if settings.compaction_route == "graph_workspace":
-                self.context_guide = (
-                    "<context_blocks_guide>\n"
-                    "All user inputs remain verbatim. Completed earlier research steps are periodically "
-                    "consolidated into one structured <belief_graph_workspace> block organized by deliverables, "
-                    "emergent subtasks, and topic/entity-clustered evidence (with exact figures and [Sx url] "
-                    "provenance), contradictions, and deduplicated failed attempts. The most recent raw "
-                    "interactions follow verbatim after the workspace.\n"
-                    "Use [Bn] entries and [Sx url] links directly when synthesizing; call bcg_recover(node_id) "
-                    "only if you need verbatim original text beyond what is shown.\n"
-                    "</context_blocks_guide>"
-                )
-            elif settings.compaction_route == "subgraph_retrieval":
-                self.context_guide = (
-                    "<context_blocks_guide>\n"
-                    "All user inputs remain verbatim. Completed interactions older than the last "
-                    f"{settings.recent_turns} are stored in your Belief Context Graph. During exploration, "
-                    "<belief_graph> projects the most relevant k-hop task/entity subgraph for your current focus; "
-                    "as deliverables are covered for final synthesis, it expands to the full deduplicated evidence "
-                    "graph with [Sx url] provenance. <task_state> tracks global deliverable coverage, open subtasks, "
-                    "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
-                    "</context_blocks_guide>"
-                )
-            elif settings.compaction_route in {"delta_stream", "watermark", "semantic_targeted"}:
-                if settings.compaction_route == "semantic_targeted":
-                    mode_desc = (
-                        "Settled, superseded, or dead-end completed steps are selectively folded in-place "
-                        "into immutable <belief_graph> step blocks, while actively referenced working steps "
-                        "remain verbatim in their original positions."
-                    )
-                elif settings.compaction_route == "watermark":
-                    mode_desc = (
-                        "When total context nears the window watermark, the oldest completed steps are batch-archived "
-                        "into immutable <belief_graph> step blocks; newer interactions remain verbatim."
-                    )
-                else:
-                    mode_desc = (
-                        f"Completed interactions older than the last {settings.recent_turns} are archived as "
-                        "immutable <belief_graph> step blocks; recent interactions remain verbatim."
-                    )
-                self.context_guide = (
-                    "<context_blocks_guide>\n"
-                    f"All user inputs remain verbatim. {mode_desc} Each <belief_graph> block uses chronological "
-                    "Step N headings with Thought: nodes, compact tool actions (→ BLOCKED marks unsuccessful "
-                    "calls), paired Findings: carrying [Sx url] provenance, and inline semantic relations "
-                    "([Bfrom] depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
-                    "with (Step K) or (user request)).\n"
-                    "The trailing <task_state> developer message provides live propagated confidence tiers, "
-                    "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
-                    "backbone, cached sources (/sources/Sx.txt), and deduplicated failed attempts.\n"
-                    "When a cached source is marked 'preview only — unread' or you need exact methodology, "
-                    "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
-                    "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
-                    "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
-                    "repeating broad web searches. Call bcg_recover(node_id) if you need verbatim raw text "
-                    "for an archived [Bn] node.\n"
-                    "</context_blocks_guide>"
-                )
+            self.context_guide = _build_compaction_context_guide(
+                settings, render_style, intro, use,
+            )
         self.directory = directory
         self.scope = _digest({"scope": scope, "url": settings.url})
         self.backend = backend or HttpGraphBackend(settings.url, settings.timeout, settings.api_key)
@@ -1026,6 +1040,33 @@ class BCGMemory:
         except OSError:
             logger.warning("BCG request audit could not be written")
 
+    async def _prepare_semantic_targeted_plan(
+        self,
+        messages: list[Message],
+        plan: Projection,
+        event: dict[str, Any],
+    ) -> Projection:
+        """Ingest turns with live context telemetry and reconcile TSG-selected compacted steps."""
+        if plan.turns and plan.total_steps > 0:
+            ctx_state = self._build_client_context_state(messages, plan)
+            event["client_context_state"] = ctx_state
+            event["graph_turns_written"] = await self._ingest(plan.turns, context_state=ctx_state)
+        from .routes import resolve_semantic_targeted_steps
+
+        prev_compacted = set(self._targeted_compacted_steps)
+        self._targeted_compacted_steps, self._targeted_decision_meta = resolve_semantic_targeted_steps(
+            messages,
+            self.snapshot,
+            current_compacted=self._targeted_compacted_steps,
+            frozen_blocks=self._frozen_blocks,
+            input_limit=self.settings.input_limit_tokens,
+            total_steps=plan.total_steps,
+        )
+        if self._targeted_compacted_steps != prev_compacted:
+            self._last_compaction_step = plan.total_steps
+            await self._persist()
+        return self._plan_for_route(messages, update_state=False)
+
     async def prepare(self, messages: list[Message], *, record: bool = True) -> list[Message]:
         async with self.lock:
             self._tag_untracked_loop_nudges(messages)
@@ -1056,25 +1097,7 @@ class BCGMemory:
                 if self.calls < self.retry_at:
                     raise GraphError("graph_retry_cooldown")
                 if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
-                    if plan.turns and plan.total_steps > 0:
-                        ctx_state = self._build_client_context_state(messages, plan)
-                        event["client_context_state"] = ctx_state
-                        event["graph_turns_written"] = await self._ingest(plan.turns, context_state=ctx_state)
-                    from .routes import resolve_semantic_targeted_steps
-
-                    prev_compacted = set(self._targeted_compacted_steps)
-                    self._targeted_compacted_steps, self._targeted_decision_meta = resolve_semantic_targeted_steps(
-                        messages,
-                        self.snapshot,
-                        current_compacted=self._targeted_compacted_steps,
-                        frozen_blocks=self._frozen_blocks,
-                        input_limit=self.settings.input_limit_tokens,
-                        total_steps=plan.total_steps,
-                    )
-                    if self._targeted_compacted_steps != prev_compacted:
-                        self._last_compaction_step = plan.total_steps
-                        await self._persist()
-                    plan = self._plan_for_route(messages, update_state=False)
+                    plan = await self._prepare_semantic_targeted_plan(messages, plan, event)
                 elif self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
                     event["graph_turns_written"] = await self._ingest(plan.turns)
                 event["problem_id"] = self.problem_id

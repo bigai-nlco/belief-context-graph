@@ -1,13 +1,18 @@
-"""Grounded LLM task-state organizer for Unified BCG.
+"""Grounded LLM Reasoning & Synthesis Advisor (TSG Organizer) for Unified BCG.
 
-Inspects the structured BCG candidate pool anchored to real ``[Bn]`` belief IDs,
-``[Rn]`` conflict edges, ``Sx`` cached sources, and ``ROOT`` (the original user
-request), then emits a compact validated JSON overlay:
-  * deliverable checklist mapped to supporting ``[Bn]`` IDs (`covered` /
-    `partial` / `missing` / `blocked`),
-  * concise tactical ``focus`` (objective priority / unread source / caution),
+Inspects the structured BCG candidate pool anchored to real ``[Bn]`` belief IDs
+(carrying propagated confidence tiers, source authority, independent source
+counts, and conflict taint chains), ``[Rn]`` conflict edges, ``Sx`` cached
+sources, and ``ROOT`` (the original user request), then emits a compact
+validated JSON overlay:
+  * deliverable checklist mapped to supporting ``[Bn]`` IDs (``strong`` /
+    ``partial`` / ``contested`` / ``missing`` / ``blocked``),
+  * ``verify_finding_ids`` (0–3 genuinely low-confidence or conflict-tainted
+    claims worth checking; untainted high-confidence nodes are excluded),
+  * ``backbone_finding_ids`` (0–8 high-value reasoning anchors for synthesis),
+  * constructive tactical/synthesis ``focus``,
   * ``resolved_conflict_ids`` retiring contradictions settled by newer evidence,
-  * optional autonomous ``memory_action`` (`hold` vs targeted `compact`).
+  * optional autonomous ``memory_action`` (``hold`` vs batched ``compact``).
 
 Every output ID is verified against the candidate snapshot; invalid IDs are
 dropped and malformed responses fall back cleanly without failing the turn.
@@ -141,16 +146,11 @@ def resolve_organizer_endpoint(
     )
 
 
-def _collect_step_profiles(
-    snapshot: dict[str, Any],
+def _map_turns_to_steps(
     nodes: dict[int, dict[str, Any]],
-    *,
-    eligible_finding_ids: set[int],
-    closed_gap_sources: set[int],
-    unresolved_conflicts: list[dict[str, Any]] | None = None,
-    trajectory: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], dict[int, int]]:
-    """Build deterministic per-step profiles from BCG nodes, edges, and raw turn lengths."""
+    trajectory: list[dict[str, Any]] | None,
+) -> tuple[dict[int, int], dict[int, list[int]], dict[int, int]]:
+    """Map raw turn indices to 1-based Agent step numbers and raw character counts."""
     turn_to_step: dict[int, int] = {}
     step_turn_ids: dict[int, list[int]] = {}
     step_raw_chars: dict[int, int] = {}
@@ -169,28 +169,41 @@ def _collect_step_profiles(
                 step_turn_ids[step].append(flat_idx)
                 step_raw_chars[step] = step_raw_chars.get(step, 0) + len(content)
                 turn_to_step[flat_idx] = step
-    else:
-        # Derive steps directly from snapshot nodes when raw trajectory is absent.
-        turns_by_idx: dict[int, list[dict[str, Any]]] = {}
-        for n in nodes.values():
-            t = _turn(n)
-            if t is not None:
-                turns_by_idx.setdefault(t, []).append(n)
-        step = 0
-        for tidx in sorted(turns_by_idx):
-            t_nodes = turns_by_idx[tidx]
-            roles = {str(n.get("role") or "").lower() for n in t_nodes}
-            chars = sum(len(str(n.get("belief") or n.get("decision") or "")) for n in t_nodes)
-            if "assistant" in roles:
-                step += 1
-                step_turn_ids[step] = [tidx]
-                step_raw_chars[step] = chars
-                turn_to_step[tidx] = step
-            elif "tool" in roles and step > 0:
-                step_turn_ids[step].append(tidx)
-                step_raw_chars[step] = step_raw_chars.get(step, 0) + chars
-                turn_to_step[tidx] = step
+        return turn_to_step, step_turn_ids, step_raw_chars
 
+    turns_by_idx: dict[int, list[dict[str, Any]]] = {}
+    for n in nodes.values():
+        t = _turn(n)
+        if t is not None:
+            turns_by_idx.setdefault(t, []).append(n)
+    step = 0
+    for tidx in sorted(turns_by_idx):
+        t_nodes = turns_by_idx[tidx]
+        roles = {str(n.get("role") or "").lower() for n in t_nodes}
+        chars = sum(len(str(n.get("belief") or n.get("decision") or "")) for n in t_nodes)
+        if "assistant" in roles:
+            step += 1
+            step_turn_ids[step] = [tidx]
+            step_raw_chars[step] = chars
+            turn_to_step[tidx] = step
+        elif "tool" in roles and step > 0:
+            step_turn_ids[step].append(tidx)
+            step_raw_chars[step] = step_raw_chars.get(step, 0) + chars
+            turn_to_step[tidx] = step
+    return turn_to_step, step_turn_ids, step_raw_chars
+
+
+def _collect_step_profiles(
+    snapshot: dict[str, Any],
+    nodes: dict[int, dict[str, Any]],
+    *,
+    eligible_finding_ids: set[int],
+    closed_gap_sources: set[int],
+    unresolved_conflicts: list[dict[str, Any]] | None = None,
+    trajectory: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Build deterministic per-step profiles from BCG nodes, edges, and raw turn lengths."""
+    turn_to_step, step_turn_ids, step_raw_chars = _map_turns_to_steps(nodes, trajectory)
     if not step_turn_ids:
         return [], {}
 
@@ -683,6 +696,167 @@ def _clip_organizer_item(text: str, limit: int = 360) -> str:
     return cleaned[: max(20, limit - 3)].rstrip() + "..."
 
 
+def _extract_previous_state_summary(
+    previous_organized: dict[str, Any] | None,
+) -> tuple[dict[str, Any], int]:
+    """Return compact JSON-serializable summary of prior organizer state and stagnant count."""
+    if not isinstance(previous_organized, dict):
+        return {}, 0
+    prev_state: dict[str, Any] = {}
+    prev_stagnant = int(previous_organized.get("stagnant_cycles", 0))
+    prev_deliverables = []
+    for d in previous_organized.get("deliverables") or ():
+        if isinstance(d, dict) and d.get("item"):
+            entry: dict[str, Any] = {
+                "item": d["item"],
+                "status": d.get("status"),
+                "evidence_ids": d.get("evidence_ids", []),
+            }
+            if d.get("missing_detail"):
+                entry["missing_detail"] = d["missing_detail"]
+            prev_deliverables.append(entry)
+    if prev_deliverables:
+        prev_state["deliverables"] = prev_deliverables
+    prev_focus = str(
+        previous_organized.get("focus")
+        or previous_organized.get("readiness_reason")
+        or previous_organized.get("strategy_note")
+        or ""
+    ).strip()
+    if prev_focus:
+        prev_state["focus"] = prev_focus
+    for key in ("verify_finding_ids", "backbone_finding_ids", "resolved_conflict_ids"):
+        vals = [i for i in (previous_organized.get(key) or ()) if type(i) is int]
+        if vals:
+            prev_state[key] = vals
+    return prev_state, prev_stagnant
+
+
+def _format_finding_candidate_lines(
+    candidate_findings: list[dict[str, Any]],
+    *,
+    mark_new: bool,
+) -> list[str]:
+    lines: list[str] = []
+    for f in candidate_findings:
+        meta_bits: list[str] = []
+        if f.get("is_new") and mark_new:
+            meta_bits.append("NEW")
+        if f.get("tier") and f.get("confidence") is not None:
+            meta_bits.append(f"{f['tier']} {f['confidence']:.2f}")
+        elif f.get("tier"):
+            meta_bits.append(str(f["tier"]))
+        src_cat = f.get("source_category") or f.get("source_role") or ""
+        if src_cat:
+            meta_bits.append(str(src_cat))
+        if f.get("independent_sources") is not None:
+            meta_bits.append(f"indep_src={f['independent_sources']}")
+        if f.get("tainted_by_conflicts"):
+            meta_bits.append(f"TAINTED_BY:[{','.join(f'R{r}' for r in f['tainted_by_conflicts'])}]")
+        meta_bits.append(f"turn={f['turn']}")
+        meta_bits.append(str(f["role"]))
+        lines.append(f"- [B{f['id']}] ({', '.join(meta_bits)}) {_clip_organizer_item(f['text'], 360)}")
+    return lines
+
+
+def _format_conflict_candidate_lines(conflicts: list[dict[str, Any]]) -> list[str]:
+    def _ep_meta(tier: str, conf: Any, cat: str) -> str:
+        bits = []
+        if tier and conf is not None:
+            bits.append(f"{tier} {conf:.2f}")
+        elif tier:
+            bits.append(tier)
+        if cat:
+            bits.append(cat)
+        return f"({', '.join(bits)})" if bits else ""
+
+    lines: list[str] = []
+    for c in conflicts[-12:]:
+        fm = _ep_meta(c.get("from_tier", ""), c.get("from_confidence"), c.get("from_source_category", ""))
+        tm = _ep_meta(c.get("to_tier", ""), c.get("to_confidence"), c.get("to_source_category", ""))
+        note = f" (note: {_clip_organizer_item(c['note'], 140)})" if c.get("note") else ""
+        taints = c.get("tainted_downstream_ids") or []
+        taint_str = f" | taints downstream: [{', '.join(f'B{tid}' for tid in taints[:6])}]" if taints else ""
+        lines.append(
+            f"- [R{c['id']}] [B{c['from_id']}]{fm} \"{_clip_organizer_item(c['from_text'], 160)}\" "
+            f"vs [B{c['to_id']}]{tm} \"{_clip_organizer_item(c['to_text'], 160)}\"{note}{taint_str}"
+        )
+    return lines
+
+
+def _format_working_memory_catalog(
+    profiles: list[dict[str, Any]],
+    *,
+    previous_organized: dict[str, Any] | None,
+    context_limit_tokens: int,
+    context_state: dict[str, Any] | None,
+) -> list[str]:
+    wm = _summarize_working_memory(
+        profiles,
+        previous_organized=previous_organized,
+        context_limit_tokens=context_limit_tokens,
+        context_state=context_state,
+    )
+    latest_step = wm["latest_step"]
+    uncompacted_raw = wm["raw_steps"]
+    downstream_raw = wm["downstream_raw"]
+    cur_k = wm["current_tokens"] / 1000.0
+    lim_tok = wm["limit_tokens"]
+    if lim_tok > 0:
+        pct = round(wm["current_tokens"] / lim_tok * 100)
+        rem_k = wm["remaining_tokens"] / 1000.0
+        window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
+        pace_line = (
+            f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step -> "
+            f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit"
+        )
+    else:
+        window_line = f"Context window: ~{cur_k:.1f}K tok"
+        pace_line = f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step"
+    since_part = (
+        f" ({wm['steps_since_last_compaction']} steps since last compaction)"
+        if wm["steps_since_last_compaction"] is not None
+        else ""
+    )
+    catalog_lines: list[str] = [
+        window_line,
+        pace_line,
+        f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
+        f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
+        f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
+        f"latest active Step {latest_step} is ALWAYS kept raw).",
+    ]
+    for p in uncompacted_raw:
+        s = p["step"]
+        if s == latest_step:
+            continue
+        tools_s = ", ".join(f"{k}×{v}" if v > 1 else k for k, v in (p.get("tools") or {}).items()) or "synthesis"
+        facts_s = ", ".join(f"[B{fid}]" for fid in (p.get("fact_ids") or ())[:5])
+        if len(p.get("fact_ids") or ()) > 5:
+            facts_s += f" (+{len(p['fact_ids']) - 5})"
+        if not facts_s:
+            facts_s = "none"
+        src_s = f" | src:{','.join(p['created_sources'][:4])}" if p.get("created_sources") else ""
+        reused_by = p.get("reused_by_steps") or []
+        heat_tags: list[str] = []
+        if p.get("has_unresolved_contradiction"):
+            heat_tags.append("CONFLICT(keep raw)")
+        if reused_by and reused_by[-1] >= max(1, latest_step - 2):
+            heat_tags.append(f"HOT(reused@Step {','.join(str(x) for x in reused_by[-3:])})")
+        elif reused_by:
+            heat_tags.append(f"reused@Step {','.join(str(x) for x in reused_by[-3:])}")
+        elif p.get("is_dead_end"):
+            heat_tags.append("DEAD-END")
+        heat = "+".join(heat_tags) if heat_tags else "cold"
+        tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
+        after_k = downstream_raw.get(s, 0) / 1000.0
+        catalog_lines.append(
+            f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok, downstream_raw ~{after_k:.1f}K) | "
+            f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
+        )
+    return catalog_lines
+
+
 def build_organizer_prompt(
     original_task: str,
     candidates: dict[str, Any],
@@ -693,35 +867,7 @@ def build_organizer_prompt(
     context_limit_tokens: int = 0,
     context_state: dict[str, Any] | None = None,
 ) -> str:
-    prev_state: dict[str, Any] = {}
-    prev_stagnant = 0
-    if isinstance(previous_organized, dict):
-        prev_stagnant = int(previous_organized.get("stagnant_cycles", 0))
-        prev_deliverables = []
-        for d in previous_organized.get("deliverables") or ():
-            if isinstance(d, dict) and d.get("item"):
-                entry: dict[str, Any] = {
-                    "item": d["item"],
-                    "status": d.get("status"),
-                    "evidence_ids": d.get("evidence_ids", []),
-                }
-                if d.get("missing_detail"):
-                    entry["missing_detail"] = d["missing_detail"]
-                prev_deliverables.append(entry)
-        if prev_deliverables:
-            prev_state["deliverables"] = prev_deliverables
-        prev_focus = str(
-            previous_organized.get("focus")
-            or previous_organized.get("readiness_reason")
-            or previous_organized.get("strategy_note")
-            or ""
-        ).strip()
-        if prev_focus:
-            prev_state["focus"] = prev_focus
-        for key in ("verify_finding_ids", "backbone_finding_ids", "resolved_conflict_ids"):
-            vals = [i for i in (previous_organized.get(key) or ()) if type(i) is int]
-            if vals:
-                prev_state[key] = vals
+    prev_state, prev_stagnant = _extract_previous_state_summary(previous_organized)
 
     tool_counts = candidates.get("tool_counts") or {}
     budget_summary = (
@@ -746,27 +892,10 @@ def build_organizer_prompt(
             json.dumps(prev_state, ensure_ascii=False),
         ])
 
-    finding_lines: list[str] = []
-    for f in candidates.get("candidate_findings") or ():
-        meta_bits: list[str] = []
-        if f.get("is_new") and prev_state:
-            meta_bits.append("NEW")
-        if f.get("tier") and f.get("confidence") is not None:
-            meta_bits.append(f"{f['tier']} {f['confidence']:.2f}")
-        elif f.get("tier"):
-            meta_bits.append(str(f["tier"]))
-        src_cat = f.get("source_category") or f.get("source_role") or ""
-        if src_cat:
-            meta_bits.append(str(src_cat))
-        if f.get("independent_sources") is not None:
-            meta_bits.append(f"indep_src={f['independent_sources']}")
-        if f.get("tainted_by_conflicts"):
-            meta_bits.append(f"TAINTED_BY:[{','.join(f'R{r}' for r in f['tainted_by_conflicts'])}]")
-        meta_bits.append(f"turn={f['turn']}")
-        meta_bits.append(str(f["role"]))
-        finding_lines.append(
-            f"- [B{f['id']}] ({', '.join(meta_bits)}) {_clip_organizer_item(f['text'], 360)}"
-        )
+    finding_lines = _format_finding_candidate_lines(
+        candidates.get("candidate_findings") or [],
+        mark_new=bool(prev_state),
+    )
     sections.extend([
         "",
         "## CANDIDATE FINDINGS (BCG confidence, authority, independent corroboration, and conflict tainting)",
@@ -775,31 +904,10 @@ def build_organizer_prompt(
 
     conflicts = candidates.get("conflicts") or []
     if conflicts:
-        conflict_lines = []
-        for c in conflicts[-12:]:
-            def _ep_meta(tier: str, conf: Any, cat: str) -> str:
-                bits = []
-                if tier and conf is not None:
-                    bits.append(f"{tier} {conf:.2f}")
-                elif tier:
-                    bits.append(tier)
-                if cat:
-                    bits.append(cat)
-                return f"({', '.join(bits)})" if bits else ""
-
-            fm = _ep_meta(c.get("from_tier", ""), c.get("from_confidence"), c.get("from_source_category", ""))
-            tm = _ep_meta(c.get("to_tier", ""), c.get("to_confidence"), c.get("to_source_category", ""))
-            note = f" (note: {_clip_organizer_item(c['note'], 140)})" if c.get("note") else ""
-            taints = c.get("tainted_downstream_ids") or []
-            taint_str = f" | taints downstream: [{', '.join(f'B{tid}' for tid in taints[:6])}]" if taints else ""
-            conflict_lines.append(
-                f"- [R{c['id']}] [B{c['from_id']}]{fm} \"{_clip_organizer_item(c['from_text'], 160)}\" "
-                f"vs [B{c['to_id']}]{tm} \"{_clip_organizer_item(c['to_text'], 160)}\"{note}{taint_str}"
-            )
         sections.extend([
             "",
             "## UNRESOLVED CONFLICTS",
-            *conflict_lines,
+            *_format_conflict_candidate_lines(conflicts),
         ])
     cached_sources = candidates.get("cached_sources") or []
     if cached_sources:
@@ -838,70 +946,12 @@ def build_organizer_prompt(
     ])
 
     if memory_control and candidates.get("step_profiles"):
-        profiles = candidates["step_profiles"]
-        wm = _summarize_working_memory(
-            profiles,
+        catalog_lines = _format_working_memory_catalog(
+            candidates["step_profiles"],
             previous_organized=previous_organized,
             context_limit_tokens=context_limit_tokens,
             context_state=context_state,
         )
-        latest_step = wm["latest_step"]
-        uncompacted_raw = wm["raw_steps"]
-        downstream_raw = wm["downstream_raw"]
-        cur_k = wm["current_tokens"] / 1000.0
-        lim_tok = wm["limit_tokens"]
-        if lim_tok > 0:
-            pct = round(wm["current_tokens"] / lim_tok * 100)
-            rem_k = wm["remaining_tokens"] / 1000.0
-            window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
-            pace_line = (
-                f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step -> "
-                f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit"
-            )
-        else:
-            window_line = f"Context window: ~{cur_k:.1f}K tok"
-            pace_line = f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step"
-        since_part = (
-            f" ({wm['steps_since_last_compaction']} steps since last compaction)"
-            if wm["steps_since_last_compaction"] is not None
-            else ""
-        )
-        catalog_lines: list[str] = [
-            window_line,
-            pace_line,
-            f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
-            f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
-            f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
-            f"latest active Step {latest_step} is ALWAYS kept raw).",
-        ]
-        for p in uncompacted_raw:
-            s = p["step"]
-            if s == latest_step:
-                continue
-            tools_s = ", ".join(f"{k}×{v}" if v > 1 else k for k, v in (p.get("tools") or {}).items()) or "synthesis"
-            facts_s = ", ".join(f"[B{fid}]" for fid in (p.get("fact_ids") or ())[:5])
-            if len(p.get("fact_ids") or ()) > 5:
-                facts_s += f" (+{len(p['fact_ids']) - 5})"
-            if not facts_s:
-                facts_s = "none"
-            src_s = f" | src:{','.join(p['created_sources'][:4])}" if p.get("created_sources") else ""
-            reused_by = p.get("reused_by_steps") or []
-            heat_tags: list[str] = []
-            if p.get("has_unresolved_contradiction"):
-                heat_tags.append("CONFLICT(keep raw)")
-            if reused_by and reused_by[-1] >= max(1, latest_step - 2):
-                heat_tags.append(f"HOT(reused@Step {','.join(str(x) for x in reused_by[-3:])})")
-            elif reused_by:
-                heat_tags.append(f"reused@Step {','.join(str(x) for x in reused_by[-3:])}")
-            elif p.get("is_dead_end"):
-                heat_tags.append("DEAD-END")
-            heat = "+".join(heat_tags) if heat_tags else "cold"
-            tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
-            after_k = downstream_raw.get(s, 0) / 1000.0
-            catalog_lines.append(
-                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok, downstream_raw ~{after_k:.1f}K) | "
-                f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
-            )
         sections.extend([
             "",
             "## UNCOMPACTED RAW STEPS (Working Memory State & Step Catalog)",

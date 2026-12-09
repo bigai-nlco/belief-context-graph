@@ -241,6 +241,87 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
     return None
 
 
+def _format_v1_node_body(
+    node: dict[str, Any],
+    content: str,
+    *,
+    action: bool,
+    compact_actions: bool,
+    append_missing_source_cache: bool,
+    seen_source_urls: set[str] | None,
+) -> str:
+    """Format the textual body of a v1 node (compact action or URL-deduped finding)."""
+    if action:
+        info = classify_node(node)
+        if compact_actions:
+            compact_body = _compact_v1_action_body(node, info)
+            if compact_body:
+                return compact_body
+        tool = escape(str(node.get("tool_name") or info["tool"] or "tool"), quote=False)
+        query = node.get("query") or info["query"]
+        if not query and isinstance(node.get("tool_arguments"), dict):
+            args = node["tool_arguments"]
+            query = args.get("query") or args.get("search_query")
+        if isinstance(query, str) and query:
+            return f'{tool} "{escape(query, quote=False)}"'
+        return escape(content, quote=False)
+
+    raw_body = content
+    if seen_source_urls is not None:
+        def _dedup_sc(match: re.Match[str]) -> str:
+            sid_m, url_m = match.group(1), match.group(2).strip()
+            if url_m in seen_source_urls:
+                return f"[{sid_m}]"
+            seen_source_urls.add(url_m)
+            return match.group(0)
+        raw_body = _SC_URL_TAG_RE.sub(_dedup_sc, raw_body)
+    body = escape(raw_body, quote=False)
+    if not append_missing_source_cache:
+        return body
+
+    sc = node.get("source_cache")
+    if not isinstance(sc, dict):
+        return body
+    sid = str(sc.get("source_id") or "").strip()
+    if not sid or f"[{sid}" in body or f"({sid}" in body:
+        return body
+    url = str(sc.get("url") or "").strip()
+    if seen_source_urls is not None and url:
+        if url in seen_source_urls:
+            sid_tag = sid
+        else:
+            seen_source_urls.add(url)
+            sid_tag = f"{sid} {url}"
+    else:
+        sid_tag = f"{sid} {url}".strip()
+    return f"{body} [{escape(sid_tag, quote=False)}]"
+
+
+def _format_v1_edge_metadata(
+    edges: list[dict[str, Any]],
+    *,
+    max_edge_note_chars: int | None,
+    note_edge_types: Collection[str] | None,
+    edge_target_labels: dict[int, str] | None,
+) -> list[str]:
+    """Format inline outgoing v1 edge entries with optional target tags and note caps."""
+    out: list[str] = []
+    for edge in edges:
+        target_label = edge_target_labels.get(edge["to_id"]) if edge_target_labels else None
+        target_suffix = f" ({escape(target_label, quote=False)})" if target_label else ""
+        relation = f'[B{edge["from_id"]}] {edge["type"]} [B{edge["to_id"]}]{target_suffix}'
+        include_note = note_edge_types is None or edge.get("type") in note_edge_types
+        raw_note = edge.get("note") if include_note else None
+        if isinstance(raw_note, str) and raw_note:
+            note_txt = " ".join(raw_note.split()).strip() if max_edge_note_chars is not None else raw_note
+            if max_edge_note_chars is not None and len(note_txt) > max_edge_note_chars:
+                note_txt = note_txt[: max(20, max_edge_note_chars - 3)].rstrip() + "..."
+            if note_txt:
+                relation += ": " + escape(note_txt, quote=False)
+        out.append(relation)
+    return out
+
+
 def v1_node_line(
     node: dict[str, Any],
     edges: list[dict[str, Any]],
@@ -262,63 +343,21 @@ def v1_node_line(
     content = node.get("belief") or node.get("decision")
     if not isinstance(content, str) or not content:
         raise GraphError("selected_node_has_no_text")
-    info = classify_node(node)
-    if action:
-        compact_body = _compact_v1_action_body(node, info) if compact_actions else None
-        if compact_body:
-            body = compact_body
-        else:
-            # Prefer code-owned arguments, not brittle natural-language parsing.
-            tool = escape(str(node.get("tool_name") or info["tool"] or "tool"), quote=False)
-            query = node.get("query") or info["query"]
-            if not query and isinstance(node.get("tool_arguments"), dict):
-                args = node["tool_arguments"]
-                query = args.get("query") or args.get("search_query")
-            if isinstance(query, str) and query:
-                body = f'{tool} "{escape(query, quote=False)}"'
-            else:
-                body = escape(content, quote=False)
-    else:
-        raw_body = content
-        if seen_source_urls is not None:
-            def _dedup_sc(match: re.Match[str]) -> str:
-                sid_m, url_m = match.group(1), match.group(2).strip()
-                if url_m in seen_source_urls:
-                    return f"[{sid_m}]"
-                seen_source_urls.add(url_m)
-                return match.group(0)
-            raw_body = _SC_URL_TAG_RE.sub(_dedup_sc, raw_body)
-        body = escape(raw_body, quote=False)
-        if append_missing_source_cache:
-            sc = node.get("source_cache")
-            if isinstance(sc, dict):
-                sid = str(sc.get("source_id") or "").strip()
-                if sid and f"[{sid}" not in body and f"({sid}" not in body:
-                    url = str(sc.get("url") or "").strip()
-                    if seen_source_urls is not None and url:
-                        if url in seen_source_urls:
-                            sid_tag = sid
-                        else:
-                            seen_source_urls.add(url)
-                            sid_tag = f"{sid} {url}"
-                    else:
-                        sid_tag = f"{sid} {url}".strip()
-                    body = f"{body} [{escape(sid_tag, quote=False)}]"
+    body = _format_v1_node_body(
+        node,
+        content,
+        action=action,
+        compact_actions=compact_actions,
+        append_missing_source_cache=append_missing_source_cache,
+        seen_source_urls=seen_source_urls,
+    )
     label = confidence_label(node) if include_confidence else None
-    metadata = ([label] if label else [])
-    for edge in edges:
-        target_label = edge_target_labels.get(edge["to_id"]) if edge_target_labels else None
-        target_suffix = f" ({escape(target_label, quote=False)})" if target_label else ""
-        relation = f'[B{edge["from_id"]}] {edge["type"]} [B{edge["to_id"]}]{target_suffix}'
-        include_note = note_edge_types is None or edge.get("type") in note_edge_types
-        raw_note = edge.get("note") if include_note else None
-        if isinstance(raw_note, str) and raw_note:
-            note_txt = " ".join(raw_note.split()).strip() if max_edge_note_chars is not None else raw_note
-            if max_edge_note_chars is not None and len(note_txt) > max_edge_note_chars:
-                note_txt = note_txt[: max(20, max_edge_note_chars - 3)].rstrip() + "..."
-            if note_txt:
-                relation += ": " + escape(note_txt, quote=False)
-        metadata.append(relation)
+    metadata = ([label] if label else []) + _format_v1_edge_metadata(
+        edges,
+        max_edge_note_chars=max_edge_note_chars,
+        note_edge_types=note_edge_types,
+        edge_target_labels=edge_target_labels,
+    )
     suffix = f' ({"; ".join(metadata)})' if metadata else ""
     # Metadata on the opening line, not on the last search result line.
     opening, sep, remainder = body.partition("\n")
@@ -434,40 +473,43 @@ def render_v1_block(
         prior = [index for index, start in enumerate(assistant_turns) if start <= turn]
         return prior[-1] if prior else 0
 
+    def _match_action(rid: int, out_edges: list[dict[str, Any]], *, fallback_first: bool) -> int | None:
+        result = nodes[rid]
+        candidates = [aid for aid in action_ids if step_for(aid) == step_for(rid)]
+        if not candidates:
+            return None
+        tcid = result.get("tool_call_id")
+        if tcid:
+            match = next((aid for aid in candidates if nodes[aid].get("tool_call_id") == tcid), None)
+            if match is not None:
+                return match
+        match = next(
+            (e["to_id"] for e in out_edges if e["type"] == "depends_on" and e["to_id"] in candidates),
+            None,
+        )
+        if match is not None:
+            return match
+        tname = result.get("tool_name")
+        same_tool = [aid for aid in candidates if tname and nodes[aid].get("tool_name") == tname]
+        if same_tool:
+            return same_tool[0]
+        return candidates[0] if fallback_first else None
+
     paired: dict[int, list[int]] = {i: [] for i in action_ids}
     orphan_results: list[int] = []
     for rid in result_ids:
-        result = nodes[rid]
-        candidates = [aid for aid in action_ids if step_for(aid) == step_for(rid)]
-        match = next((aid for aid in candidates
-                      if result.get("tool_call_id") and
-                      result.get("tool_call_id") == nodes[aid].get("tool_call_id")), None)
-        if match is None:
-            match = next((e["to_id"] for e in pairing_outgoing[rid]
-                          if e["type"] == "depends_on" and e["to_id"] in candidates), None)
-        if match is None and candidates:
-            same_tool = [aid for aid in candidates if result.get("tool_name") and
-                         result.get("tool_name") == nodes[aid].get("tool_name")]
-            match = (same_tool or candidates)[0]
+        match = _match_action(rid, pairing_outgoing[rid], fallback_first=True)
         if match is None:
             orphan_results.append(rid)
         else:
             paired[match].append(rid)
 
-    blocked_actions = set()
+    blocked_actions: set[int] = set()
     for rid in kept:
         if not _v1_blocked_result(nodes[rid]):
             continue
-        result = nodes[rid]
-        candidates = [aid for aid in action_ids if step_for(aid) == step_for(rid)]
-        match = next((aid for aid in candidates if result.get("tool_call_id") and
-                      result.get("tool_call_id") == nodes[aid].get("tool_call_id")), None)
-        if match is None:
-            match = next((e["to_id"] for e in edges if e["from_id"] == rid
-                          and e["type"] == "depends_on" and e["to_id"] in candidates), None)
-        if match is None:
-            match = next((aid for aid in candidates if result.get("tool_name") and
-                          result.get("tool_name") == nodes[aid].get("tool_name")), None)
+        rid_edges = [e for e in edges if e["from_id"] == rid]
+        match = _match_action(rid, rid_edges, fallback_first=False)
         if match is not None:
             blocked_actions.add(match)
 

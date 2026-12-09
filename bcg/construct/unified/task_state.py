@@ -519,20 +519,6 @@ def _clean_item_quote(value: str) -> str:
     return _LEADING_LIST_MARKER_RE.sub("", (value or "").strip()).strip()
 
 
-def _gap_text(node: dict[str, Any]) -> str:
-    """Keep the subject alongside a short gap clause using its verbatim source sentence when compact."""
-    quote = (node.get("gap_quote") or "").strip()
-    if not quote:
-        return ""
-    for s in node.get("supporting_excerpts") or ():
-        if isinstance(s, str) and len(s.strip()) <= 360 and _has_quote(s, quote):
-            return _clean_item_quote(s)
-    belief = (node.get("belief") or "").strip()
-    if belief and not _has_quote(quote, belief):
-        return belief if _has_quote(belief, quote) else f"{belief} ({_clean_item_quote(quote)})"
-    return _clean_item_quote(quote)
-
-
 def _is_generic_action(quote: str) -> bool:
     """Detect pure procedural search/report transition filler that names no concrete target."""
     text = _clean_item_quote(quote)
@@ -568,15 +554,6 @@ def _item_signature(text: str) -> frozenset[str]:
             rest = rest.replace(term, "")
         tokens.update(rest)
     return frozenset(tokens)
-
-
-def _is_redundant_signature(sig: frozenset[str], seen_sigs: list[frozenset[str]]) -> bool:
-    if not sig:
-        return False
-    return any(
-        sig <= prev or (len(sig & prev) / max(1, len(sig | prev)) >= 0.75)
-        for prev in seen_sigs
-    )
 
 
 _STATUS_PHRASES = {
@@ -645,11 +622,6 @@ _SELF_META_CHATTER_RE = re.compile(
 _TOOL_BLOCKED_RE = re.compile(r"\[BLOCKED\]|source is unavailable|blocked for this task|unavailable for this task", re.I)
 _TOOL_FAILED_RE = re.compile(r"fetch unavailable|failed to fetch|\bHTTP [45]\d\d\b|timed out", re.I)
 
-_FAILURE_WORDS = frozenset({
-    "blocked", "block", "failed", "failing", "failure", "failures", "fail", "unavailable", "inaccessible",
-    "error", "errors", "repeatedly", "multiple", "times", "attempts", "attempt", "searches", "search",
-    "web_fetch", "fetches", "fetch", "queries", "query", "valueerror", "were", "have", "been", "has",
-})
 _INVENTORY_WORDS = frozenset({
     "belief", "graph", "current", "knowledge", "base", "includes", "include", "including", "contains",
     "findings", "finding", "collected", "gathered", "information", "reported", "problems", "issues",
@@ -1152,6 +1124,22 @@ def collect_failed_attempts(
     return formatted, [a[0] for a in raw_attempts]
 
 
+def _format_cached_source_line(entry: dict[str, Any]) -> str:
+    """Render one cached-source registry bullet shared by organized and fallback task states."""
+    meta_parts: list[str] = []
+    if entry["python_path"]:
+        meta_parts.append(entry["python_path"])
+    if entry["total_lines"] is not None:
+        meta_parts.append(f"{entry['total_lines']} lines")
+    if entry["inspected"]:
+        meta_parts.append("inspected")
+    elif entry["preview_truncated"]:
+        meta_parts.append("preview only — unread")
+    meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
+    suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
+    return f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"
+
+
 def _clip_state_text(text: str, limit: int = 240) -> str:
     cleaned = " ".join((text or "").split()).strip()
     if len(cleaned) <= limit:
@@ -1364,18 +1352,7 @@ def _render_organized_task_state(
 
     # 3. Cached sources (live deterministic registry, filtered & compacted)
     for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=10, max_items=20)):
-        meta_parts: list[str] = []
-        if entry["python_path"]:
-            meta_parts.append(entry["python_path"])
-        if entry["total_lines"] is not None:
-            meta_parts.append(f"{entry['total_lines']} lines")
-        if entry["inspected"]:
-            meta_parts.append("inspected")
-        elif entry["preview_truncated"]:
-            meta_parts.append("preview only — unread")
-        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-        suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
-        add(3, 2, order_idx, [f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"], {entry["first_nid"]})
+        add(3, 2, order_idx, [_format_cached_source_line(entry)], {entry["first_nid"]})
 
     # 4. Recent blocked / failed tool attempts (live deterministic registry, bounded to 6 recent clusters)
     failed_clusters, _ = collect_failed_attempts(nodes, max_items=6, target_limit=140)
@@ -1505,54 +1482,6 @@ def render_task_state(
         loose = [i for i in state.get("unassigned_progress_ids", []) if i in nodes]
         if loose:
             add(0, 0, 0, [f"- Latest reported progress [B{max(loose)}]: {_display(nodes[max(loose)])}"], {max(loose)})
-    if organized and organized.get("deliverables"):
-        org_step = organized.get("assistant_turns")
-        step_note = (
-            f"; assessed through Step {org_step} — reconcile with any newer steps above"
-            if type(org_step) is int and org_step > 0
-            else ""
-        )
-        deliv_lines = [f"- Deliverable coverage (against original request{step_note}):"]
-        deliv_refs: set[int] = set()
-        for entry in organized["deliverables"]:
-            if not isinstance(entry, dict) or not entry.get("item"):
-                continue
-            d_status = entry.get("status", "missing")
-            eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
-            deliv_refs.update(eids)
-            ref_suffix = f" [{', '.join(f'B{eid}' for eid in eids)}]" if eids else ""
-            if d_status == "blocked":
-                detail_text = escape(str(entry.get("missing_detail") or "unavailable in environment"), quote=False)
-                missing_suffix = f" — unavailable ({detail_text}; stop re-searching, note limitation in report)"
-            elif d_status != "covered" and entry.get("missing_detail"):
-                missing_suffix = f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
-            else:
-                missing_suffix = ""
-            deliv_lines.append(
-                f"  - [{escape(str(d_status), quote=False)}] "
-                f"{escape(str(entry['item']), quote=False)}{ref_suffix}{missing_suffix}"
-            )
-        if len(deliv_lines) > 1:
-            # Cite [Bn] pointers for provenance without hiding their full finding text in Section 2.
-            add(0, 1, 10**6, deliv_lines, deliv_refs, mark_shown=False)
-        reason = str(organized.get("readiness_reason") or "").strip()
-        has_blocked = any(
-            isinstance(d, dict) and d.get("status") == "blocked"
-            for d in organized.get("deliverables", ())
-        )
-        if organized.get("ready_to_write"):
-            detail = f" ({escape(reason, quote=False)})" if reason else ""
-            msg = (
-                "- Readiness: Obtainable deliverables are covered and remaining items are blocked by "
-                "unavailable external data — stop further repetitive searching and write the best "
-                f"possible structured report now using verified findings while documenting data limits.{detail}"
-                if has_blocked
-                else "- Readiness: Core deliverables above have supporting findings — avoid redundant "
-                f"re-searching and synthesize the complete final report unless a specific gap remains.{detail}"
-            )
-            add(0, 1, 10**6 + 1, [msg], set(), mark_shown=False)
-        elif reason:
-            add(0, 1, 10**6 + 1, [f"- Priority focus: {escape(reason, quote=False)}"], set(), mark_shown=False)
     if tasks:
         children: dict[int | None, list[int]] = {}
         for i, t in tasks.items():
@@ -1744,18 +1673,7 @@ def render_task_state(
 
     # 6. Cached sources registry: deterministic Source ID / Python file handles preserved across graph compaction.
     for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=0, max_items=30)):
-        meta_parts: list[str] = []
-        if entry["python_path"]:
-            meta_parts.append(entry["python_path"])
-        if entry["total_lines"] is not None:
-            meta_parts.append(f"{entry['total_lines']} lines")
-        if entry["inspected"]:
-            meta_parts.append("inspected")
-        elif entry["preview_truncated"]:
-            meta_parts.append("preview only — unread")
-        meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-        suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
-        add(5, 3, order_idx, [f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"], {entry["first_nid"]}, mark_shown=False)
+        add(5, 3, order_idx, [_format_cached_source_line(entry)], {entry["first_nid"]}, mark_shown=False)
 
     if not items:
         return "", [], [], []
