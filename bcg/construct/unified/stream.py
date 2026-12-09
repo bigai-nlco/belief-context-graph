@@ -526,6 +526,8 @@ class StreamingBeliefBuilder:
                 "trigger": reason,
                 "seconds": elapsed,
                 "deliverables": len(organized["deliverables"]),
+                "verify_findings": len(organized.get("verify_finding_ids") or ()),
+                "backbone_findings": len(organized.get("backbone_finding_ids") or ()),
                 "resolved_conflicts": len(organized.get("resolved_conflict_ids") or ()),
                 "has_focus": bool(organized.get("focus")),
                 **(
@@ -543,10 +545,12 @@ class StreamingBeliefBuilder:
         )
         hs_val = (self._client_context_state or {}).get("headroom_steps")
         hs_str = f" headroom={hs_val}s" if isinstance(hs_val, (int, float)) else ""
-        cov_n = sum(1 for d in organized["deliverables"] if d.get("status") == "covered")
+        strong_n = sum(1 for d in organized["deliverables"] if d.get("status") in {"strong", "covered"})
         print(
             f"  [task-state-organizer] model={org_model} step={assistant_turns} trigger={reason} "
-            f"deliv={cov_n}/{len(organized['deliverables'])} "
+            f"strong={strong_n}/{len(organized['deliverables'])} "
+            f"verify={len(organized.get('verify_finding_ids') or ())} "
+            f"backbone={len(organized.get('backbone_finding_ids') or ())} "
             f"resolved_conflicts={len(organized.get('resolved_conflict_ids') or ())}{ma_str}{hs_str} ({elapsed:.2f}s)"
         )
         return True

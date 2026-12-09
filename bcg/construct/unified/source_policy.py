@@ -12,6 +12,10 @@ from urllib.parse import urlsplit
 
 from .._shared.tool_results import extract_tool_results
 
+_OFFICIAL_SUFFIX_RE = re.compile(r"(?:^|\.)(?:gov|mil|int)(?:\.[a-z]{2})?$|(?:^|\.)europa\.eu$", re.I)
+_ACADEMIC_SUFFIX_RE = re.compile(r"(?:^|\.)(?:edu(?:\.[a-z]{2})?|ac\.[a-z]{2})$", re.I)
+
+
 def _matches(host: str, domains: set[str]) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in domains)
 
@@ -38,6 +42,10 @@ def classify_url(url: str, config: dict[str, Any] | None = None) -> tuple[str, s
         return "community", host
     if _matches(host, set(domains["tabloid_or_entertainment"])):
         return "tabloid_or_entertainment", host
+    if _OFFICIAL_SUFFIX_RE.search(host):
+        return "primary_official", host
+    if _ACADEMIC_SUFFIX_RE.search(host):
+        return "scholarly_publisher", host
     return "general_web", host
 
 

@@ -37,6 +37,7 @@ from .task_state import (
     collect_cached_sources,
     collect_failed_attempts,
     collect_substantive_conflicts,
+    compute_epistemic_signals,
     is_eligible_finding_node,
 )
 
@@ -387,28 +388,40 @@ def collect_organizer_candidates(
         for d in previous_organized.get("deliverables") or ():
             if isinstance(d, dict):
                 prev_cited.update(i for i in (d.get("evidence_ids") or ()) if type(i) is int)
+        for key in ("verify_finding_ids", "backbone_finding_ids"):
+            prev_cited.update(i for i in (previous_organized.get(key) or ()) if type(i) is int)
         prev_resolved_conflicts = {
             i for i in (previous_organized.get("resolved_conflict_ids") or ()) if type(i) is int
         }
 
-    # Incremental-first bounded pool (56 slots): guarantee newly added findings since prev_as_of
-    # are never squeezed out on long runs, while preserving cited evidence and high-value leads.
+    conflicts = collect_substantive_conflicts(
+        nodes,
+        edges,
+        resolved_conflict_ids=prev_resolved_conflicts,
+    )
+    epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
+
+    # Incremental-first bounded pool (56 slots): guarantee newly added findings and
+    # conflict-tainted conclusions are never squeezed out, while preserving cited evidence.
     if len(dedup_findings) > 56:
         new_ids = [i for i in dedup_findings if i > prev_as_of][-32:]
-        keep_set = set(new_ids)
-        remaining = 56 - len(keep_set)
-        older = [i for i in dedup_findings if i not in keep_set]
-        ranked_older = sorted(
-            older,
-            key=lambda i: (
-                i in prev_cited,
-                nodes[i]["task_role"] == "conclusion",
-                bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
-                nodes[i].get("role") == "tool",
-                i,
-            ),
-        )
-        keep_set.update(ranked_older[-remaining:])
+        tainted_ids = [i for i in dedup_findings if epistemic.get(i, {}).get("tainted_by_conflicts")][-8:]
+        keep_set = set(new_ids) | set(tainted_ids)
+        remaining = max(0, 56 - len(keep_set))
+        if remaining > 0:
+            older = [i for i in dedup_findings if i not in keep_set]
+            ranked_older = sorted(
+                older,
+                key=lambda i: (
+                    i in prev_cited,
+                    epistemic.get(i, {}).get("tier") == "high",
+                    nodes[i]["task_role"] == "conclusion",
+                    bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
+                    nodes[i].get("role") == "tool",
+                    i,
+                ),
+            )
+            keep_set.update(ranked_older[-remaining:])
         dedup_findings = sorted(keep_set)
 
     candidate_findings = [
@@ -420,15 +433,26 @@ def collect_organizer_candidates(
             "text": _display(nodes[i]),
             "is_new": i > prev_as_of,
             "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
+            "confidence": epistemic.get(i, {}).get("confidence"),
+            "tier": epistemic.get(i, {}).get("tier", ""),
+            "source_category": epistemic.get(i, {}).get("source_category", ""),
+            "independent_sources": epistemic.get(i, {}).get("independent_sources", 0),
+            "tainted_by_conflicts": epistemic.get(i, {}).get("tainted_by_conflicts", []),
         }
         for i in dedup_findings
     ]
 
-    conflicts = collect_substantive_conflicts(
-        nodes,
-        edges,
-        resolved_conflict_ids=prev_resolved_conflicts,
-    )
+    for c in conflicts:
+        sf = epistemic.get(c["from_id"]) or {}
+        st = epistemic.get(c["to_id"]) or {}
+        c["from_confidence"] = sf.get("confidence")
+        c["from_tier"] = sf.get("tier", "")
+        c["from_source_category"] = sf.get("source_category", "")
+        c["to_confidence"] = st.get("confidence")
+        c["to_tier"] = st.get("tier", "")
+        c["to_source_category"] = st.get("source_category", "")
+        c["tainted_downstream_ids"] = conflict_taints.get(c["id"], [])
+
     cached_sources = collect_cached_sources(nodes, min_lines=10, max_items=20)
     failed_attempts, raw_attempt_ids = collect_failed_attempts(nodes, max_items=8, target_limit=180)
 
@@ -694,12 +718,10 @@ def build_organizer_prompt(
         ).strip()
         if prev_focus:
             prev_state["focus"] = prev_focus
-        prev_resolved = [
-            i for i in (previous_organized.get("resolved_conflict_ids") or ())
-            if type(i) is int
-        ]
-        if prev_resolved:
-            prev_state["resolved_conflict_ids"] = prev_resolved
+        for key in ("verify_finding_ids", "backbone_finding_ids", "resolved_conflict_ids"):
+            vals = [i for i in (previous_organized.get(key) or ()) if type(i) is int]
+            if vals:
+                prev_state[key] = vals
 
     tool_counts = candidates.get("tool_counts") or {}
     budget_summary = (
@@ -708,8 +730,9 @@ def build_organizer_prompt(
     )
 
     sections: list[str] = [
-        "You maintain the live `<task_state>` navigation overlay for a long-horizon Deep Research agent.",
-        "Your job is to track objective ROOT deliverable coverage and concrete missing gaps, point out high-value next priorities or unread cached sources, retire contradictions settled by newer evidence, and (when enabled) manage context compaction — WITHOUT overriding the main agent's judgment on when research depth is sufficient.",
+        "You are the global Belief Context Graph (BCG) Reasoning Auditor for a long-horizon Deep Research agent.",
+        "Unlike raw linear chat history, BCG gives you propagated confidence scores (`high >= 0.70`, `medium 0.50-0.69`, `low < 0.50`), source authority categories (`primary_official`, `scholarly_publisher`, `general_web`, `assistant`), independent external source counts (`indep_src`), and conflict-tainted downstream dependency chains (`TAINTED_BY:[Rn]`).",
+        "Use these graph-level epistemic signals to guide the main agent toward higher-quality verification, deep reading, and synthesis choices — exposing single-source echo chambers, uncorroborated conclusions, and conflict-tainted premises — and (when enabled) manage autonomous context compaction.",
         "",
         "## ORIGINAL USER REQUEST (ROOT)",
         _bounded_root(original_task),
@@ -722,25 +745,56 @@ def build_organizer_prompt(
             "## PREVIOUS ORGANIZED STATE (keep deliverable decomposition stable; update incrementally)",
             json.dumps(prev_state, ensure_ascii=False),
         ])
+
+    finding_lines: list[str] = []
+    for f in candidates.get("candidate_findings") or ():
+        meta_bits: list[str] = []
+        if f.get("is_new") and prev_state:
+            meta_bits.append("NEW")
+        if f.get("tier") and f.get("confidence") is not None:
+            meta_bits.append(f"{f['tier']} {f['confidence']:.2f}")
+        elif f.get("tier"):
+            meta_bits.append(str(f["tier"]))
+        src_cat = f.get("source_category") or f.get("source_role") or ""
+        if src_cat:
+            meta_bits.append(str(src_cat))
+        if f.get("independent_sources") is not None:
+            meta_bits.append(f"indep_src={f['independent_sources']}")
+        if f.get("tainted_by_conflicts"):
+            meta_bits.append(f"TAINTED_BY:[{','.join(f'R{r}' for r in f['tainted_by_conflicts'])}]")
+        meta_bits.append(f"turn={f['turn']}")
+        meta_bits.append(str(f["role"]))
+        finding_lines.append(
+            f"- [B{f['id']}] ({', '.join(meta_bits)}) {_clip_organizer_item(f['text'], 360)}"
+        )
     sections.extend([
         "",
-        "## CANDIDATE FINDINGS",
-        *(
-            [
-                f"- [B{f['id']}] ({'NEW, ' if f.get('is_new') and prev_state else ''}turn={f['turn']}, {f['role']}) {_clip_organizer_item(f['text'], 360)}"
-                for f in candidates.get("candidate_findings") or ()
-            ]
-            or ["(none yet)"]
-        ),
+        "## CANDIDATE FINDINGS (BCG confidence, authority, independent corroboration, and conflict tainting)",
+        *(finding_lines or ["(none yet)"]),
     ])
+
     conflicts = candidates.get("conflicts") or []
     if conflicts:
         conflict_lines = []
         for c in conflicts[-12:]:
+            def _ep_meta(tier: str, conf: Any, cat: str) -> str:
+                bits = []
+                if tier and conf is not None:
+                    bits.append(f"{tier} {conf:.2f}")
+                elif tier:
+                    bits.append(tier)
+                if cat:
+                    bits.append(cat)
+                return f"({', '.join(bits)})" if bits else ""
+
+            fm = _ep_meta(c.get("from_tier", ""), c.get("from_confidence"), c.get("from_source_category", ""))
+            tm = _ep_meta(c.get("to_tier", ""), c.get("to_confidence"), c.get("to_source_category", ""))
             note = f" (note: {_clip_organizer_item(c['note'], 140)})" if c.get("note") else ""
+            taints = c.get("tainted_downstream_ids") or []
+            taint_str = f" | taints downstream: [{', '.join(f'B{tid}' for tid in taints[:6])}]" if taints else ""
             conflict_lines.append(
-                f"- [R{c['id']}] [B{c['from_id']}] \"{_clip_organizer_item(c['from_text'], 160)}\" "
-                f"vs [B{c['to_id']}] \"{_clip_organizer_item(c['to_text'], 160)}\"{note}"
+                f"- [R{c['id']}] [B{c['from_id']}]{fm} \"{_clip_organizer_item(c['from_text'], 160)}\" "
+                f"vs [B{c['to_id']}]{tm} \"{_clip_organizer_item(c['to_text'], 160)}\"{note}{taint_str}"
             )
         sections.extend([
             "",
@@ -858,25 +912,29 @@ def build_organizer_prompt(
         "",
         "## INSTRUCTIONS & STRICT GROUNDING RULES",
         "Return ONLY one valid JSON object with these exact keys:",
-        "1. `deliverables`: array of 3 to 7 checkable deliverables required by ROOT, in the SAME language as ROOT.",
-        "   Each element: `{\"item\": \"...\", \"status\": \"covered\"|\"partial\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
-        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided.",
-        "   - Cite at most the 3 to 5 most substantive `[Bn]` IDs per deliverable in `evidence_ids` (never dump dozens of IDs).",
-        "   - Mark `\"covered\"` ONLY when the required sub-dimensions, figures, comparisons, or named items for that deliverable are substantively supported by Candidate Findings. If only preliminary leads exist or specific requested figures/items/cross-checks remain unverified, mark `\"partial\"` and specify what is still missing (`missing_detail` <= 110 chars).",
+        "1. `deliverables`: array of 3 to 7 research & analytical deliverables required by ROOT, in the SAME language as ROOT.",
+        "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
+        "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
+        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite at most the 3 to 5 strongest `[Bn]` IDs per deliverable in `evidence_ids`.",
+        "   - Mark `\"strong\"` when core requested sub-dimensions are substantively supported by `high`-confidence (`primary_official`/`scholarly_publisher`) or independently corroborated (`indep_src >= 2`) findings without active contradictions. Once solidly supported, mark `\"strong\"` and do not nitpick minor wording.",
+        "   - Mark `\"partial\"` when evidence is preliminary, relies only on single secondary/general-web or `low`-confidence assistant claims (`indep_src <= 1`), or concrete requested figures/comparisons remain unverified (`missing_detail` <= 110 chars specifying the exact gap or verification needed).",
+        "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflict to resolve).",
         "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 110 chars).",
-        "   - Mark `\"blocked\"` ONLY when an external raw dataset/series has already been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible in the environment (`missing_detail` objectively states what is unavailable).",
-        "2. `focus`: single concise sentence (<= 180 chars, same language as ROOT) naming the highest-leverage next priority, an unread cached `Sx` worth inspecting, or a tactical caution (such as avoiding forbidden sources or repeating blocked queries). Leave `\"\"` if nothing specific needs pointing out. NEVER command the agent to stop searching or finish early — report gaps and leads objectively so the main agent decides when depth is sufficient.",
-        "3. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have now been settled by newer authoritative findings or superseded tentative guesses (return `[]` if none).",
+        "   - Mark `\"blocked\"` ONLY when an external dataset/series has already been sought across multiple distinct channels (e.g., >= 15 assistant turns or >= 25 web_search calls) and proved inaccessible (`missing_detail` objectively states what is unavailable).",
+        "2. `verify_finding_ids`: array of 0 to 4 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are structurally fragile (`low` confidence, `TAINTED_BY`, uncorroborated `assistant` inference, or single-source secondary data `indep_src <= 1`) and should be cross-checked or explicitly caveated before final synthesis.",
+        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or well-grounded syntheses, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
+        "4. `focus`: single concise reasoning recommendation (<= 200 chars, same language as ROOT) leveraging BCG graph signals — e.g. settling a `TAINTED_BY` conflict chain, inspecting an unread primary `Sx` to upgrade a weak deliverable, or cross-checking a fragile single-source figure. NEVER command the agent to stop searching early; when all deliverables are `\"strong\"` and no fragile claim remains, objectively note that core dimensions are well-supported.",
+        "5. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have now been settled by newer authoritative findings or superseded tentative guesses (return `[]` if none).",
     ])
     if memory_control:
         sections.extend([
-            "4. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
+            "6. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
             "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
             "   Weigh `estimated headroom`, BCG step heat, and prefix-cache cost:",
             "   - Raw fidelity & prefix-cache principle: verbatim history preserves maximum recall and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces full prose/tables with concise belief nodes (cached `/sources/Sx.txt` files stay readable via `find_in_source`/`read_source`).",
             "   - Prefer `\"hold\"` (`compact_step_ids: []`) whenever `estimated headroom` is still comfortable (plenty of steps left before the window limit) — even if several cold or settled steps exist, keeping raw history avoids unnecessary detail loss and cache resets. Choosing `\"hold\"` still refreshes the live `<task_state>` delivered to the agent immediately.",
             "   - Choose `\"compact\"` when `estimated headroom` is genuinely tightening and space must be reclaimed for upcoming turns (especially at a phase boundary). Once you decide to compact, consolidate ALL currently cold, settled, and `DEAD-END` steps together in a single sweep so subsequent turns can run undisturbed with high prefix-cache reuse.",
-            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions (unless you also settle them via `resolved_conflict_ids`). Normally keep `HOT` steps and raw tables actively needed for `partial`/`missing` deliverables; however, if `estimated headroom` is nearly exhausted and cold steps alone cannot free enough budget, fold the earliest `HOT` steps first (their cached `/sources/Sx.txt` handles remain accessible) rather than letting the window overflow.",
+            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions (unless you also settle them via `resolved_conflict_ids`). Normally keep `HOT` steps and raw tables actively needed for `partial`/`contested`/`missing` deliverables; however, if `estimated headroom` is nearly exhausted and cold steps alone cannot free enough budget, fold the earliest `HOT` steps first (their cached `/sources/Sx.txt` handles remain accessible) rather than letting the window overflow.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` or `[Rn]` IDs outside the lists above. Output raw JSON only.")
@@ -962,16 +1020,18 @@ def parse_and_validate_organized_state(
             if len(eids) > 5:
                 eids = eids[-5:]
             status = str(entry.get("status") or "missing").strip().lower()
-            if status not in {"covered", "partial", "missing", "blocked"}:
+            if status == "covered":
+                status = "strong"
+            if status not in {"strong", "partial", "contested", "missing", "blocked"}:
                 status = "missing"
-            # Grounding invariant: covered/partial require real [Bn] evidence;
+            # Grounding invariant: strong/partial/contested require real [Bn] evidence;
             # blocked requires actual failed/blocked attempts and sufficient exploration.
-            if status in {"covered", "partial"} and not eids:
+            if status in {"strong", "partial", "contested"} and not eids:
                 status = "missing"
             if status == "blocked" and (assistant_turns < 10 or len(candidates.get("failed_attempts", ())) < 2):
                 status = "missing"
             missing_detail = (
-                "" if status == "covered"
+                "" if status == "strong"
                 else _sanitize_note(entry.get("missing_detail"), allowed_all, 110)
             )
             clean_deliverables.append({
@@ -987,8 +1047,30 @@ def parse_and_validate_organized_state(
     focus = _sanitize_note(
         parsed.get("focus") or parsed.get("readiness_reason") or parsed.get("strategy_note"),
         allowed_all,
-        200,
+        220,
     )
+
+    raw_verify = parsed.get("verify_finding_ids")
+    verify_finding_ids: list[int] = []
+    if isinstance(raw_verify, list):
+        seen_v: set[int] = set()
+        for i in raw_verify:
+            if type(i) is int and i in allowed_evidence and i not in seen_v:
+                seen_v.add(i)
+                verify_finding_ids.append(i)
+                if len(verify_finding_ids) >= 4:
+                    break
+
+    raw_backbone = parsed.get("backbone_finding_ids")
+    backbone_finding_ids: list[int] = []
+    if isinstance(raw_backbone, list):
+        seen_b: set[int] = set(verify_finding_ids)
+        for i in raw_backbone:
+            if type(i) is int and i in allowed_evidence and i not in seen_b:
+                seen_b.add(i)
+                backbone_finding_ids.append(i)
+                if len(backbone_finding_ids) >= 8:
+                    break
 
     prev_resolved = {
         i for i in ((previous_organized or {}).get("resolved_conflict_ids") or ())
@@ -1004,16 +1086,16 @@ def parse_and_validate_organized_state(
     resolved_conflicts = prev_resolved | newly_resolved
 
     # Honest stagnation accounting across both assistant and tool evidence.
-    covered_count = sum(1 for d in clean_deliverables if d["status"] == "covered")
+    strong_count = sum(1 for d in clean_deliverables if d["status"] in {"strong", "covered"})
     stagnant_cycles = 0
     if isinstance(previous_organized, dict):
-        prev_covered = sum(
+        prev_strong = sum(
             1 for d in (previous_organized.get("deliverables") or ())
-            if isinstance(d, dict) and d.get("status") == "covered"
+            if isinstance(d, dict) and d.get("status") in {"strong", "covered"}
         )
         prev_as_of = int(previous_organized.get("as_of_node_id", -1))
         new_evidence_count = sum(1 for fid in (allowed_findings | all_evidence_ids) if fid > prev_as_of)
-        if covered_count <= prev_covered and new_evidence_count == 0:
+        if strong_count <= prev_strong and new_evidence_count == 0:
             stagnant_cycles = int(previous_organized.get("stagnant_cycles", 0)) + 1
 
     out: dict[str, Any] = {
@@ -1023,6 +1105,8 @@ def parse_and_validate_organized_state(
         "trigger": trigger_reason,
         "stagnant_cycles": stagnant_cycles,
         "deliverables": clean_deliverables,
+        "verify_finding_ids": verify_finding_ids,
+        "backbone_finding_ids": backbone_finding_ids,
         "focus": focus,
         "resolved_conflict_ids": sorted(resolved_conflicts),
     }

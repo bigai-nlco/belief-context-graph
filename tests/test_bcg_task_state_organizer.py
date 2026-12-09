@@ -122,7 +122,7 @@ def test_validation_strips_hallucinated_ids_and_enforces_grounding() -> None:
         raw, candidates, assistant_turns=4, trigger_reason="initial"
     )
     assert validated is not None
-    assert validated["deliverables"][0]["status"] == "covered"
+    assert validated["deliverables"][0]["status"] == "strong"
     assert validated["deliverables"][0]["evidence_ids"] == [10, 15, 20, 40]
     assert validated["deliverables"][1]["status"] == "missing"
     assert "[B99999]" not in validated["focus"] and "[B30]" in validated["focus"]
@@ -133,11 +133,20 @@ def test_validation_strips_hallucinated_ids_and_enforces_grounding() -> None:
 
 def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() -> None:
     snap = _sample_snapshot()
+    # Assign realistic confidence & source authority plus a downstream depends_on node tainted by conflict [R9]
+    for n in snap["nodes"]:
+        if n["id"] == 15:
+            n.update(confidence=0.827, source_category="primary_official", source_host="cboe.com", role="tool")
+        elif n["id"] == 20:
+            n.update(confidence=0.545, source_category="general_web", source_host="blog.example", role="tool")
+        elif n["id"] == 40:
+            n.update(confidence=0.481, source_category="assistant")
     # Add cached sources: one valid (120 lines, unread preview with noisy query string) + one 5-line stub
     snap["nodes"].extend([
         {
             "id": 41, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
             "extraction_method": "compact_llm_body_result", "source": {"turn_id": 4},
+            "confidence": 0.827, "source_category": "primary_official", "source_host": "cdn.cboe.com",
             "source_cache": {
                 "source_id": "S1", "url": "https://cdn.cboe.com/data/OVX_History.csv?token=abc&foo=bar",
                 "python_path": "/sources/S1.txt", "total_lines": 120, "preview_truncated": True,
@@ -158,17 +167,23 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     ])
     snap["relations"] = [
         {"id": 9, "from_id": 20, "to_id": 15, "type": "contradicts", "note": "Window count 2760 vs 2756"},
+        {"id": 10, "from_id": 40, "to_id": 20, "type": "depends_on", "note": "Derived from B20 row counts"},
     ]
     snap["task_state"] = build_task_state(snap)
 
     candidates = collect_organizer_candidates(snap)
     assert all(f["id"] != 43 for f in candidates["candidate_findings"])
     assert [s["source_id"] for s in candidates["cached_sources"]] == ["S1"]  # 5-line stub S2 filtered out
+    f_by_id = {f["id"]: f for f in candidates["candidate_findings"]}
+    assert f_by_id[40]["tainted_by_conflicts"] == [9]  # Multi-hop conflict taint along depends_on!
+    assert candidates["conflicts"][0]["tainted_downstream_ids"] == [40]
 
     from bcg.construct.unified.task_state_organizer import build_organizer_prompt
 
     prompt = build_organizer_prompt("Compare VIX, GVZ, OVX.", candidates, None, assistant_turns=4)
-    assert "## UNRESOLVED CONFLICTS" in prompt and "[R9]" in prompt
+    assert "## UNRESOLVED CONFLICTS" in prompt and "[R9]" in prompt and "taints downstream: [B40]" in prompt
+    assert "TAINTED_BY:[R9]" in prompt
+    assert "high 0.83, primary_official" in prompt
     assert "## CACHED SOURCES" in prompt and "S1 (120 lines, preview only — unread)" in prompt
     assert "token=abc" not in prompt
     assert "## ACTIVE SUBTASKS" not in prompt
@@ -178,11 +193,13 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     organized = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
-                {"item": "VIX & GVZ definitions and daily series", "status": "covered",
+                {"item": "VIX & GVZ definitions and daily series", "status": "strong",
                  "evidence_ids": [10, 15, 20, 40, 41]},
                 {"item": "OVX series & correlation statistics", "status": "partial", "evidence_ids": [41],
                  "missing_detail": "Inspect S1 and compute summary stats"},
             ],
+            "verify_finding_ids": [40, 99999],
+            "backbone_finding_ids": [15, 41, 40],  # 40 already in verify_finding_ids -> deduplicated
             "focus": "Inspect S1 (/sources/S1.txt) for OVX series and reconcile [B20] vs [B15].",
             "resolved_conflict_ids": [],
         }),
@@ -191,15 +208,18 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
         trigger_reason="initial",
     )
     assert organized is not None
+    assert organized["verify_finding_ids"] == [40]
+    assert organized["backbone_finding_ids"] == [15, 41]
     snap["task_state"]["organized"] = organized
 
     # Lag == 0 (just assessed): up to date
     all_vis = {10, 15, 20, 40, 41, 42}
     org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
     assert "up to date through your latest turn" in org_fresh
-    assert "### Deliverables" in org_fresh
-    assert "### Unresolved conflicts" in org_fresh and "[R9]" in org_fresh
-    assert "### Earlier key findings" not in org_fresh  # All findings visible elsewhere -> zero duplication!
+    assert "### Deliverables & evidence strength" in org_fresh
+    assert "### Verification & conflict radar" in org_fresh and "[R9]" in org_fresh and "taints [B40]" in org_fresh
+    assert "Verify [B40] (low 0.48, tainted by [R9])" in org_fresh
+    assert "### High-confidence reasoning backbone" in org_fresh and "- [B15] (high)" in org_fresh
     assert "### Cached sources" in org_fresh and "S1 (/sources/S1.txt, 120 lines, preview only — unread)" in org_fresh
     assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
     assert "token=abc" not in org_fresh  # Query string stripped
@@ -207,7 +227,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "Subtasks:" not in org_fresh and "Open gaps" not in org_fresh and "Latest plan" not in org_fresh
     assert "Readiness:" not in org_fresh
     # Deliverable citations capped to at most 4 most recent IDs in rendering (no 30-ID waterfalls)
-    assert "[B15, B20, B40, B41]" in org_fresh and "[B10, B15" not in org_fresh
+    assert "B15, B20, B40, B41" in org_fresh and "B10, B15" not in org_fresh
 
     # Lag == 2 (two turns later before next organizer call): relative turn lag shown cleanly
     org_lag, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
@@ -222,6 +242,8 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     organized2 = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": organized["deliverables"],
+            "verify_finding_ids": [],
+            "backbone_finding_ids": [15, 41],
             "focus": "Compute full-sample correlation matrix.",
             "resolved_conflict_ids": [9],
         }),
@@ -233,7 +255,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert organized2 is not None and organized2["resolved_conflict_ids"] == [9]
     snap["task_state"]["organized"] = organized2
     org_resolved, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
-    assert "### Unresolved conflicts" not in org_resolved
+    assert "### Verification & conflict radar" not in org_resolved
 
 
 def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch: Any) -> None:

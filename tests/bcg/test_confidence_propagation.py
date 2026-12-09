@@ -246,6 +246,54 @@ def test_unified_independent_support_uses_discounted_log_likelihood_ratio() -> N
     expected_quality = 0.827
 
     assert unified_confidence.evidence_contribution(evidence) == pytest.approx(
-    unified_confidence.normalize_confidence_config()["evidence_log_odds_weight"]
-    * math.log(expected_quality / (1 - expected_quality))
-)
+        unified_confidence.normalize_confidence_config()["evidence_log_odds_weight"]
+        * math.log(expected_quality / (1 - expected_quality))
+    )
+
+
+def test_authoritative_source_suffix_and_expanded_domain_rules() -> None:
+    from bcg.construct.unified.source_policy import classify_url
+
+    assert classify_url("https://www.stats.gov.cn/tjsj/zxfb/202202/t20220227.html")[0] == "primary_official"
+    assert classify_url("https://www.gov.uk/government/news/ai-bus")[0] == "primary_official"
+    assert classify_url("https://www.oecd.org/publications/report.pdf")[0] == "primary_official"
+    assert classify_url("https://digital-strategy.ec.europa.eu/en/policies/ai")[0] == "primary_official"
+    assert classify_url("https://www.nature.com/articles/s41467-020-19597-w")[0] == "scholarly_publisher"
+    assert classify_url("https://faculty.wcas.northwestern.edu/paper.pdf")[0] == "scholarly_publisher"
+    assert classify_url("https://www.ox.ac.uk/research/paper")[0] == "scholarly_publisher"
+    assert classify_url("https://some-random-blog.example/post")[0] == "general_web"
+
+
+def test_default_threshold_and_cross_source_supplements_guardrails() -> None:
+    cfg = unified_confidence.normalize_confidence_config()
+    assert cfg["relation_propagation"]["input_confidence_threshold"] == pytest.approx(0.50)
+
+    nodes = {
+        1: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org", source_id="S1"),
+        2: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org", source_id="S1"),
+        3: _node(0.733, role="tool", task_role="evidence", source_host="nature.com", source_id="S2"),
+        4: _node(0.481, role="assistant", task_role="conclusion"),
+        5: _node(0.481, role="assistant", task_role="task"),
+        6: _node(0.545, role="tool", task_role="evidence", source_host="blog.example", source_id="S3"),
+    }
+    relations = [
+        # Cross-source tool supplements assistant conclusion -> positive boost
+        {"id": 1, "from_id": 1, "to_id": 4, "type": "supplements", "note": "OECD confirms claim"},
+        # Same-source deterministic edge -> MUST NOT boost
+        {"id": 2, "from_id": 2, "to_id": 1, "type": "supplements", "note": "[same_source:S1] Same PDF"},
+        # Same-host without tag -> MUST NOT boost
+        {"id": 3, "from_id": 2, "to_id": 1, "type": "supplements", "note": "Another chunk from same host"},
+        # Procedural task target -> MUST NOT boost
+        {"id": 4, "from_id": 1, "to_id": 5, "type": "supplements", "note": "Addresses task"},
+        # Distinct external host supplements tool evidence -> positive boost
+        {"id": 5, "from_id": 3, "to_id": 6, "type": "supplements", "note": "Nature corroborates"},
+        # Authoritative contradiction lowers confidence at default threshold 0.50
+        {"id": 6, "from_id": 1, "to_id": 3, "type": "contradicts", "note": "OECD disagrees with Nature"},
+    ]
+    unified_confidence.propagate_relation_confidences(nodes, relations, config=cfg, record_history=False)
+
+    assert nodes[4]["confidence"] > 0.481 and nodes[4]["factor_confidence"] > 0.0
+    assert nodes[1]["factor_confidence"] == 0.0  # Same-source / same-host did not inflate S1
+    assert nodes[5]["factor_confidence"] == 0.0  # Procedural task target did not inflate
+    assert nodes[6]["confidence"] > 0.545 and nodes[6]["factor_confidence"] > 0.0
+    assert nodes[3]["confidence"] < 0.733 and nodes[3]["factor_confidence"] < 0.0

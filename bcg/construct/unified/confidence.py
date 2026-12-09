@@ -25,6 +25,7 @@ Important implementation detail:
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -323,6 +324,30 @@ def record_evidence_merge_confidence(
     )
 
 
+_SAME_SOURCE_NOTE_RE = re.compile(r"^\[same_source:", re.I)
+_NON_FACTUAL_ROLES = frozenset({"task", "plan", "progress"})
+_SUPPLEMENTS_WEIGHT_FACTOR = 0.6
+
+
+def _are_same_source(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two nodes clearly originate from the same external page/source."""
+    for key in ("source_url", "source_id", "source_host"):
+        va, vb = a.get(key), b.get(key)
+        if isinstance(va, str) and isinstance(vb, str) and va.strip() and va.strip().lower() == vb.strip().lower():
+            return True
+    sca, scb = a.get("source_cache"), b.get("source_cache")
+    if isinstance(sca, dict) and isinstance(scb, dict):
+        sa = str(sca.get("source_id") or "").strip().lower()
+        sb = str(scb.get("source_id") or "").strip().lower()
+        if sa and sa == sb:
+            return True
+        ua = str(sca.get("url") or "").strip().lower()
+        ub = str(scb.get("url") or "").strip().lower()
+        if ua and ua == ub:
+            return True
+    return False
+
+
 def _relation_signal(relation: dict[str, Any]) -> tuple[int, int, float] | None:
     """Return ``(output_id, input_id, direction)`` for propagating relations."""
     relation_type = relation.get("type")
@@ -335,6 +360,11 @@ def _relation_signal(relation: dict[str, Any]) -> tuple[int, int, float] | None:
         return from_id, to_id, 1.0
     if relation_type == "contradicts":
         return to_id, from_id, -1.0
+    if relation_type == "supplements":
+        note = str(relation.get("note") or "").strip()
+        if _SAME_SOURCE_NOTE_RE.match(note):
+            return None
+        return to_id, from_id, 1.0
     return None
 
 
@@ -397,8 +427,17 @@ def relation_factor_contribution(
     input_node = nodes_by_id.get(input_id)
     if output is None or input_node is None:
         return None
-    if direction > 0 and _is_procedural_output(output):
+    if direction > 0 and (_is_procedural_output(output) or _is_procedural_output(input_node)):
         return None
+    if relation.get("type") == "supplements":
+        # Non-same-source supplements only boost factual belief targets (never task/plan/progress)
+        # and never inflate confidence when both endpoints come from the same external host/source.
+        if output.get("task_role") in _NON_FACTUAL_ROLES or input_node.get("task_role") in _NON_FACTUAL_ROLES:
+            return None
+        if _are_same_source(output, input_node):
+            return None
+        if output.get("role") == "assistant" and input_node.get("role") == "assistant":
+            return None
 
     prop_cfg = relation_propagation_config(config)
     if confidence_by_id is None:
@@ -410,6 +449,8 @@ def relation_factor_contribution(
         return None
 
     weight = _relation_weight(relation, prop_cfg)
+    if relation.get("type") == "supplements":
+        weight = round(weight * _SUPPLEMENTS_WEIGHT_FACTOR, 6)
     available_range = 1.0 - threshold
     if available_range <= 0.0:
         return None

@@ -87,14 +87,69 @@ pipeline:
       tabloid_or_entertainment: 0.38
       mixed_or_unattributed: 0.50
     source_domains:
-      primary_official: [cboe.com, sec.gov, fred.stlouisfed.org, unesco.org, openai.com, who.int, cdc.gov, data.gov, worldbank.org]
-      scholarly_publisher: [pubmed.ncbi.nlm.nih.gov, pmc.ncbi.nlm.nih.gov, arxiv.org, journals.plos.org, sciencedirect.com, link.springer.com, tandfonline.com, dl.acm.org, mdpi.com]
+      primary_official:
+        - cboe.com
+        - sec.gov
+        - fred.stlouisfed.org
+        - unesco.org
+        - openai.com
+        - who.int
+        - cdc.gov
+        - data.gov
+        - worldbank.org
+        - oecd.org
+        - imf.org
+        - bis.org
+        - un.org
+        - europa.eu
+        - ecb.europa.eu
+        - ec.europa.eu
+        - icmagroup.org
+        - climatebonds.net
+        - iisd.org
+        - bundesbank.de
+        - federalreserve.gov
+        - clevelandfed.org
+        - nist.gov
+        - gao.gov
+        - loc.gov
+        - whitehouse.gov
+        - uscc.gov
+        - stats.gov.cn
+        - nafmii.org.cn
+      scholarly_publisher:
+        - pubmed.ncbi.nlm.nih.gov
+        - pmc.ncbi.nlm.nih.gov
+        - arxiv.org
+        - journals.plos.org
+        - sciencedirect.com
+        - link.springer.com
+        - springer.com
+        - tandfonline.com
+        - dl.acm.org
+        - mdpi.com
+        - nature.com
+        - science.org
+        - wiley.com
+        - onlinelibrary.wiley.com
+        - oup.com
+        - academic.oup.com
+        - cambridge.org
+        - frontiersin.org
+        - ieee.org
+        - nber.org
+        - ssrn.com
+        - sagepub.com
+        - jstor.org
+        - pnas.org
+        - cell.com
+        - thelancet.com
       encyclopedia: [wikipedia.org, britannica.com, investopedia.com]
       community: [reddit.com, quora.com, researchgate.net]
       tabloid_or_entertainment: [tmz.com, pagesix.com, perezhilton.com]
     relation_propagation:
       default_relation_weight: 0.5
-      input_confidence_threshold: 0.8
+      input_confidence_threshold: 0.50
       min_confidence_delta: 0.001
       max_iterations: 3
 

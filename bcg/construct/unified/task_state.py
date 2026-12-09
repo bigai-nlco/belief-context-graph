@@ -743,12 +743,136 @@ _DISTILLED_TOOL_METHODS = frozenset({"compact_llm_body_result", "compact_llm_too
 
 
 _ORGANIZED_SECTIONS = (
-    "### Deliverables",
-    "### Unresolved conflicts",
-    "### Earlier key findings (omitted from visible history)",
+    "### Deliverables & evidence strength",
+    "### Verification & conflict radar",
+    "### High-confidence reasoning backbone",
     "### Cached sources (query with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
     "### Recent blocked / failed attempts (do not repeat as-is)",
 )
+
+_HIGH_CONF_BOUND = 0.70
+_LOW_CONF_BOUND = 0.50
+_REUSE_OR_SAME_NOTE_RE = re.compile(r"^\[(?:reuses_source|reuses_url|same_source)[:\]]", re.I)
+
+
+def confidence_tier(node: dict[str, Any]) -> str:
+    """Return 'high' / 'medium' / 'low' from propagated confidence, or '' if absent."""
+    raw = node.get("confidence")
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return ""
+    val = float(raw)
+    if val >= _HIGH_CONF_BOUND:
+        return "high"
+    if val >= _LOW_CONF_BOUND:
+        return "medium"
+    return "low"
+
+
+def _external_source_key(node: dict[str, Any]) -> str:
+    """Canonical external source identity (host or source_id) for independence accounting."""
+    if node.get("role") != "tool":
+        return ""
+    host = str(node.get("source_host") or "").strip().lower()
+    if host:
+        return host[4:] if host.startswith("www.") else host
+    url = str(node.get("source_url") or "").strip()
+    sc = node.get("source_cache")
+    if not url and isinstance(sc, dict):
+        url = str(sc.get("url") or "").strip()
+    if url:
+        try:
+            h = (urlsplit(url).hostname or "").lower()
+            if h:
+                return h[4:] if h.startswith("www.") else h
+        except ValueError:
+            pass
+    if isinstance(sc, dict) and sc.get("source_id"):
+        return str(sc["source_id"]).strip().upper()
+    if node.get("source_id"):
+        return str(node["source_id"]).strip().upper()
+    return ""
+
+
+def compute_epistemic_signals(
+    nodes: dict[int, dict[str, Any]],
+    edges: dict[int, dict[str, Any]],
+    unresolved_conflicts: Sequence[dict[str, Any]] = (),
+) -> tuple[dict[int, dict[str, Any]], dict[int, list[int]]]:
+    """Compute BCG-native per-node epistemic graph telemetry (confidence tier, authority,
+    independent corroborating sources, and multi-hop conflict tainting along depends_on).
+
+    Returns ``(signals_by_node_id, tainted_downstream_by_conflict_id)``.
+    """
+    ext_key = {nid: _external_source_key(n) for nid, n in nodes.items()}
+    support_sources: dict[int, set[str]] = {
+        nid: ({k} if k else set()) for nid, k in ext_key.items()
+    }
+    dependents: dict[int, set[int]] = {}
+
+    for e in edges.values():
+        a, b = e.get("from_id"), e.get("to_id")
+        if a not in nodes or b not in nodes:
+            continue
+        etype = e.get("type")
+        note = str(e.get("note") or "").strip()
+        if _REUSE_OR_SAME_NOTE_RE.match(note):
+            continue
+        na, nb = nodes[a], nodes[b]
+        if na.get("extraction_method") == "rule_tool_call" or nb.get("extraction_method") == "rule_tool_call":
+            continue
+        if etype == "depends_on":
+            # a depends_on b -> b's external source supports a; changes/conflicts on b taint a.
+            if ext_key.get(b):
+                support_sources[a].add(ext_key[b])
+            if na.get("task_role") in {"evidence", "conclusion"}:
+                dependents.setdefault(b, set()).add(a)
+        elif etype == "supplements":
+            # Non-same-source supplements between distinct sources corroborate the target.
+            if ext_key.get(a) and ext_key.get(a) != ext_key.get(b):
+                support_sources[b].add(ext_key[a])
+
+    # Propagate unresolved contradictions forward along depends_on (up to 3 hops)
+    # so downstream calculations/conclusions resting on a contested premise are flagged.
+    tainted_by: dict[int, set[int]] = {}
+    tainted_downstream_by_conflict: dict[int, list[int]] = {}
+    for c in unresolved_conflicts:
+        cid = c.get("id")
+        if type(cid) is not int:
+            continue
+        endpoints = {x for x in (c.get("from_id"), c.get("to_id")) if x in nodes}
+        for ep in endpoints:
+            tainted_by.setdefault(ep, set()).add(cid)
+        visited = set(endpoints)
+        frontier = deque((ep, 0) for ep in endpoints)
+        downstream: list[int] = []
+        while frontier:
+            cur, depth = frontier.popleft()
+            if depth >= 3:
+                continue
+            for nxt in sorted(dependents.get(cur, ())):
+                if nxt in visited:
+                    continue
+                visited.add(nxt)
+                tainted_by.setdefault(nxt, set()).add(cid)
+                downstream.append(nxt)
+                frontier.append((nxt, depth + 1))
+        tainted_downstream_by_conflict[cid] = sorted(downstream)
+
+    signals: dict[int, dict[str, Any]] = {}
+    for nid, n in nodes.items():
+        raw_c = n.get("confidence")
+        conf_val = round(float(raw_c), 3) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else None
+        src_cat = str(n.get("source_category") or "")
+        if not src_cat:
+            src_cat = str(n.get("role") or "unknown")
+        signals[nid] = {
+            "confidence": conf_val,
+            "tier": confidence_tier(n),
+            "source_category": src_cat,
+            "independent_sources": len(support_sources.get(nid, ())),
+            "tainted_by_conflicts": sorted(tainted_by.get(nid, ())),
+        }
+    return signals, tainted_downstream_by_conflict
 
 
 def is_meta_graph_chatter(text: str) -> bool:
@@ -1028,6 +1152,13 @@ def collect_failed_attempts(
     return formatted, [a[0] for a in raw_attempts]
 
 
+def _clip_state_text(text: str, limit: int = 240) -> str:
+    cleaned = " ".join((text or "").split()).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(20, limit - 3)].rstrip() + "..."
+
+
 def _render_organized_task_state(
     state: dict[str, Any],
     nodes: dict[int, dict[str, Any]],
@@ -1038,7 +1169,7 @@ def _render_organized_task_state(
     visible_elsewhere: set[int],
     current_step: int | None,
 ) -> tuple[str, list[int], list[int], list[str]]:
-    """Render compact, non-overlapping `<task_state>` owned cleanly by TSG Organizer + live graph facts."""
+    """Render confidence-guided `<task_state>` reasoning dashboard from BCG + TSG Organizer."""
     org_step = organized.get("assistant_turns")
     cur_step = (
         current_step
@@ -1053,9 +1184,21 @@ def _render_organized_task_state(
             freshness = "assessed before your latest turn — reconcile with your last turn above"
         else:
             freshness = f"assessed {lag} turns ago — reconcile with your last {lag} turns above"
-        header = f"## Task state\nLive research state reconstructed from the graph ({freshness})."
+        header = (
+            "## Task state\n"
+            f"Live BCG reasoning state ({freshness}). "
+            "Confidence tiers reflect propagated source authority and graph relations; verify low/contested claims before relying on them."
+        )
     else:
-        header = "## Task state\nLive research state reconstructed from the graph."
+        header = (
+            "## Task state\n"
+            "Live BCG reasoning state. "
+            "Confidence tiers reflect propagated source authority and graph relations; verify low/contested claims before relying on them."
+        )
+
+    resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
+    conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)
+    epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
 
     # (section, priority, order, lines, belief ids, edge ids)
     items: list[tuple[int, int, int, list[str], set[int], set[int]]] = []
@@ -1064,9 +1207,10 @@ def _render_organized_task_state(
             edge_ids: set[int] = frozenset()) -> None:
         items.append((section, priority, order, lines, set(ids), set(edge_ids)))
 
-    # 0. Deliverables & Focus (owned by TSG Organizer)
+    # 0. Deliverables & evidence strength (grounded in live BCG confidence)
     deliv_lines: list[str] = []
     deliv_refs: set[int] = set()
+    tier_rank = {"high": 3, "medium": 2, "low": 1, "": 0}
     for entry in organized.get("deliverables") or ():
         if not isinstance(entry, dict) or not entry.get("item"):
             continue
@@ -1074,11 +1218,24 @@ def _render_organized_task_state(
         eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
         shown_eids = eids[-4:]
         deliv_refs.update(shown_eids)
-        ref_suffix = f" [{', '.join(f'B{eid}' for eid in shown_eids)}]" if shown_eids else ""
+        if shown_eids:
+            any_tainted = any(epistemic.get(eid, {}).get("tainted_by_conflicts") for eid in shown_eids)
+            best_tier = max(
+                (epistemic.get(eid, {}).get("tier", "") for eid in shown_eids),
+                key=lambda t: tier_rank.get(t, 0),
+                default="",
+            )
+            strength = "contested" if any_tainted else best_tier
+            id_part = ", ".join(f"B{eid}" for eid in shown_eids)
+            ref_suffix = f" [{id_part} | {strength}]" if strength else f" [{id_part}]"
+        else:
+            ref_suffix = ""
         if d_status == "blocked":
             detail_text = escape(str(entry.get("missing_detail") or "unavailable in environment"), quote=False)
             missing_suffix = f" — unavailable ({detail_text}; note limitation in report)"
-        elif d_status != "covered" and entry.get("missing_detail"):
+        elif d_status == "contested" and entry.get("missing_detail"):
+            missing_suffix = f" — conflict: {escape(str(entry['missing_detail']), quote=False)}"
+        elif d_status not in {"strong", "covered"} and entry.get("missing_detail"):
             missing_suffix = f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
         else:
             missing_suffix = ""
@@ -1097,31 +1254,80 @@ def _render_organized_task_state(
     if focus:
         add(0, 0, 1, [f"- Focus: {escape(focus, quote=False)}"], set())
 
-    # 1. Unresolved substantive conflicts (live graph minus Organizer-resolved IDs)
-    resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
-    conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)
-
-    def ref(v: int) -> str:
-        return f"[B{v}]" if v in visible_elsewhere else f'[B{v}] "{_display(nodes[v])}"'
+    # 1. Verification & conflict radar (live confidence-annotated conflicts + TSG-curated fragile claims)
+    def ref_with_conf(v: int) -> str:
+        sig = epistemic.get(v) or {}
+        tier = sig.get("tier") or ""
+        t_tag = f"({tier})" if tier else ""
+        if v in visible_elsewhere:
+            return f"[B{v}]{t_tag}"
+        return f'[B{v}]{t_tag} "{_clip_state_text(_display(nodes[v]), 140)}"'
 
     for c in conflicts[-8:]:
         note = f": {escape(c['note'], quote=False)}" if c["note"] else ""
+        tainted_ids = conflict_taints.get(c["id"]) or []
+        taint_suffix = (
+            f" (taints {', '.join(f'[B{tid}]' for tid in tainted_ids[:4])})"
+            if tainted_ids
+            else ""
+        )
         add(
             1,
             1,
             c["id"],
-            [f"- [R{c['id']}] {ref(c['from_id'])} contradicts {ref(c['to_id'])}{note}"],
+            [f"- [R{c['id']}] {ref_with_conf(c['from_id'])} contradicts {ref_with_conf(c['to_id'])}{note}{taint_suffix}"],
             {c["from_id"], c["to_id"]},
             {c["id"]},
         )
 
-    # 2. Earlier key findings omitted from visible history (safety net when older blocks are omitted)
+    verify_ids = [
+        i for i in (organized.get("verify_finding_ids") or ())
+        if type(i) is int and i in nodes
+    ][:4]
+    for order_idx, vid in enumerate(verify_ids):
+        sig = epistemic.get(vid) or {}
+        meta_bits: list[str] = []
+        if sig.get("tier") and sig.get("confidence") is not None:
+            meta_bits.append(f"{sig['tier']} {sig['confidence']:.2f}")
+        elif sig.get("tier"):
+            meta_bits.append(str(sig["tier"]))
+        if sig.get("tainted_by_conflicts"):
+            meta_bits.append(f"tainted by {', '.join(f'[R{rid}]' for rid in sig['tainted_by_conflicts'][:2])}")
+        elif sig.get("independent_sources", 0) == 0:
+            meta_bits.append("uncorroborated")
+        elif sig.get("independent_sources", 0) == 1:
+            meta_bits.append("single-source")
+        meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
+        add(
+            1,
+            1,
+            10**6 + order_idx,
+            [f"- Verify [B{vid}]{meta_str}: {_clip_state_text(_display(nodes[vid]), 200)}"],
+            {vid},
+        )
+
+    # 2. High-confidence reasoning backbone (TSG-curated core findings + omitted-history safety net)
+    backbone_ids = [
+        i for i in (organized.get("backbone_finding_ids") or ())
+        if type(i) is int and i in nodes and i not in verify_ids
+    ][:8]
+    shown_backbone: set[int] = set()
+    for order_idx, bid in enumerate(backbone_ids):
+        sig = epistemic.get(bid) or {}
+        tier = sig.get("tier") or ""
+        t_tag = f" ({tier})" if tier else ""
+        add(2, 2, order_idx, [f"- [B{bid}]{t_tag} {_clip_state_text(_display(nodes[bid]), 240)}"], {bid})
+        shown_backbone.add(bid)
+
+    # Safety net: if older blocks were omitted from visible history, resurface their non-visible key findings.
     closed_gaps = {c.get("gap_id") for c in state.get("gap_closures", []) if isinstance(c, dict)}
     org_as_of = organized["as_of_node_id"]
     org_keep_findings = {i for i in organized.get("keep_finding_ids", ()) if type(i) is int}
     omitted_candidates = [
         i for i, n in nodes.items()
         if i not in visible_elsewhere
+        and i not in shown_backbone
+        and i not in verify_ids
         and (not n.get("gap_quote") or i in closed_gaps)
         and not _ATTEMPT_FAILURE_RE.search(str(n.get("belief") or ""))
         and is_eligible_finding_node(n, _display(n))
@@ -1138,14 +1344,21 @@ def _render_organized_task_state(
         jaccard_threshold=0.50,
         extra_stop=_INVENTORY_WORDS,
     )
-    if len(omitted_kept) > 12:
+    if len(omitted_kept) > 10:
         ranked = sorted(
             omitted_kept,
-            key=lambda i: (nodes[i].get("task_role") == "conclusion", i),
+            key=lambda i: (
+                epistemic.get(i, {}).get("confidence") or 0.0,
+                nodes[i].get("task_role") == "conclusion",
+                i,
+            ),
         )
-        omitted_kept = sorted(ranked[-12:])
+        omitted_kept = sorted(ranked[-10:])
     for i in omitted_kept:
-        add(2, 4, i, [f"- [B{i}] {_display(nodes[i])}"], {i})
+        sig = epistemic.get(i) or {}
+        tier = sig.get("tier") or ""
+        t_tag = f" ({tier})" if tier else ""
+        add(2, 4, 10**6 + i, [f"- [B{i}]{t_tag} {_clip_state_text(_display(nodes[i]), 240)}"], {i})
 
     # 3. Cached sources (live deterministic registry, filtered & compacted)
     for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=10, max_items=20)):
