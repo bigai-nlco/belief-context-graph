@@ -660,7 +660,7 @@ def project_semantic_targeted(
         snapshot, task_state_budget, already_visible_node_ids=visible_tool_nodes,
     )
     task_msg: Message | None = (
-        {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
+        {"role": "developer", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
     )
 
     result = (

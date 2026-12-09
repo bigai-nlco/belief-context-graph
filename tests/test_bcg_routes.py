@@ -452,7 +452,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         if m.get("role") == "user" and c.startswith("<belief_graph>"):
             first_step_line = [ln for ln in c.splitlines() if ln.startswith("Step ")][0]
             markers.append(f"BG:{first_step_line}")
-        elif m.get("role") == "user" and c.startswith("<task_state>"):
+        elif m.get("role") == "developer" and c.startswith("<task_state>"):
             markers.append("TS")
         elif m.get("role") == "assistant":
             markers.append(f"RAW_A:{m['tool_calls'][0]['id']}")
@@ -469,6 +469,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     # Even before the first compaction (Phase 1 HOLD), organized <task_state> was injected live at the tail!
     assert ev4["task_state"]["injected"] is True
     assert ev4["task_state"]["placement"] == "trailing_live"
+    assert res4[-1].get("role") == "developer"
     assert str(res4[-1].get("content") or "").startswith("<task_state>")
 
     # Phase 3: Next turn TSG says HOLD -> ALL history before trailing <task_state> stays byte-for-byte
@@ -482,6 +483,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     h7 = [*h6, *step(6)]
     res7 = await mem.prepare(h7)
     assert res7[: len(res6) - 1] == res6[:-1]
+    assert res7[-1].get("role") == "developer"
     assert str(res7[-1].get("content") or "").startswith("<task_state>")
 
     # Phase 4: Next batch compacts Step 6 -> Early untouched prefix BEFORE Step 6 (Step 1..Step 5) stays byte-identical!
@@ -498,6 +500,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         if m.get("role") == "assistant" and m.get("tool_calls", [{}])[0].get("id") == "call-5-0"
     )
     assert res8[:step6_idx_in_res7] == res7[:step6_idx_in_res7]
+    assert res8[-1].get("role") == "developer"
     assert str(res8[-1].get("content") or "").startswith("<task_state>")
 
     # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
