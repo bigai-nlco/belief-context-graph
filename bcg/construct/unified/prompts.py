@@ -117,85 +117,51 @@ Rules:
   deterministically by the graph builder and must not be generated here.
 """
 
-_STANCE_DEFINITION = """\
-## Stance
-Choose one per claim, independent of who spoke. confirmed = directly verified in
-this turn against primary evidence; almost_certain = previously verified and not
-contradicted; probable = strong inference with explicit premises; possible =
-plausible but unverified; unlikely = recently checked with little supporting
-evidence; doubtful = specific counterevidence exists; unknown = no usable evidence.
-A direct assertion is not automatically confirmed. A retrieved snippet is not
-independent verification. Use unknown for missing support, not for falsehood.
-"""
+_STANCE_DEFINITION = (
+    "## Stance\n"
+    "Choose one per claim, independent of who spoke. confirmed = directly verified in this turn against primary evidence; "
+    "almost_certain = previously verified and not contradicted; probable = strong inference with explicit premises; "
+    "possible = plausible but unverified; unlikely = recently checked with little supporting evidence; "
+    "doubtful = specific counterevidence exists; unknown = no usable evidence. "
+    "A direct assertion is not automatically confirmed. A retrieved snippet is not independent verification. "
+    "Use unknown for missing support, not for falsehood.\n"
+)
 
-_COMPACT_BELIEF_DEFINITION = """\
-## What is a belief
-A belief is a self-contained memory or reasoning unit, usually shaped like:
-    <subject, predicate, object/value, scope, time, source>
+_COMPACT_BELIEF_DEFINITION = (
+    "## What is a belief\n"
+    "A belief is a self-contained memory or reasoning unit, usually shaped like:\n"
+    "    <subject, predicate, object/value, scope, time, source>\n\n"
+    "Preserve the most specific supported wording. Each belief must express one reusable semantic unit and remain understandable outside the original turn.\n"
+)
 
-Preserve the most specific supported wording. Each belief must express one
-reusable semantic unit and remain understandable outside the original turn.
-"""
+_COMPACT_BELIEF_DETAILS = (
+    "## Granularity\n"
+    "Merge clauses that jointly define one setup, condition, event, or causal step. Split only propositions that can be independently confirmed, contradicted, or reused. Do not merge independently searchable numbered clues solely because they describe the same target. Keep claims with different epistemic status separate.\n\n"
+    "## Entities\n"
+    "For each belief, list specific named or uniquely qualified people, organizations, places, products, files, tools, models, APIs, datasets, and concepts explicitly present in it. Exclude pronouns, temporal expressions, bare generic nouns, vague concepts, and duplicates. Include task-defining qualified roles when they distinguish reusable constraints, such as \"winning team\", \"first poet\", or \"target ODI match\". Use [] when none exists.\n"
+)
 
-_COMPACT_BELIEF_DETAILS = """\
-## Granularity
-Merge clauses that jointly define one setup, condition, event, or causal step.
-Split only propositions that can be independently confirmed, contradicted, or
-reused. Do not merge independently searchable numbered clues solely because
-they describe the same target. Keep claims with different epistemic status
-separate.
+_ASSISTANT_BELIEF_DETAILS = (
+    "## Granularity\n"
+    "Keep a premise, its conditions, and derived conclusion together when they form one reusable reasoning step. Split claims that can be independently supported, contradicted, or reused. Separate facts, hypotheses, assessments, recommendations, and conclusions when their stance differs. Keep each final selected answer as one self-contained decision.\n\n"
+    "## Entities\n"
+    "For each belief or decision, list only specific named or uniquely qualified entities explicitly present in that node: people, organizations, places, products, datasets, files, tools, models, APIs, variables, and distinguishable concepts. Exclude pronouns, temporal expressions, bare generic nouns, vague concepts, output labels, and duplicates. Use [] when none exists.\n"
+)
 
-## Entities
-For each belief, list specific named or uniquely qualified people,
-organizations, places, products, files, tools, models, APIs, datasets, and
-concepts explicitly present in it. Exclude pronouns, temporal expressions,
-bare generic nouns, vague concepts, and duplicates. Include task-defining
-qualified roles when they distinguish reusable constraints, such as "winning
-team", "first poet", or "target ODI match". Use [] when none exists.
-"""
+_ASSISTANT_DECISION_DEFINITION = (
+    "## What is a decision\n"
+    "A decision is the assistant's final selected answer, option, result, or explicit final conclusion, especially content inside ``\\boxed{...}``. A decision must be self-contained. Do not emit the same final answer as both a belief and a decision.\n"
+)
 
-_ASSISTANT_BELIEF_DETAILS = """\
-## Granularity
-Keep a premise, its conditions, and derived conclusion together when they form
-one reusable reasoning step. Split claims that can be independently supported,
-contradicted, or reused. Separate facts, hypotheses, assessments,
-recommendations, and conclusions when their stance differs. Keep each final
-selected answer as one self-contained decision.
+_USER_STANCE_DEFINITION = (
+    "## Stance\n"
+    "Choose one per claim, independently of the speaker: confirmed = directly observed or verified this turn; almost_certain = verified before, no contradiction; probable = strong inference from explicit premises; possible = plausible but not observed; unlikely = recently checked with little support; doubtful = contrary evidence exists; unknown = no evidence. A direct assertion alone is not confirmed. An explicitly stated user request or preference can be confirmed as a fact about the user's request or preference; this does not confirm external facts it mentions.\n"
+)
 
-## Entities
-For each belief or decision, list only specific named or uniquely qualified
-entities explicitly present in that node: people, organizations, places,
-products, datasets, files, tools, models, APIs, variables, and distinguishable
-concepts. Exclude pronouns, temporal expressions, bare generic nouns, vague
-concepts, output labels, and duplicates. Use [] when none exists.
-"""
-
-_ASSISTANT_DECISION_DEFINITION = """\
-## What is a decision
-A decision is the assistant's final selected answer, option, result, or explicit
-final conclusion, especially content inside ``\\boxed{...}``. A decision must be
-self-contained. Do not emit the same final answer as both a belief and a decision.
-"""
-
-_USER_STANCE_DEFINITION = """\
-## Stance
-Choose one per claim, independently of the speaker: confirmed = directly
-observed or verified this turn; almost_certain = verified before, no contradiction;
-probable = strong inference from explicit premises; possible = plausible but not
-observed; unlikely = recently checked with little support; doubtful = contrary
-evidence exists; unknown = no evidence. A direct assertion alone is not confirmed.
-An explicitly stated user request or preference can be confirmed as a fact about
-the user's request or preference; this does not confirm external facts it mentions.
-"""
-
-_USER_GUIDANCE = """\
-## Source role: USER
-Extract the user's substantive request, facts, events, preferences, plans,
-constraints, questions, corrections, and updates. Rewrite questions as
-self-contained statements about what the user wants to know. Preserve related
-constraints together. Write in the third person about "The user" or the named
-subject. Skip greetings and purely cosmetic instructions.
-"""
+_USER_GUIDANCE = (
+    "## Source role: USER\n"
+    "Extract the user's substantive request, facts, events, preferences, plans, constraints, questions, corrections, and updates. Rewrite questions as self-contained statements about what the user wants to know. Preserve related constraints together. Write in the third person about \"The user\" or the named subject. Skip greetings and purely cosmetic instructions.\n"
+)
 
 _GRAPH_CONTEXT_BLOCK = f"""\
 ## Existing belief graph (context — READ ONLY)
@@ -237,20 +203,12 @@ CRITICAL — do NOT copy old node content as new output merely because it appear
 {GRAPH_NODES_PLACEHOLDER}
 """
 
-_ASSISTANT_NODE_GRAPH_CONTEXT_BLOCK = f"""\
-## Earlier belief context (read only)
-The nodes below come from earlier turns. Use them only to resolve references in
-the current Assistant turn and keep entity wording consistent. They are context,
-not evidence.
-
-Extract only beliefs and decisions directly supported by the current turn. Never
-copy an earlier node solely because it appears below. If the current turn
-explicitly restates, confirms, corrects, or updates an earlier belief, emit a new
-evidence-bearing node; downstream merge/deduplication may reconcile it.
-
-### Earlier nodes
-{GRAPH_NODES_PLACEHOLDER}
-"""
+_ASSISTANT_NODE_GRAPH_CONTEXT_BLOCK = (
+    "## Earlier belief context (read only)\n"
+    "The nodes below come from earlier turns. Use them only to resolve references in the current Assistant turn and keep entity wording consistent. They are context, not evidence.\n\n"
+    "Extract only beliefs and decisions directly supported by the current turn. Never copy an earlier node solely because it appears below. If the current turn explicitly restates, confirms, corrects, or updates an earlier belief, emit a new evidence-bearing node; downstream merge/deduplication may reconcile it.\n\n"
+    f"### Earlier nodes\n{GRAPH_NODES_PLACEHOLDER}\n"
+)
 
 
 def _has_existing_nodes(graph_nodes: str | None) -> bool:
@@ -439,18 +397,12 @@ Skip: pure greetings / pleasantries with no factual content; purely cosmetic for
     "assistant": (
         "Extract coherent BELIEFS and DECISIONS from the ASSISTANT turn below. Preserve the "
         "reasoning chain without creating tiny redundant nodes.",
-        """\
-## Source role: ASSISTANT
-Extract substantive factual claims, intermediate conclusions, recommendations,
-assessments, and reusable reasoning steps needed by later turns. Preserve enough
-detail to retain their causal or dependency roles.
-
-Skip politeness, self-questions, and procedural narration unless it contains a
-substantive claim, hypothesis, dependency, or conclusion.
-
-Write each belief or decision in the third person about "The assistant", "The
-user", or a named subject. Resolve references from existing graph context only
-when unambiguous.""",
+        (
+            "## Source role: ASSISTANT\n"
+            "Extract substantive factual claims, intermediate conclusions, recommendations, assessments, and reusable reasoning steps needed by later turns. Preserve enough detail to retain their causal or dependency roles.\n\n"
+            "Skip politeness, self-questions, and procedural narration unless it contains a substantive claim, hypothesis, dependency, or conclusion.\n\n"
+            "Write each belief or decision in the third person about \"The assistant\", \"The user\", or a named subject. Resolve references from existing graph context only when unambiguous."
+        ),
         'Classify certainty from evidence; a final answer is not direct verification.',
     ),
     "tool": (
@@ -675,46 +627,31 @@ _HARD_CONSTRAINTS_SENTENCES_NODES = """\
 4. Empty beliefs / decisions lists are OK when the sentences express none.
 """
 
-_ASSISTANT_HARD_CONSTRAINTS_EXCERPT_NODES = """\
-## Hard constraints
-- Use only the current content as evidence; neither outside knowledge nor earlier
-  nodes may support an output node.
-- Preserve names, numbers, dates, quantities, versions, and unusual punctuation
-  exactly.
-- For every belief and decision, copy at least one exact, contiguous substring
-  into "supporting_excerpts". Omit nodes without a valid excerpt.
-- Empty "beliefs" and "decisions" lists are valid.
-"""
+_ASSISTANT_HARD_CONSTRAINTS_EXCERPT_NODES = (
+    "## Hard constraints\n"
+    "- Use only the current content as evidence; neither outside knowledge nor earlier nodes may support an output node.\n"
+    "- Preserve names, numbers, dates, quantities, versions, and unusual punctuation exactly.\n"
+    "- For every belief and decision, copy at least one exact, contiguous substring into \"supporting_excerpts\". Omit nodes without a valid excerpt.\n"
+    "- Empty \"beliefs\" and \"decisions\" lists are valid.\n"
+)
 
-_ASSISTANT_HARD_CONSTRAINTS_SENTENCES_NODES = """\
-## Hard constraints
-- Use only the current indexed sentences as evidence; neither outside knowledge
-  nor earlier nodes may support an output node.
-- Preserve names, numbers, dates, quantities, versions, and unusual punctuation
-  exactly.
-- For every belief and decision, list all and only [k] indices whose complete
-  sentences directly support it in "supporting_sentence_indices". Omit nodes
-  without direct support.
-- Empty "beliefs" and "decisions" lists are valid.
-"""
+_ASSISTANT_HARD_CONSTRAINTS_SENTENCES_NODES = (
+    "## Hard constraints\n"
+    "- Use only the current indexed sentences as evidence; neither outside knowledge nor earlier nodes may support an output node.\n"
+    "- Preserve names, numbers, dates, quantities, versions, and unusual punctuation exactly.\n"
+    "- For every belief and decision, list all and only [k] indices whose complete sentences directly support it in \"supporting_sentence_indices\". Omit nodes without direct support.\n"
+    "- Empty \"beliefs\" and \"decisions\" lists are valid.\n"
+)
 
-_HARD_CONSTRAINTS_EXCERPT_USER_NODES = """\
-## Hard constraints
-Preserve names, numbers, dates, quantities, and unusual punctuation exactly.
-Use only the current content; do not add outside knowledge. Every belief must
-include at least one VERBATIM, CONTIGUOUS "supporting_excerpts" substring copied
-from the content. Drop beliefs without an excerpt. An empty beliefs list is valid
-when the input expresses none.
-"""
+_HARD_CONSTRAINTS_EXCERPT_USER_NODES = (
+    "## Hard constraints\n"
+    "Preserve names, numbers, dates, quantities, and unusual punctuation exactly. Use only the current content; do not add outside knowledge. Every belief must include at least one VERBATIM, CONTIGUOUS \"supporting_excerpts\" substring copied from the content. Drop beliefs without an excerpt. An empty beliefs list is valid when the input expresses none.\n"
+)
 
-_HARD_CONSTRAINTS_SENTENCES_USER_NODES = """\
-## Hard constraints
-Preserve names, numbers, dates, quantities, and unusual punctuation exactly.
-Use only the current indexed sentences; do not add outside knowledge. For every
-belief, return all COMPLETE sentence indices that directly support it in
-"supporting_sentence_indices". Drop beliefs without supporting sentences. An
-empty beliefs list is valid when the input expresses none.
-"""
+_HARD_CONSTRAINTS_SENTENCES_USER_NODES = (
+    "## Hard constraints\n"
+    "Preserve names, numbers, dates, quantities, and unusual punctuation exactly. Use only the current indexed sentences; do not add outside knowledge. For every belief, return all COMPLETE sentence indices that directly support it in \"supporting_sentence_indices\". Drop beliefs without supporting sentences. An empty beliefs list is valid when the input expresses none.\n"
+)
 
 
 def build_node_extraction_prompt(
@@ -745,21 +682,18 @@ def build_node_extraction_prompt(
     else:
         task_intro = task_line
 
-    parts: list[str] = ["# Task", task_intro]
-    if key == "user" and not has_existing_nodes:
-        parts.append("")
+    parts: list[str] = [f"# Task\n{task_intro}"]
     if key != "user" or has_existing_nodes:
         node_kinds = "belief" if key == "user" else "belief/decision"
         parts.append(
-            "\nMaintain the belief graph incrementally. Output only NEW "
-            f"{node_kinds} nodes from the CURRENT turn; relation extraction is separate. "
-            "Do not repeat existing nodes.\n"
+            f"Maintain the belief graph incrementally. Output only NEW {node_kinds} nodes from the CURRENT turn; "
+            "relation extraction is separate. Do not repeat existing nodes."
         )
     belief_definition = _BELIEF_DEFINITION
     decision_definition = ""
     belief_details = ""
     stance_definition = _STANCE_DEFINITION
-    role_guidance = guidance + "\n"
+    role_guidance = guidance
     if key == "user":
         belief_definition = _COMPACT_BELIEF_DEFINITION
         belief_details = _COMPACT_BELIEF_DETAILS
@@ -771,10 +705,8 @@ def build_node_extraction_prompt(
         belief_details = _ASSISTANT_BELIEF_DETAILS
         if task_state_enabled:
             role_guidance = role_guidance.replace(
-                "Skip politeness, self-questions, and procedural narration unless it contains a\n"
-                "substantive claim, hypothesis, dependency, or conclusion.",
-                "Skip politeness, self-questions and generic procedural filler. Preserve explicit "
-                "bounded plans, next actions and progress as well as substantive reasoning.",
+                "Skip politeness, self-questions, and procedural narration unless it contains a substantive claim, hypothesis, dependency, or conclusion.",
+                "Skip politeness, self-questions and generic procedural filler. Preserve explicit bounded plans, next actions and progress as well as substantive reasoning.",
             )
     parts.extend(
         part
@@ -880,7 +812,9 @@ def build_node_extraction_prompt(
                      'Return [] inside nodes when empty. Do not label them; classification is separate. '
                      'IDs below are examples, never default IDs.\n{"nodes":[{"text":"<self-contained claim '
                      'or final answer>","entities":["..."],' + evidence + refs + '}]}\n')
-    prompt = "\n".join(parts).replace(_TASK_FIELDS, task_fields).replace("{PHASE_BOUNDARY_FIELD}", phase_boundary_field)
+    prompt = (
+        "\n\n".join(p.strip() for p in parts if p and p.strip()) + "\n"
+    ).replace(_TASK_FIELDS, task_fields).replace("{PHASE_BOUNDARY_FIELD}", phase_boundary_field)
     # Kept in the function signature for caller compatibility. Event metadata is
     # assigned deterministically when the graph node is created, not by the LLM.
     _ = current_date

@@ -29,103 +29,49 @@ STATUSES = frozenset({"open", "in_progress", "blocked", "reported_complete", "ca
 ROOT_REF = "ROOT"  # A reference to the original input, never a factual node or a T ID.
 READABLE_VERSIONS = frozenset({1, 2, 3, 4})
 
-_ASSISTANT_WORKFLOW = """## Task-state annotations
-First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures,
-and unresolved questions separate; a progress summary does not replace these facts.
-Then label EVERY belief with task_role:
-- task = a substantive knowledge question, verification target, contradiction to resolve, or checkable
-  deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even if
-  phrased as "I need to check/verify/clarify X").
-- plan = an operational tool, source-channel, or search tactic for the immediate next step (HOW to fetch
-  or inspect right now: e.g., "use English queries", "call read_source on S5", "broaden search keywords",
-  "check PMC/Nature", "fetch URL ...").
-- evidence = reported observation or attributed fact.
-- progress = explicit change in work status.
-- conclusion = inference, synthesis, or claim derived from evidence.
-- other = restatements of ROOT, general constraints, or procedural filler.
-Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.
-CRITICAL BOUNDARY (task vs plan):
-- Do NOT put substantive research questions into plan just because they start with "I need to / will / should check...".
-- If the statement specifies WHAT domain fact, distinction, calculation, or contradiction must be established -> task.
-- Use plan ONLY for HOW to operate tools, cached sources (S1/S5), query language/broadening, or source channels right now.
-ROOT is the original assignment, a read-only reference. Restating it or listing all of its requested outputs is
-not a new task (label other). Selecting a bounded research subgoal IS a task: cite this choice and
-the part of ROOT still outstanding (narrower_scope), or the new research question / checkable output and the
-ROOT objective it serves (new_deliverable), in root_refinement. Omit generic intentions to keep searching.
-For a task, plan, gap or progress update, identify its target: use task_ids for a shown task it addresses; use
-task_scope="root" when it addresses the original assignment (including a specific subject's gap or first-level task
-when no shown child task covers it); leave unattached if uncertain. When the assistant explicitly notes missing
-substantive evidence for a named subject, program, country or analytical dimension, preserve the belief and attach a
-verbatim gap_quote that includes both the subject and what is missing (do not bury per-subject gaps inside generic
-progress, and do not mark routine tool/fetch error counts without a missing subject as gap_quote).
-Copy quotes verbatim from a cited current sentence.
-Only explicit reported progress sets task_status. A gap is not necessarily a blocker. A tool result,
-confidence or report submission never proves completion. Only close a shown gap when the current
-speaker explicitly answers that same gap; cite the answer. The output shows the available fields:
-use only applicable ones, never copy placeholders, and do not create nodes just to populate a field."""
+_ASSISTANT_WORKFLOW = (
+    "## Task-state annotations\n"
+    "First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures, and unresolved questions separate; a progress summary does not replace these facts. Then label EVERY belief with task_role:\n"
+    "- task = a substantive knowledge question, verification target, contradiction to resolve, or checkable deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even if phrased as \"I need to check/verify/clarify X\").\n"
+    "- plan = an operational tool, source-channel, or search tactic for the immediate next step (HOW to fetch or inspect right now: e.g., \"use English queries\", \"call read_source on S5\", \"broaden search keywords\", \"check PMC/Nature\", \"fetch URL ...\").\n"
+    "- evidence = reported observation or attributed fact.\n"
+    "- progress = explicit change in work status.\n"
+    "- conclusion = inference, synthesis, or claim derived from evidence.\n"
+    "- other = restatements of ROOT, general constraints, or procedural filler.\n"
+    "Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.\n\n"
+    "CRITICAL BOUNDARY (task vs plan):\n"
+    "- Do NOT put substantive research questions into plan just because they start with \"I need to / will / should check...\".\n"
+    "- If the statement specifies WHAT domain fact, distinction, calculation, or contradiction must be established -> task.\n"
+    "- Use plan ONLY for HOW to operate tools, cached sources (S1/S5), query language/broadening, or source channels right now.\n\n"
+    "ROOT is the original assignment, a read-only reference. Restating it or listing all of its requested outputs is not a new task (label other). Selecting a bounded research subgoal IS a task: cite this choice and the part of ROOT still outstanding (narrower_scope), or the new research question / checkable output and the ROOT objective it serves (new_deliverable), in root_refinement. Omit generic intentions to keep searching.\n\n"
+    "For a task, plan, gap or progress update, identify its target: use task_ids for a shown task it addresses; use task_scope=\"root\" when it addresses the original assignment (including a specific subject's gap or first-level task when no shown child task covers it); leave unattached if uncertain. When the assistant explicitly notes missing substantive evidence for a named subject, program, country or analytical dimension, preserve the belief and attach a verbatim gap_quote that includes both the subject and what is missing (do not bury per-subject gaps inside generic progress, and do not mark routine tool/fetch error counts without a missing subject as gap_quote). Copy quotes verbatim from a cited current sentence.\n\n"
+    "Only explicit reported progress sets task_status. A gap is not necessarily a blocker. A tool result, confidence or report submission never proves completion. Only close a shown gap when the current speaker explicitly answers that same gap; cite the answer. The output shows the available fields: use only applicable ones, never copy placeholders, and do not create nodes just to populate a field."
+)
 
-_USER_DELIVERABLES = """When the user explicitly requests separately checkable
-outcomes for named subjects, retain those outcomes as distinct, self-contained
-task beliefs rather than merging all subjects into one large task."""
+_USER_DELIVERABLES = (
+    "When the user explicitly requests separately checkable outcomes for named subjects, "
+    "retain those outcomes as distinct, self-contained task beliefs rather than merging all subjects into one large task."
+)
 
-_ROLE_GUIDANCE = """## Task-state annotations
-In this SAME extraction, add task_role to each new belief: task (a substantive
-requested outcome, bounded knowledge subgoal, or verification target whose
-completion can be tracked), plan (an operational tool, search, or source-channel
-tactic for the immediate next step — HOW to fetch/process right now, not WHAT
-research question must be established), evidence (observed or attributed
-information), progress (explicit report of work status), conclusion (a derived
-claim, synthesis, or hypothesis), or other. Final selected answers go in
-decisions (which receive task_role=decision automatically); never output
-task_role="decision" on a belief.
-Only task creates a task record; plan records immediate operational tactics
-without creating persistent subtasks. Omit generic procedural filler such as
-"keep searching". """ + _USER_DELIVERABLES + """ Preserve each
-outcome's scope. Do not invent subtasks not stated in the current turn. Keep
-observations separate from derived conclusions.
-For a blocker or progress note, preserve the specific missing evidence or unresolved
-question and the target task when explicit. Generic intentions to keep searching
-are not progress or tasks. A tool failure records a failed attempt, not completion
-or absence of the sought fact.
-
-Optional task_ids lists integer IDs of SHOWN historical task beliefs explicitly
-addressed by the new belief. For a task, these identify its parent task(s); for
-plan or progress, the task(s) being planned or updated. Use [] if the target is
-uncertain or not shown. Never reference a plan as a task.
-Do not use IDs from other sessions, guess an ID, or refer to an output-array index.
-"""
-_REFINEMENT_GUIDANCE = """Rephrasing an existing outcome, shortening its description, dropping examples,
-or switching from "the user wants" to "the report must" is NOT a subtask.
-Keep a source-backed restatement as other with the existing task_ids, not as a
-new root, a new task or a progress update.
-Before making a child task, ask: if it were finished, what part of the parent's
-requested work would still be open, or what concrete investigation step/deliverable
-does it introduce? For task_role=task with nonempty task_ids, task_refinements is
-REQUIRED inside that belief, one object per proposed parent, as in the Output
-format below. Copy short contiguous spans in their original languages. 42 in that
-format is an example number, not a suggested parent.
-For narrower_scope, child_quote names the bounded work in the current source;
-parent_quote names the wider scope or a different part still outstanding in the
-shown parent's text. Do not cherry-pick one subject when the child covers them all.
-Alternatively use kind=new_deliverable: child_quote names a distinct, independently
-checkable output or concrete planned investigation step first specified here;
-parent_quote names the objective it serves. If the output was already listed among
-several, use narrower_scope instead.
-Both quotes must support this particular belief. If neither test holds, do not
-claim a child. Omit task_refinements for independent tasks and all non-task roles.
-"""
-_STATUS_GUIDANCE = """For progress only, add task_status: open | in_progress | blocked |
-reported_complete | cancelled. Use reported_complete only when the current speaker
-explicitly says that the identified work item is complete; it is a claim, not
-independent verification. Tool calls, returned results, confidence and a final
-report do not by themselves establish completion of a work item.
-
-These optional fields go inside each belief object alongside the existing text,
-stance, entities and source evidence, for example:
-"task_role": "progress", "task_ids": [42], "task_status": "blocked".
-Source evidence requirements still apply. Do not output new relation types,
-numeric confidence, or a separate task summary. Final decisions stay decisions.
-"""
+_ROLE_GUIDANCE = (
+    "## Task-state annotations\n"
+    "In this SAME extraction, add task_role to each new belief: task (a substantive requested outcome, bounded knowledge subgoal, or verification target whose completion can be tracked), plan (an operational tool, search, or source-channel tactic for the immediate next step — HOW to fetch/process right now, not WHAT research question must be established), evidence (observed or attributed information), progress (explicit report of work status), conclusion (a derived claim, synthesis, or hypothesis), or other. Final selected answers go in decisions (which receive task_role=decision automatically); never output task_role=\"decision\" on a belief.\n"
+    "Only task creates a task record; plan records immediate operational tactics without creating persistent subtasks. Omit generic procedural filler such as \"keep searching\". "
+    + _USER_DELIVERABLES
+    + " Preserve each outcome's scope. Do not invent subtasks not stated in the current turn. Keep observations separate from derived conclusions.\n"
+    "For a blocker or progress note, preserve the specific missing evidence or unresolved question and the target task when explicit. Generic intentions to keep searching are not progress or tasks. A tool failure records a failed attempt, not completion or absence of the sought fact.\n\n"
+    "Optional task_ids lists integer IDs of SHOWN historical task beliefs explicitly addressed by the new belief. For a task, these identify its parent task(s); for plan or progress, the task(s) being planned or updated. Use [] if the target is uncertain or not shown. Never reference a plan as a task. Do not use IDs from other sessions, guess an ID, or refer to an output-array index.\n"
+)
+_REFINEMENT_GUIDANCE = (
+    "Rephrasing an existing outcome, shortening its description, dropping examples, or switching from \"the user wants\" to \"the report must\" is NOT a subtask. Keep a source-backed restatement as other with the existing task_ids, not as a new root, a new task or a progress update.\n"
+    "Before making a child task, ask: if it were finished, what part of the parent's requested work would still be open, or what concrete investigation step/deliverable does it introduce? For task_role=task with nonempty task_ids, task_refinements is REQUIRED inside that belief, one object per proposed parent, as in the Output format below. Copy short contiguous spans in their original languages. 42 in that format is an example number, not a suggested parent.\n"
+    "For narrower_scope, child_quote names the bounded work in the current source; parent_quote names the wider scope or a different part still outstanding in the shown parent's text. Do not cherry-pick one subject when the child covers them all. Alternatively use kind=new_deliverable: child_quote names a distinct, independently checkable output or concrete planned investigation step first specified here; parent_quote names the objective it serves. If the output was already listed among several, use narrower_scope instead.\n"
+    "Both quotes must support this particular belief. If neither test holds, do not claim a child. Omit task_refinements for independent tasks and all non-task roles.\n"
+)
+_STATUS_GUIDANCE = (
+    "For progress only, add task_status: open | in_progress | blocked | reported_complete | cancelled. Use reported_complete only when the current speaker explicitly says that the identified work item is complete; it is a claim, not independent verification. Tool calls, returned results, confidence and a final report do not by themselves establish completion of a work item.\n\n"
+    "These optional fields go inside each belief object alongside the existing text, stance, entities and source evidence, for example: \"task_role\": \"progress\", \"task_ids\": [42], \"task_status\": \"blocked\". Source evidence requirements still apply. Do not output new relation types, numeric confidence, or a separate task summary. Final decisions stay decisions.\n"
+)
 EXTRACTION_GUIDANCE = _ROLE_GUIDANCE + _STATUS_GUIDANCE
 
 
