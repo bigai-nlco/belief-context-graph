@@ -1187,13 +1187,13 @@ def _render_organized_task_state(
         header = (
             "## Task state\n"
             f"Live BCG reasoning state ({freshness}). "
-            "Confidence tiers reflect propagated source authority and graph relations; verify low/contested claims before relying on them."
+            "Confidence tiers reflect propagated source authority and graph relations; use them to prioritize empirical verification and resolve conflicts, while providing comprehensive domain explanations and analytical synthesis without unnecessary hedging."
         )
     else:
         header = (
             "## Task state\n"
             "Live BCG reasoning state. "
-            "Confidence tiers reflect propagated source authority and graph relations; verify low/contested claims before relying on them."
+            "Confidence tiers reflect propagated source authority and graph relations; use them to prioritize empirical verification and resolve conflicts, while providing comprehensive domain explanations and analytical synthesis without unnecessary hedging."
         )
 
     resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}

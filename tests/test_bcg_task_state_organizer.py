@@ -184,11 +184,17 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "## UNRESOLVED CONFLICTS" in prompt and "[R9]" in prompt and "taints downstream: [B40]" in prompt
     assert "TAINTED_BY:[R9]" in prompt
     assert "high 0.83, primary_official" in prompt
+    assert "standard textbook definitions" in prompt
     assert "## CACHED SOURCES" in prompt and "S1 (120 lines, preview only — unread)" in prompt
     assert "token=abc" not in prompt
     assert "## ACTIVE SUBTASKS" not in prompt
     assert "## CANDIDATE OPEN GAPS" not in prompt
     assert "ready_to_write" not in prompt
+
+    prompt_mem = build_organizer_prompt(
+        "Compare VIX, GVZ, OVX.", candidates, None, assistant_turns=4, memory_control=True
+    )
+    assert "avoid 1-2 step dribbles" in prompt_mem
 
     organized = parse_and_validate_organized_state(
         json.dumps({
@@ -216,6 +222,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     all_vis = {10, 15, 20, 40, 41, 42}
     org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
     assert "up to date through your latest turn" in org_fresh
+    assert "without unnecessary hedging" in org_fresh
     assert "### Deliverables & evidence strength" in org_fresh
     assert "### Verification & conflict radar" in org_fresh and "[R9]" in org_fresh and "taints [B40]" in org_fresh
     assert "Verify [B40] (low 0.48, tainted by [R9])" in org_fresh
