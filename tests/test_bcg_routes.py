@@ -566,9 +566,10 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     nodes = {
         1: {"id": 1, "role": "user", "belief": "Analyze land finance 1998-2021.", "confidence": 0.95, "source": {"turn_id": 1}},
         10: {"id": 10, "role": "tool", "task_role": "evidence", "belief": "Step 3 uncompacted stat: 507B.", "confidence": 0.60, "source": {"turn_id": 6}},
-        # Step 4 nodes: Thought (plan + conclusion), 3 tool calls (web_fetch, read_source, blocked fetch), paired findings
-        20: {"id": 20, "role": "assistant", "task_role": "plan", "belief": "Plan to verify 2021 budget denominator.", "confidence": 0.55, "source": {"turn_id": 8}},
+        # Step 4 nodes: Thought (plan dropped; task + conclusion kept), 3 tool calls, paired findings + failed stub
+        20: {"id": 20, "role": "assistant", "task_role": "plan", "belief": "Plan to search more pages.", "confidence": 0.55, "source": {"turn_id": 8}},
         21: {"id": 21, "role": "assistant", "task_role": "conclusion", "belief": "Provisional share is 43%.", "confidence": 0.42, "source": {"turn_id": 8}},
+        29: {"id": 29, "role": "assistant", "task_role": "task", "belief": "Establish official 2021 budget denominator.", "confidence": 0.65, "source": {"turn_id": 8}},
         22: {
             "id": 22, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
             "tool_call_id": "tc_fetch", "tool_arguments": {"url": "https://mof.gov.cn/2021.html"},
@@ -600,6 +601,12 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
             "belief": "Land share rose to 43.5% in 2008. [S1 https://lincolninst.edu/paper]",
             "confidence": 0.78, "source": {"turn_id": 9},
         },
+        30: {
+            "id": 30, "role": "tool", "task_role": "evidence", "tool_name": "read_source",
+            "source_cache": {"source_id": "S1", "url": "https://lincolninst.edu/paper"},
+            "belief": "Owner-occupied housing was excluded from tax base. [S1 https://lincolninst.edu/paper]",
+            "confidence": 0.78, "source": {"turn_id": 9},
+        },
         27: {
             "id": 27, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_blocked",
             "belief": "[BLOCKED] Source is unavailable for this task.",
@@ -611,31 +618,40 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
             "belief": "Search snippet mentions local debt pressures.",
             "confidence": 0.58, "source": {"turn_id": 9},
         },
+        31: {
+            "id": 31, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
+            "extraction_method": "rule_tool_result",
+            "belief": "The web_fetch tool returned: Fetch unavailable (HTTP 403).",
+            "confidence": 0.25, "source": {"turn_id": 9},
+        },
     }
-    long_note = "A" * 150
+    long_note = "A" * 120
     rels = [
         # Mechanical depends_on -> rule_tool_call (must be used for pairing B26->B23, then stripped from text)
         {"id": 1, "from_id": 25, "to_id": 22, "type": "depends_on", "note": "The tool result was produced by the preceding tool call."},
         {"id": 2, "from_id": 26, "to_id": 23, "type": "depends_on", "note": "The tool result was produced by the preceding tool call."},
+        {"id": 7, "from_id": 30, "to_id": 23, "type": "depends_on", "note": "The tool result was produced by the preceding tool call."},
         # Mechanical [same_source:S1] (must be stripped)
         {"id": 3, "from_id": 26, "to_id": 25, "type": "supplements", "note": "[same_source:S1] Co-extracted from S1."},
-        # Semantic edge to initial user request -> tagged (user request)
-        {"id": 4, "from_id": 20, "to_id": 1, "type": "depends_on", "note": "Targets requested 1998-2021 series."},
-        # Semantic edge to uncompacted Step 3 -> tagged (Step 3) + clipped note
-        {"id": 5, "from_id": 25, "to_id": 10, "type": "supplements", "note": long_note},
-        # Semantic same-step contradiction -> sorted before supplements, NO (Step 4) suffix
+        # Semantic depends_on to initial user request -> tagged (user request) with note clipped at 90 chars
+        {"id": 4, "from_id": 29, "to_id": 1, "type": "depends_on", "note": long_note},
+        # Semantic supplements to uncompacted Step 3 -> tagged (Step 3), verbose note omitted!
+        {"id": 5, "from_id": 25, "to_id": 10, "type": "supplements", "note": "Verbose supplement prose that should be omitted."},
+        # Semantic same-step contradiction -> sorted before supplements, NO (Step 4) suffix, note kept!
         {"id": 6, "from_id": 25, "to_id": 21, "type": "contradicts", "note": "Official MOF figure revises provisional estimate."},
     ]
-    node_steps = {10: 3, 20: 4, 21: 4, 22: 4, 23: 4, 24: 4, 25: 4, 26: 4, 27: 4, 28: 4}
-    step4_ids = [20, 21, 22, 23, 24, 25, 26, 27, 28]
+    node_steps = {10: 3, 20: 4, 21: 4, 22: 4, 23: 4, 24: 4, 25: 4, 26: 4, 27: 4, 28: 4, 29: 4, 30: 4, 31: 4}
+    step4_ids = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
 
     block, kept_nids, kept_rids = _render_immutable_step_delta(4, step4_ids, nodes, rels, node_steps=node_steps)
 
-    # Hierarchical v1 structure + all Thought roles + compact actions + BLOCKED folding
+    # Hierarchical v1 structure + substantive Thought only (plan dropped) + compact actions + BLOCKED folding
     assert block.startswith("<belief_graph>\nStep 4\n")
     assert "  Thought:\n" in block
-    assert "[B20] Plan to verify 2021 budget denominator." in block
+    assert "[B20]" not in block  # procedural plan dropped
+    assert "[B31]" not in block  # HTTP 403 failed stub dropped
     assert "[B21] Provisional share is 43%." in block
+    assert "[B29] Establish official 2021 budget denominator." in block
     assert '  - [B22] web_fetch "https://mof.gov.cn/2021.html"' in block
     assert "  - [B23] read_source S1 L10-45" in block
     assert '  - [B24] web_fetch "https://paywall.example/doc" → BLOCKED' in block
@@ -646,17 +662,19 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     # Zero mutable confidence labels
     assert "confidence" not in block.lower()
 
-    # Mechanical edges stripped; semantic edges kept with contradictions first & cross-step target tags
+    # Mechanical edges stripped; semantic edges kept with contradictions first, depends_on note clipped <=90, supplements note omitted
     assert kept_rids == [4, 5, 6]
     assert "preceding tool call" not in block
     assert "[same_source:S1]" not in block
-    assert "[B20] depends_on [B1] (user request): Targets requested 1998-2021 series." in block
-    assert "[B25] contradicts [B21]: Official MOF figure revises provisional estimate.; [B25] supplements [B10] (Step 3):" in block
-    assert "A" * 125 not in block and "..." in block  # >120 char note clipped
+    assert "[B29] depends_on [B1] (user request):" in block
+    assert "A" * 95 not in block and "..." in block  # >90 char depends_on note clipped
+    assert "[B25] contradicts [B21]: Official MOF figure revises provisional estimate.; [B25] supplements [B10] (Step 3))" in block
+    assert "Verbose supplement prose" not in block
 
-    # Source cache defensive fallback without duplicating S1 or appending un-fetched web_search source_url
-    assert "[S2 https://mof.gov.cn/2021.html]" in block
-    assert block.count("[S1 https://lincolninst.edu/paper]") == 1
+    # Step-level URL dedup: B25's S2 URL is already in web_fetch B22 -> [S2]; B26 keeps full [S1 url], B30 shortens to [S1]
+    assert "[S2]" in block and "[S2 https://mof.gov.cn/2021.html]" not in block
+    assert block.count("https://lincolninst.edu/paper") == 1
+    assert "Owner-occupied housing was excluded from tax base. [S1]" in block
     assert "rand.org/search-snippet-only" not in block
 
     # Mutating confidence later yields byte-identical output (KV-cache safe)

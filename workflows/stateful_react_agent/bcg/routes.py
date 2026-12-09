@@ -47,6 +47,11 @@ COMPACTION_ROUTES = (
 )
 
 _URL_RE = re.compile(r"https?://[^\s\])>\"']+")
+_FAILED_TOOL_STUB_RE = re.compile(
+    r"\[tool call skipped\]|no results found|returned no results|search budget exhausted|"
+    r"fetch unavailable|checking your browser before accessing|\bHTTP\s+(?:40[134]|429|5\d\d)\b",
+    re.I,
+)
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", re.I)
 _STOP = frozenset({
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -176,7 +181,19 @@ def _render_immutable_step_delta(
     tags (``Step K`` or ``user request``) so references into uncompacted
     neighboring steps remain clear without ever invalidating prefix cache.
     """
-    sorted_nids = sorted({nid for nid in step_node_ids if nid in nodes})
+    sorted_nids: list[int] = []
+    for nid in sorted({nid for nid in step_node_ids if nid in nodes}):
+        n = nodes[nid]
+        # Drop purely procedural Thought chatter (plan/progress) and non-blocked failed/empty
+        # tool stubs (HTTP 403 / No results / cap-skipped) to keep step density high while
+        # preserving substantive Thought nodes, compact actions (incl. → BLOCKED), and Findings.
+        if n.get("role") == "assistant" and not _v1_action(n) and n.get("task_role") in {"plan", "progress"}:
+            continue
+        if n.get("role") == "tool" and not _v1_blocked_result(n):
+            raw_b = str(n.get("belief") or n.get("decision") or "")
+            if _FAILED_TOOL_STUB_RE.search(raw_b):
+                continue
+        sorted_nids.append(nid)
     visible_nids = [nid for nid in sorted_nids if not _v1_blocked_result(nodes[nid])]
     if not visible_nids:
         return "", [], []
@@ -191,8 +208,10 @@ def _render_immutable_step_delta(
         include_confidence=False,
         compact_actions=True,
         drop_mechanical_edges=True,
-        max_edge_note_chars=120,
+        max_edge_note_chars=90,
+        note_edge_types=("contradicts", "depends_on"),
         append_missing_source_cache=True,
+        dedup_step_urls=True,
         edge_target_labels=target_labels,
     )
     return block_text, visible_nids, sorted(set(kept_rids))

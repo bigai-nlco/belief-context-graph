@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Collection
 from html import escape
 from typing import Any
 
@@ -191,6 +192,7 @@ def styled_node_line(node: dict[str, Any], style: str = "v0") -> str:
 
 
 _MECHANICAL_SAME_SOURCE_RE = re.compile(r"^\[(?:same_source|reuses_source|reuses_url)[:\]]", re.I)
+_SC_URL_TAG_RE = re.compile(r"\[(S\d{1,3})\s+(https?://[^\]]+)\]")
 
 
 def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str | None:
@@ -232,7 +234,10 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
                 snippet = snippet[:97].rstrip() + "..."
             return f'{tool} "{escape(snippet, quote=False)}"'
     if isinstance(query, str) and query.strip():
-        return f'{tool} "{escape(query.strip(), quote=False)}"'
+        q_str = " ".join(query.split()).strip()
+        if len(q_str) > 120:
+            q_str = q_str[:117].rstrip() + "..."
+        return f'{tool} "{escape(q_str, quote=False)}"'
     return None
 
 
@@ -244,8 +249,10 @@ def v1_node_line(
     include_confidence: bool = True,
     compact_actions: bool = False,
     max_edge_note_chars: int | None = None,
+    note_edge_types: Collection[str] | None = None,
     append_missing_source_cache: bool = False,
     edge_target_labels: dict[int, str] | None = None,
+    seen_source_urls: set[str] | None = None,
 ) -> str:
     """A v1 node with optional confidence and outgoing relations in its header.
 
@@ -272,14 +279,30 @@ def v1_node_line(
             else:
                 body = escape(content, quote=False)
     else:
-        body = escape(content, quote=False)
+        raw_body = content
+        if seen_source_urls is not None:
+            def _dedup_sc(match: re.Match[str]) -> str:
+                sid_m, url_m = match.group(1), match.group(2).strip()
+                if url_m in seen_source_urls:
+                    return f"[{sid_m}]"
+                seen_source_urls.add(url_m)
+                return match.group(0)
+            raw_body = _SC_URL_TAG_RE.sub(_dedup_sc, raw_body)
+        body = escape(raw_body, quote=False)
         if append_missing_source_cache:
             sc = node.get("source_cache")
             if isinstance(sc, dict):
                 sid = str(sc.get("source_id") or "").strip()
                 if sid and f"[{sid}" not in body and f"({sid}" not in body:
                     url = str(sc.get("url") or "").strip()
-                    sid_tag = f"{sid} {url}".strip()
+                    if seen_source_urls is not None and url:
+                        if url in seen_source_urls:
+                            sid_tag = sid
+                        else:
+                            seen_source_urls.add(url)
+                            sid_tag = f"{sid} {url}"
+                    else:
+                        sid_tag = f"{sid} {url}".strip()
                     body = f"{body} [{escape(sid_tag, quote=False)}]"
     label = confidence_label(node) if include_confidence else None
     metadata = ([label] if label else [])
@@ -287,7 +310,8 @@ def v1_node_line(
         target_label = edge_target_labels.get(edge["to_id"]) if edge_target_labels else None
         target_suffix = f" ({escape(target_label, quote=False)})" if target_label else ""
         relation = f'[B{edge["from_id"]}] {edge["type"]} [B{edge["to_id"]}]{target_suffix}'
-        raw_note = edge.get("note")
+        include_note = note_edge_types is None or edge.get("type") in note_edge_types
+        raw_note = edge.get("note") if include_note else None
         if isinstance(raw_note, str) and raw_note:
             note_txt = " ".join(raw_note.split()).strip() if max_edge_note_chars is not None else raw_note
             if max_edge_note_chars is not None and len(note_txt) > max_edge_note_chars:
@@ -336,7 +360,9 @@ def render_v1_block(
     compact_actions: bool = False,
     drop_mechanical_edges: bool = False,
     max_edge_note_chars: int | None = None,
+    note_edge_types: Collection[str] | None = None,
     append_missing_source_cache: bool = False,
+    dedup_step_urls: bool = False,
     edge_target_labels: dict[int, str] | None = None,
 ) -> tuple[str, list[int]]:
     """Chronological step -> assistant thought -> calls -> paired tool findings.
@@ -445,7 +471,7 @@ def render_v1_block(
         if match is not None:
             blocked_actions.add(match)
 
-    def _fmt_node(nid: int, *, action: bool = False) -> str:
+    def _fmt_node(nid: int, *, action: bool = False, seen_urls: set[str] | None = None) -> str:
         return v1_node_line(
             nodes[nid],
             outgoing[nid],
@@ -453,8 +479,10 @@ def render_v1_block(
             include_confidence=include_confidence,
             compact_actions=compact_actions,
             max_edge_note_chars=max_edge_note_chars,
+            note_edge_types=note_edge_types,
             append_missing_source_cache=append_missing_source_cache,
             edge_target_labels=edge_target_labels,
+            seen_source_urls=seen_urls,
         )
 
     lines = ["<belief_graph>"]
@@ -462,18 +490,25 @@ def render_v1_block(
         members = [i for i in visible if step_for(i) == index]
         if not members:
             continue
+        step_seen_urls: set[str] | None = set() if dedup_step_urls else None
+        if step_seen_urls is not None:
+            for aid in action_ids:
+                if aid in members:
+                    args = nodes[aid].get("tool_arguments")
+                    if isinstance(args, dict) and isinstance(args.get("url"), str) and args["url"].strip():
+                        step_seen_urls.add(args["url"].strip())
         lines.append(f"Step {absolute_step}" if absolute_step is not None else f"Step t-{len(assistant_turns) - index}")
         if any(i in members for i in context_ids):
             lines.append("  Context:")
             for i in context_ids:
                 if i in members:
-                    lines.append("    " + _fmt_node(i).replace("\n", "\n    "))
+                    lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
         has_thoughts = any(i in members for i in thought_ids)
         if has_thoughts or not compact_actions:
             lines.append("  Thought:")
             for i in thought_ids:
                 if i in members:
-                    lines.append("    " + _fmt_node(i).replace("\n", "\n    "))
+                    lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
         for i in action_ids:
             if i not in members:
                 continue
@@ -485,12 +520,12 @@ def render_v1_block(
             if paired[i]:
                 lines.append("    Findings:")
                 for rid in paired[i]:
-                    lines.append("      " + _fmt_node(rid).replace("\n", "\n      "))
+                    lines.append("      " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n      "))
         if any(rid in members for rid in orphan_results):
             lines.append("  Findings:")
             for rid in orphan_results:
                 if rid in members:
-                    lines.append("    " + _fmt_node(rid).replace("\n", "\n    "))
+                    lines.append("    " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n    "))
         lines.append("")
     lines.append("</belief_graph>")
     return "\n".join(lines), [e["id"] for e in selected_edges]
