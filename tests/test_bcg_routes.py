@@ -687,3 +687,60 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     legacy_block, legacy_rids = render_v1_block(nodes, step4_ids, rels, allow_external_edges=True, absolute_step=4)
     assert "high confidence" in legacy_block or "medium confidence" in legacy_block
     assert 1 in legacy_rids and 3 in legacy_rids
+
+
+def test_flat_step_block_style_renders_compact_factual_deltas():
+    from workflows.stateful_react_agent.bcg.routes import _render_immutable_step_delta
+
+    nodes = {
+        1: {"id": 1, "role": "assistant", "task_role": "conclusion", "belief": "Initial estimate was 43%.", "confidence": 0.6},
+        2: {"id": 2, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
+            "tool_arguments": {"url": "https://mof.gov.cn/2021.html"}, "belief": 'The assistant is using web_fetch to fetch "https://mof.gov.cn/2021.html".'},
+        3: {"id": 3, "role": "tool", "task_role": "evidence",
+            "belief": "2021 land transfer revenue was 8.7051 trillion yuan.",
+            "source_cache": {"source_id": "S2", "url": "https://mof.gov.cn/2021.html"},
+            "confidence": 0.91},
+        4: {"id": 4, "role": "tool", "task_role": "evidence",
+            "belief": "The web_fetch tool returned [BLOCKED] source is unavailable.",
+            "confidence": 0.15},
+    }
+    rels = [
+        {"id": 1, "from_id": 3, "to_id": 2, "type": "depends_on"},
+        {"id": 2, "from_id": 3, "to_id": 1, "type": "contradicts", "reason": "Official MOF data revises estimate"},
+    ]
+
+    block, kept_nids, kept_rids = _render_immutable_step_delta(
+        2, [1, 2, 3, 4], nodes, rels, step_block_style="flat",
+    )
+    assert block.startswith("<belief_graph>\nStep 2\n")
+    assert "- [B1] (conclusion) Initial estimate was 43%." in block
+    assert "- [B3] (evidence) 2021 land transfer revenue was 8.7051 trillion yuan. [S2 https://mof.gov.cn/2021.html] (contradicts [B1]: Official MOF data revises estimate)" in block
+    assert "[B2]" not in block  # rule_tool_call omitted
+    assert "[B4]" not in block  # blocked stub omitted
+    assert "confidence" not in block.lower()
+    assert kept_nids == [1, 3]
+    assert kept_rids == [2]
+
+    # Action-only step emits single-line summary marker
+    action_only_block, a_nids, a_rids = _render_immutable_step_delta(
+        3, [2, 4], nodes, rels, step_block_style="flat",
+    )
+    assert action_only_block == "<belief_graph>\nStep 3: (web_fetch×1; no new verified facts)\n</belief_graph>"
+    assert a_nids == [] and a_rids == []
+
+    # Confidence mutation keeps flat block byte-identical
+    nodes[3]["confidence"] = 0.42
+    block_after, _, _ = _render_immutable_step_delta(2, [1, 2, 3, 4], nodes, rels, step_block_style="flat")
+    assert block_after == block
+
+    # BCGSettings parses and validates step_block_style cleanly
+    cfg = BCGSettings.from_react_agent({
+        "context_mode": "bcg_compaction",
+        "bcg": {"compaction_route": "semantic_targeted", "step_block_style": "flat"},
+    })
+    assert cfg.step_block_style == "flat"
+    with pytest.raises(ValueError, match="BCG_STEP_BLOCK_STYLE"):
+        BCGSettings.from_react_agent({
+            "context_mode": "bcg_compaction",
+            "bcg": {"compaction_route": "semantic_targeted", "step_block_style": "bogus"},
+        })

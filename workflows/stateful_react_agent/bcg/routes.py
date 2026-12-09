@@ -47,6 +47,7 @@ COMPACTION_ROUTES = (
     "subgraph_retrieval",
     "delta_stream",
 )
+STEP_BLOCK_STYLES = ("v1", "flat")
 
 _URL_RE = re.compile(r"https?://[^\s\])>\"']+")
 _FAILED_TOOL_STUB_RE = re.compile(
@@ -151,6 +152,73 @@ def _external_target_labels(
     return labels
 
 
+def _is_substantive_fact(node: dict[str, Any]) -> bool:
+    """True for factual evidence/conclusions/tasks worth carrying in compact flat graph blocks."""
+    if _v1_action(node) or _v1_blocked_result(node):
+        return False
+    if node.get("extraction_method") == "rule_tool_call":
+        return False
+    role = node.get("task_role")
+    if role in {"conclusion", "decision"}:
+        return True
+    if role == "evidence":
+        return is_eligible_finding_node(node)
+    return role in {"task", "progress"}
+
+
+def _render_immutable_step_delta_flat(
+    step_num: int,
+    step_node_ids: list[int],
+    nodes: dict[int, dict[str, Any]],
+    relations: list[dict[str, Any]],
+) -> tuple[str, list[int], list[int]]:
+    """Render one compact flat v2 factual-delta block for a compacted step (KV-cache safe)."""
+    facts = [nid for nid in sorted({nid for nid in step_node_ids if nid in nodes}) if _is_substantive_fact(nodes[nid])]
+    if not facts:
+        actions = [
+            nodes[nid]
+            for nid in sorted({nid for nid in step_node_ids if nid in nodes})
+            if nodes[nid].get("extraction_method") == "rule_tool_call"
+        ]
+        if not actions:
+            return "", [], []
+        tool_counts = Counter(str(a.get("tool_name") or "tool") for a in actions)
+        summary = ", ".join(f"{k}×{v}" for k, v in sorted(tool_counts.items()))
+        return f"<belief_graph>\nStep {step_num}: ({summary}; no new verified facts)\n</belief_graph>", [], []
+
+    fact_set = set(facts)
+    by_from: dict[int, list[dict[str, Any]]] = {}
+    used_rids: list[int] = []
+    for e in relations:
+        if e["from_id"] in fact_set and e["type"] in {"contradicts", "depends_on", "supplements"}:
+            if e["to_id"] not in nodes or nodes[e["to_id"]].get("extraction_method") == "rule_tool_call":
+                continue
+            by_from.setdefault(e["from_id"], []).append(e)
+            used_rids.append(e["id"])
+
+    lines = ["<belief_graph>", f"Step {step_num}"]
+    for nid in facts:
+        n = nodes[nid]
+        tag = str(n.get("task_role") or "fact")
+        txt = _clean_text(n)
+        sc = n.get("source_cache")
+        if isinstance(sc, dict):
+            sid = str(sc.get("source_id") or "").strip()
+            if sid and f"[{sid}" not in txt and f"({sid}" not in txt:
+                url = str(sc.get("url") or "").strip()
+                sid_tag = f"{sid} {url}".strip()
+                txt = f"{txt} [{escape(sid_tag, quote=False)}]"
+        rel_notes = []
+        for e in by_from.get(nid, ())[:2]:
+            reason = str(e.get("reason") or "").strip()
+            suffix = f": {escape(reason[:90], quote=False)}" if reason else ""
+            rel_notes.append(f"{e['type']} [B{e['to_id']}]{suffix}")
+        rel_str = f" ({'; '.join(rel_notes)})" if rel_notes else ""
+        lines.append(f"- [B{nid}] ({tag}) {txt}{rel_str}")
+    lines.append("</belief_graph>")
+    return "\n".join(lines), facts, sorted(set(used_rids))
+
+
 def _render_immutable_step_delta(
     step_num: int,
     step_node_ids: list[int],
@@ -158,17 +226,11 @@ def _render_immutable_step_delta(
     relations: list[dict[str, Any]],
     *,
     node_steps: dict[int, int] | None = None,
+    step_block_style: str = "v1",
 ) -> tuple[str, list[int], list[int]]:
-    """Render one immutable v1-hierarchy block for a compacted step (KV-cache safe).
-
-    Reuses the upstream ``v1`` layout (``Step N`` -> ``Thought:`` -> compact
-    ``- [Bid] <action> [→ BLOCKED]`` -> paired ``Findings:`` with inline
-    semantic outgoing relations) while omitting mutable confidence labels and
-    purely mechanical edges (``depends_on -> rule_tool_call`` and
-    ``[same_source:Sx]``). Cross-step relation targets carry immutable location
-    tags (``Step K`` or ``user request``) so references into uncompacted
-    neighboring steps remain clear without ever invalidating prefix cache.
-    """
+    """Render one immutable block for a compacted step (``v1`` hierarchy or ``flat`` v2 delta)."""
+    if step_block_style == "flat":
+        return _render_immutable_step_delta_flat(step_num, step_node_ids, nodes, relations)
     sorted_nids: list[int] = []
     for nid in sorted({nid for nid in step_node_ids if nid in nodes}):
         n = nodes[nid]
@@ -261,6 +323,7 @@ def _project_compacted_step_blocks(
     frozen_blocks: dict[int, dict[str, Any]],
     node_steps: dict[int, int],
     omit_through: int,
+    step_block_style: str = "v1",
 ) -> tuple[list[dict[str, Any]], dict[int, Message], list[int], list[int]]:
     """Render and cache immutable step blocks for a sequence of compacted steps."""
     compacted: list[dict[str, Any]] = []
@@ -277,7 +340,12 @@ def _project_compacted_step_blocks(
             step_nids_set = set(step_nids)
             step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
             block_text, kept_nids, kept_rids = _render_immutable_step_delta(
-                step_num, step_nids, nodes, step_rels, node_steps=node_steps,
+                step_num,
+                step_nids,
+                nodes,
+                step_rels,
+                node_steps=node_steps,
+                step_block_style=step_block_style,
             )
             cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
             frozen_blocks[step_num] = cached
@@ -312,6 +380,7 @@ def project_delta_stream(
     cached_task_msg: dict[str, Any] | None = None,
     task_state_budget: int | None,
     omit_through: int = 0,
+    step_block_style: str = "v1",
 ) -> tuple[list[Message], dict[str, Any]]:
     """Route C: append-only immutable step fact deltas + periodic <task_state> checkpoints."""
     if plan.evicted_steps == 0:
@@ -353,6 +422,7 @@ def project_delta_stream(
         frozen_blocks=frozen_blocks,
         node_steps=node_steps,
         omit_through=omit_through,
+        step_block_style=step_block_style,
     )
 
     cache_key = (plan.evicted_steps, omit_through)
@@ -455,6 +525,7 @@ def project_watermark(
     cached_task_msg: dict[str, Any],
     task_state_budget: int | None,
     omit_through: int = 0,
+    step_block_style: str = "v1",
 ) -> tuple[list[Message], dict[str, Any]]:
     """Route W: keep raw turns until high watermark, then batch-archive immutable fact blocks.
 
@@ -486,6 +557,7 @@ def project_watermark(
         cached_task_msg=cached_task_msg,
         task_state_budget=task_state_budget,
         omit_through=omit_through,
+        step_block_style=step_block_style,
     )
     details["compaction_route"] = "watermark"
     return result, details
@@ -615,6 +687,7 @@ def project_semantic_targeted(
     task_state_budget: int | None,
     omit_through: int = 0,
     decision_meta: dict[str, Any] | None = None,
+    step_block_style: str = "v1",
 ) -> tuple[list[Message], dict[str, Any]]:
     """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with immutable blocks.
 
@@ -668,6 +741,7 @@ def project_semantic_targeted(
         frozen_blocks=frozen_blocks,
         node_steps=owners,
         omit_through=omit_through,
+        step_block_style=step_block_style,
     )
 
     # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>

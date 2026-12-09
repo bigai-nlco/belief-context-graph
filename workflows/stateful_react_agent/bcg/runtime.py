@@ -197,6 +197,7 @@ class BCGSettings:
     compaction_task_state_filter: bool = False
     compaction_task_state_hops: int = 2
     compaction_route: str = "legacy"
+    step_block_style: str = "v1"
     input_limit_tokens: int = 0
     workspace_interval: int = 4
     ingest_chunk_turns: int = 0
@@ -283,6 +284,9 @@ class BCGSettings:
             compaction_route=str(
                 cfg.get("compaction_route", os.environ.get("BCG_COMPACTION_ROUTE", "legacy"))
             ).strip().lower(),
+            step_block_style=str(
+                cfg.get("step_block_style", os.environ.get("BCG_STEP_BLOCK_STYLE", cls.step_block_style))
+            ).strip().lower(),
             input_limit_tokens=int(cfg.get("input_limit_tokens") or agent.get("max_input_tokens") or 0),
             workspace_interval=max(1, int(cfg.get("workspace_interval", os.environ.get("BCG_WORKSPACE_INTERVAL", 4)))),
             ingest_chunk_turns=max(0, int(cfg.get("ingest_chunk_turns", os.environ.get("BCG_INGEST_CHUNK_TURNS", 0)))),
@@ -315,10 +319,12 @@ class BCGSettings:
             raise ValueError("task_state_enabled must be boolean; task_state_chars must be unset or >= 256")
         if value.graph_recent_turns < 1:
             raise ValueError("BCG_GRAPH_RECENT_TURNS must be positive")
-        from .routes import COMPACTION_ROUTES
+        from .routes import COMPACTION_ROUTES, STEP_BLOCK_STYLES
 
         if value.compaction_route not in COMPACTION_ROUTES:
             raise ValueError(f"BCG_COMPACTION_ROUTE must be one of {', '.join(COMPACTION_ROUTES)}")
+        if value.step_block_style not in STEP_BLOCK_STYLES:
+            raise ValueError(f"BCG_STEP_BLOCK_STYLE must be one of {', '.join(STEP_BLOCK_STYLES)}")
         if value.retrieval not in {"focused", "confidence_pcst", "query_pcst", "all", "recent_steps", "compaction"}:
             raise ValueError("BCG_RETRIEVAL must be focused, confidence_pcst, query_pcst, all, recent_steps or compaction")
         if value.retrieval in {"recent_steps", "compaction"} and not value.task_state_enabled:
@@ -451,13 +457,22 @@ def _build_compaction_context_guide(
                 f"Completed interactions older than the last {settings.recent_turns} are archived as "
                 "immutable <belief_graph> step blocks; recent interactions remain verbatim."
             )
+        block_desc = (
+            "Each <belief_graph> block uses a chronological Step N heading with compact factual "
+            "deltas carrying [Sx url] provenance and inline semantic relations (depends_on, "
+            "supplements, contradicts)."
+            if settings.step_block_style == "flat"
+            else (
+                "Each <belief_graph> block uses chronological Step N headings with Thought: nodes, "
+                "compact tool actions (→ BLOCKED marks unsuccessful calls), paired Findings: "
+                "carrying [Sx url] provenance, and inline semantic relations ([Bfrom] "
+                "depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
+                "with (Step K) or (user request))."
+            )
+        )
         return (
             "<context_blocks_guide>\n"
-            f"All user inputs remain verbatim. {mode_desc} Each <belief_graph> block uses chronological "
-            "Step N headings with Thought: nodes, compact tool actions (→ BLOCKED marks unsuccessful "
-            "calls), paired Findings: carrying [Sx url] provenance, and inline semantic relations "
-            "([Bfrom] depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
-            "with (Step K) or (user request)).\n"
+            f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
             "The trailing <task_state> developer message provides live propagated confidence tiers, "
             "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
             "backbone, cached sources (/sources/Sx.txt), and deduplicated failed attempts.\n"
@@ -939,6 +954,7 @@ class BCGMemory:
                 cached_task_msg=self._cached_watermark_ts,
                 task_state_budget=self.settings.task_state_budget,
                 omit_through=floor,
+                step_block_style=self.settings.step_block_style,
             )
             return _with_system_memory(projected, self.context_guide), details
         if route == "semantic_targeted":
@@ -951,6 +967,7 @@ class BCGMemory:
                 task_state_budget=self.settings.task_state_budget,
                 omit_through=floor,
                 decision_meta=self._targeted_decision_meta,
+                step_block_style=self.settings.step_block_style,
             )
             return _with_system_memory(projected, self.context_guide), details
         if route == "watermark":
@@ -962,6 +979,7 @@ class BCGMemory:
                 cached_task_msg=self._cached_watermark_ts,
                 task_state_budget=self.settings.task_state_budget,
                 omit_through=floor,
+                step_block_style=self.settings.step_block_style,
             )
             return _with_system_memory(projected, self.context_guide), details
         if route == "graph_workspace":
