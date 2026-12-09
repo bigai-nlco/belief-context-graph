@@ -190,9 +190,64 @@ def styled_node_line(node: dict[str, Any], style: str = "v0") -> str:
     return finding_line(node, style)
 
 
-def v1_node_line(node: dict[str, Any], edges: list[dict[str, Any]], *,
-                 action: bool = False) -> str:
-    """A v1 node with its own confidence and outgoing relations in its header.
+_MECHANICAL_SAME_SOURCE_RE = re.compile(r"^\[(?:same_source|reuses_source|reuses_url)[:\]]", re.I)
+
+
+def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str | None:
+    """Format tool-call actions concisely from structured arguments when available."""
+    tool = escape(str(node.get("tool_name") or info["tool"] or "tool"), quote=False)
+    args = node.get("tool_arguments") if isinstance(node.get("tool_arguments"), dict) else {}
+    query = (
+        node.get("query")
+        or info["query"]
+        or args.get("q")
+        or args.get("query")
+        or args.get("search_query")
+    )
+    if isinstance(query, list):
+        query = ", ".join(str(x) for x in query[:5])
+    if tool == "web_fetch" and isinstance(args.get("url"), str) and args["url"].strip():
+        return f'web_fetch "{escape(args["url"].strip(), quote=False)}"'
+    if tool == "read_source" and isinstance(args.get("source_id"), str) and args["source_id"].strip():
+        sid = escape(args["source_id"].strip(), quote=False)
+        sl, el = args.get("start_line"), args.get("end_line")
+        if sl is not None and el is not None:
+            rng = f" L{sl}-{el}"
+        elif sl is not None:
+            rng = f" L{sl}+"
+        else:
+            rng = ""
+        return f"read_source {sid}{rng}"
+    if tool == "find_in_source" and isinstance(args.get("source_id"), str) and args["source_id"].strip():
+        sid = escape(args["source_id"].strip(), quote=False)
+        q_str = " ".join(str(query or "").split()).strip()
+        if len(q_str) > 100:
+            q_str = q_str[:97].rstrip() + "..."
+        return f'find_in_source {sid} "{escape(q_str, quote=False)}"' if q_str else f"find_in_source {sid}"
+    if tool in {"run_python_code", "bash"}:
+        code = str(args.get("code") or args.get("command") or "").strip()
+        if code:
+            snippet = " ".join(code.splitlines()[:2]).strip()
+            if len(snippet) > 100:
+                snippet = snippet[:97].rstrip() + "..."
+            return f'{tool} "{escape(snippet, quote=False)}"'
+    if isinstance(query, str) and query.strip():
+        return f'{tool} "{escape(query.strip(), quote=False)}"'
+    return None
+
+
+def v1_node_line(
+    node: dict[str, Any],
+    edges: list[dict[str, Any]],
+    *,
+    action: bool = False,
+    include_confidence: bool = True,
+    compact_actions: bool = False,
+    max_edge_note_chars: int | None = None,
+    append_missing_source_cache: bool = False,
+    edge_target_labels: dict[int, str] | None = None,
+) -> str:
+    """A v1 node with optional confidence and outgoing relations in its header.
 
     Multiline result content stays *within one node*. Metadata appears before
     the result body so a confidence tier cannot look attached to its last hit.
@@ -202,24 +257,43 @@ def v1_node_line(node: dict[str, Any], edges: list[dict[str, Any]], *,
         raise GraphError("selected_node_has_no_text")
     info = classify_node(node)
     if action:
-        # Prefer code-owned arguments, not brittle natural-language parsing.
-        tool = escape(str(node.get("tool_name") or info["tool"] or "tool"), quote=False)
-        query = node.get("query") or info["query"]
-        if not query and isinstance(node.get("tool_arguments"), dict):
-            args = node["tool_arguments"]
-            query = args.get("query") or args.get("search_query")
-        if isinstance(query, str) and query:
-            body = f'{tool} "{escape(query, quote=False)}"'
+        compact_body = _compact_v1_action_body(node, info) if compact_actions else None
+        if compact_body:
+            body = compact_body
         else:
-            body = escape(content, quote=False)
+            # Prefer code-owned arguments, not brittle natural-language parsing.
+            tool = escape(str(node.get("tool_name") or info["tool"] or "tool"), quote=False)
+            query = node.get("query") or info["query"]
+            if not query and isinstance(node.get("tool_arguments"), dict):
+                args = node["tool_arguments"]
+                query = args.get("query") or args.get("search_query")
+            if isinstance(query, str) and query:
+                body = f'{tool} "{escape(query, quote=False)}"'
+            else:
+                body = escape(content, quote=False)
     else:
         body = escape(content, quote=False)
-    label = confidence_label(node)
+        if append_missing_source_cache:
+            sc = node.get("source_cache")
+            if isinstance(sc, dict):
+                sid = str(sc.get("source_id") or "").strip()
+                if sid and f"[{sid}" not in body and f"({sid}" not in body:
+                    url = str(sc.get("url") or "").strip()
+                    sid_tag = f"{sid} {url}".strip()
+                    body = f"{body} [{escape(sid_tag, quote=False)}]"
+    label = confidence_label(node) if include_confidence else None
     metadata = ([label] if label else [])
     for edge in edges:
-        relation = f'[B{edge["from_id"]}] {edge["type"]} [B{edge["to_id"]}]'
-        if isinstance(edge.get("note"), str) and edge["note"]:
-            relation += ": " + escape(edge["note"], quote=False)
+        target_label = edge_target_labels.get(edge["to_id"]) if edge_target_labels else None
+        target_suffix = f" ({escape(target_label, quote=False)})" if target_label else ""
+        relation = f'[B{edge["from_id"]}] {edge["type"]} [B{edge["to_id"]}]{target_suffix}'
+        raw_note = edge.get("note")
+        if isinstance(raw_note, str) and raw_note:
+            note_txt = " ".join(raw_note.split()).strip() if max_edge_note_chars is not None else raw_note
+            if max_edge_note_chars is not None and len(note_txt) > max_edge_note_chars:
+                note_txt = note_txt[: max(20, max_edge_note_chars - 3)].rstrip() + "..."
+            if note_txt:
+                relation += ": " + escape(note_txt, quote=False)
         metadata.append(relation)
     suffix = f' ({"; ".join(metadata)})' if metadata else ""
     # Metadata on the opening line, not on the last search result line.
@@ -251,9 +325,20 @@ def _v1_turn(node: dict[str, Any]) -> int | None:
     return turn if type(turn) is int else None
 
 
-def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
-                    edges: list[dict[str, Any]], *, allow_external_edges: bool = False,
-                    absolute_step: int | None = None) -> tuple[str, list[int]]:
+def render_v1_block(
+    nodes: dict[int, dict[str, Any]],
+    kept: list[int],
+    edges: list[dict[str, Any]],
+    *,
+    allow_external_edges: bool = False,
+    absolute_step: int | None = None,
+    include_confidence: bool = True,
+    compact_actions: bool = False,
+    drop_mechanical_edges: bool = False,
+    max_edge_note_chars: int | None = None,
+    append_missing_source_cache: bool = False,
+    edge_target_labels: dict[int, str] | None = None,
+) -> tuple[str, list[int]]:
     """Chronological step -> assistant thought -> calls -> paired tool findings.
 
     Match result to call by explicit tool_call_id first, then depends_on edge,
@@ -261,13 +346,36 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
     """
     visible = [i for i in kept if not _v1_blocked_result(nodes[i])]
     visible_set = set(visible)
-    selected_edges = [e for e in edges if e["from_id"] in visible_set and
-                      (allow_external_edges or e["to_id"] in visible_set)]
+    raw_selected_edges = [
+        e for e in edges
+        if e["from_id"] in visible_set and (allow_external_edges or e["to_id"] in visible_set)
+    ]
+    pairing_outgoing: dict[int, list[dict[str, Any]]] = {i: [] for i in visible}
+    for edge in raw_selected_edges:
+        pairing_outgoing[edge["from_id"]].append(edge)
+    for values in pairing_outgoing.values():
+        values.sort(key=lambda e: e["id"])
+
+    if drop_mechanical_edges:
+        selected_edges = [
+            e for e in raw_selected_edges
+            if not (
+                e.get("type") == "depends_on"
+                and (nodes.get(e["to_id"]) or {}).get("extraction_method") == "rule_tool_call"
+            )
+            and not _MECHANICAL_SAME_SOURCE_RE.match(str(e.get("note") or "").strip())
+        ]
+    else:
+        selected_edges = raw_selected_edges
+
     outgoing: dict[int, list[dict[str, Any]]] = {i: [] for i in visible}
     for edge in selected_edges:
         outgoing[edge["from_id"]].append(edge)
     for values in outgoing.values():
-        values.sort(key=lambda e: e["id"])
+        if drop_mechanical_edges:
+            values.sort(key=lambda e: (0 if e.get("type") == "contradicts" else 1, e["id"]))
+        else:
+            values.sort(key=lambda e: e["id"])
 
     action_ids = [i for i in visible if _v1_action(nodes[i])]
     result_ids = [i for i in visible if nodes[i].get("role") == "tool" and i not in action_ids]
@@ -309,7 +417,7 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
                       if result.get("tool_call_id") and
                       result.get("tool_call_id") == nodes[aid].get("tool_call_id")), None)
         if match is None:
-            match = next((e["to_id"] for e in outgoing[rid]
+            match = next((e["to_id"] for e in pairing_outgoing[rid]
                           if e["type"] == "depends_on" and e["to_id"] in candidates), None)
         if match is None and candidates:
             same_tool = [aid for aid in candidates if result.get("tool_name") and
@@ -337,6 +445,18 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
         if match is not None:
             blocked_actions.add(match)
 
+    def _fmt_node(nid: int, *, action: bool = False) -> str:
+        return v1_node_line(
+            nodes[nid],
+            outgoing[nid],
+            action=action,
+            include_confidence=include_confidence,
+            compact_actions=compact_actions,
+            max_edge_note_chars=max_edge_note_chars,
+            append_missing_source_cache=append_missing_source_cache,
+            edge_target_labels=edge_target_labels,
+        )
+
     lines = ["<belief_graph>"]
     for index in range(len(assistant_turns)):
         members = [i for i in visible if step_for(i) == index]
@@ -347,15 +467,17 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
             lines.append("  Context:")
             for i in context_ids:
                 if i in members:
-                    lines.append("    " + v1_node_line(nodes[i], outgoing[i]).replace("\n", "\n    "))
-        lines.append("  Thought:")
-        for i in thought_ids:
-            if i in members:
-                lines.append("    " + v1_node_line(nodes[i], outgoing[i]).replace("\n", "\n    "))
+                    lines.append("    " + _fmt_node(i).replace("\n", "\n    "))
+        has_thoughts = any(i in members for i in thought_ids)
+        if has_thoughts or not compact_actions:
+            lines.append("  Thought:")
+            for i in thought_ids:
+                if i in members:
+                    lines.append("    " + _fmt_node(i).replace("\n", "\n    "))
         for i in action_ids:
             if i not in members:
                 continue
-            line = v1_node_line(nodes[i], outgoing[i], action=True)
+            line = _fmt_node(i, action=True)
             if i in blocked_actions:
                 first, sep, rest = line.partition(" (")
                 line = first + " → BLOCKED" + (" (" + rest if sep else "")
@@ -363,12 +485,12 @@ def render_v1_block(nodes: dict[int, dict[str, Any]], kept: list[int],
             if paired[i]:
                 lines.append("    Findings:")
                 for rid in paired[i]:
-                    lines.append("      " + v1_node_line(nodes[rid], outgoing[rid]).replace("\n", "\n      "))
+                    lines.append("      " + _fmt_node(rid).replace("\n", "\n      "))
         if any(rid in members for rid in orphan_results):
             lines.append("  Findings:")
             for rid in orphan_results:
                 if rid in members:
-                    lines.append("    " + v1_node_line(nodes[rid], outgoing[rid]).replace("\n", "\n    "))
+                    lines.append("    " + _fmt_node(rid).replace("\n", "\n    "))
         lines.append("")
     lines.append("</belief_graph>")
     return "\n".join(lines), [e["id"] for e in selected_edges]

@@ -534,26 +534,29 @@ class BCGMemory:
                 if settings.compaction_route == "semantic_targeted":
                     mode_desc = (
                         "Settled, superseded, or dead-end completed steps are selectively folded in-place "
-                        "into immutable <belief_graph> fact blocks carrying [Sx url] provenance, while "
-                        "actively referenced working steps remain verbatim in their original positions."
+                        "into immutable <belief_graph> step blocks, while actively referenced working steps "
+                        "remain verbatim in their original positions."
                     )
                 elif settings.compaction_route == "watermark":
                     mode_desc = (
                         "When total context nears the window watermark, the oldest completed steps are batch-archived "
-                        "into immutable <belief_graph> fact-delta blocks; newer interactions remain verbatim."
+                        "into immutable <belief_graph> step blocks; newer interactions remain verbatim."
                     )
                 else:
                     mode_desc = (
                         f"Completed interactions older than the last {settings.recent_turns} are archived as "
-                        "immutable <belief_graph> fact-delta blocks containing only net-new verified evidence "
-                        "(with [Sx url]), conclusions, and relations; recent interactions remain verbatim."
+                        "immutable <belief_graph> step blocks; recent interactions remain verbatim."
                     )
                 self.context_guide = (
                     "<context_blocks_guide>\n"
-                    f"All user inputs remain verbatim. {mode_desc} <task_state> follows the archived blocks "
-                    "and tracks global deliverable coverage, your earlier analytical syntheses, emergent "
-                    "subtasks, open gaps, deduplicated failed attempts, and the Cached sources registry "
-                    "(Source IDs S1, S2... and /sources/Sx.txt paths).\n"
+                    f"All user inputs remain verbatim. {mode_desc} Each <belief_graph> block uses chronological "
+                    "Step N headings with Thought: nodes, compact tool actions (→ BLOCKED marks unsuccessful "
+                    "calls), paired Findings: carrying [Sx url] provenance, and inline semantic relations "
+                    "([Bfrom] depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
+                    "with (Step K) or (user request)).\n"
+                    "The trailing <task_state> developer message provides live propagated confidence tiers, "
+                    "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
+                    "backbone, cached sources (/sources/Sx.txt), and deduplicated failed attempts.\n"
                     "When a cached source is marked 'preview only — unread' or you need exact methodology, "
                     "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
                     "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "

@@ -35,7 +35,7 @@ from frontier_agent.core.messages import Message
 from .client import GraphError
 from .messages import Projection, has_explicit_user_provenance, is_human_user_message
 from .recent import step_window_selection
-from .rendering import _nodes, _v1_action, _v1_blocked_result
+from .rendering import _nodes, _v1_action, _v1_blocked_result, render_v1_block
 
 COMPACTION_ROUTES = (
     "legacy",
@@ -141,59 +141,61 @@ def _relations_between(
     return out
 
 
+def _external_target_labels(
+    step_num: int,
+    nodes: dict[int, dict[str, Any]],
+    node_steps: dict[int, int] | None,
+) -> dict[int, str]:
+    """Build immutable cross-step target location tags (`Step K` / `user request`)."""
+    labels: dict[int, str] = {}
+    for nid, node in nodes.items():
+        if node.get("role") == "user":
+            labels[nid] = "user request"
+        elif node_steps is not None:
+            owner_step = node_steps.get(nid)
+            if type(owner_step) is int and owner_step > 0 and owner_step != step_num:
+                labels[nid] = f"Step {owner_step}"
+    return labels
+
+
 def _render_immutable_step_delta(
     step_num: int,
     step_node_ids: list[int],
     nodes: dict[int, dict[str, Any]],
     relations: list[dict[str, Any]],
+    *,
+    node_steps: dict[int, int] | None = None,
 ) -> tuple[str, list[int], list[int]]:
-    """Render one immutable factual delta block for a completed step (append-only cache safe).
+    """Render one immutable v1-hierarchy block for a compacted step (KV-cache safe).
 
-    Omits verbose rule_tool_call JSON arguments, blocked/error spam, and mutable
-    confidence adjectives so historical blocks stay compact and never mutate later.
+    Reuses the upstream ``v1`` layout (``Step N`` -> ``Thought:`` -> compact
+    ``- [Bid] <action> [→ BLOCKED]`` -> paired ``Findings:`` with inline
+    semantic outgoing relations) while omitting mutable confidence labels and
+    purely mechanical edges (``depends_on -> rule_tool_call`` and
+    ``[same_source:Sx]``). Cross-step relation targets carry immutable location
+    tags (``Step K`` or ``user request``) so references into uncompacted
+    neighboring steps remain clear without ever invalidating prefix cache.
     """
-    facts = [nid for nid in sorted(step_node_ids) if _is_substantive_fact(nodes[nid])]
-    if not facts:
-        # Step only had tool calls / blocked fetches / filler; keep a 1-line marker only if actions existed.
-        actions = [nodes[nid] for nid in sorted(step_node_ids) if nodes[nid].get("extraction_method") == "rule_tool_call"]
-        if not actions:
-            return "", [], []
-        tool_counts = Counter(str(a.get("tool_name") or "tool") for a in actions)
-        summary = ", ".join(f"{k}×{v}" for k, v in sorted(tool_counts.items()))
-        return f"<belief_graph>\nStep {step_num}: ({summary}; no new verified facts)\n</belief_graph>", [], []
+    sorted_nids = sorted({nid for nid in step_node_ids if nid in nodes})
+    visible_nids = [nid for nid in sorted_nids if not _v1_blocked_result(nodes[nid])]
+    if not visible_nids:
+        return "", [], []
 
-    fact_set = set(facts)
-    by_from: dict[int, list[dict[str, Any]]] = {}
-    used_rids: list[int] = []
-    for e in relations:
-        if e["from_id"] in fact_set and e["type"] in {"contradicts", "depends_on", "supplements"}:
-            # Skip trivial "tool result depends_on tool call" edges whose target is an omitted action.
-            if e["to_id"] not in nodes or nodes[e["to_id"]].get("extraction_method") == "rule_tool_call":
-                continue
-            by_from.setdefault(e["from_id"], []).append(e)
-            used_rids.append(e["id"])
-
-    lines = ["<belief_graph>", f"Step {step_num}"]
-    for nid in facts:
-        n = nodes[nid]
-        tag = str(n.get("task_role") or "fact")
-        txt = _clean_text(n)
-        sc = n.get("source_cache")
-        if isinstance(sc, dict):
-            sid = str(sc.get("source_id") or "").strip()
-            if sid and f"[{sid}" not in txt and f"({sid}" not in txt:
-                url = str(sc.get("url") or "").strip()
-                sid_tag = f"{sid} {url}".strip()
-                txt = f"{txt} [{escape(sid_tag, quote=False)}]"
-        rel_notes = []
-        for e in by_from.get(nid, ())[:2]:
-            reason = str(e.get("reason") or "").strip()
-            suffix = f": {escape(reason[:90], quote=False)}" if reason else ""
-            rel_notes.append(f"{e['type']} [B{e['to_id']}]{suffix}")
-        rel_str = f" ({'; '.join(rel_notes)})" if rel_notes else ""
-        lines.append(f"- [B{nid}] ({tag}) {txt}{rel_str}")
-    lines.append("</belief_graph>")
-    return "\n".join(lines), facts, sorted(set(used_rids))
+    target_labels = _external_target_labels(step_num, nodes, node_steps)
+    block_text, kept_rids = render_v1_block(
+        nodes,
+        sorted_nids,
+        relations,
+        allow_external_edges=True,
+        absolute_step=step_num,
+        include_confidence=False,
+        compact_actions=True,
+        drop_mechanical_edges=True,
+        max_edge_note_chars=120,
+        append_missing_source_cache=True,
+        edge_target_labels=target_labels,
+    )
+    return block_text, visible_nids, sorted(set(kept_rids))
 
 
 def _ensure_task_state_text(
@@ -288,6 +290,10 @@ def project_delta_stream(
     visible_nodes: list[int] = []
     visible_rels: list[int] = []
 
+    node_steps = _node_step_owners_from_plan(snapshot, plan)
+    for nid, step_idx in owners.items():
+        node_steps.setdefault(nid, step_idx + 1)
+
     for step_idx in range(plan.evicted_steps):
         step_num = step_idx + 1
         if step_num <= omit_through:
@@ -297,7 +303,9 @@ def project_delta_stream(
             step_nids = grouped.get(step_num, [])
             step_nids_set = set(step_nids)
             step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
-            block_text, kept_nids, kept_rids = _render_immutable_step_delta(step_num, step_nids, nodes, step_rels)
+            block_text, kept_nids, kept_rids = _render_immutable_step_delta(
+                step_num, step_nids, nodes, step_rels, node_steps=node_steps,
+            )
             cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
             frozen_blocks[step_num] = cached
         if not cached["content"]:
@@ -633,7 +641,9 @@ def project_semantic_targeted(
             step_nids = grouped.get(step_num, [])
             step_nids_set = set(step_nids)
             step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
-            block_text, kept_nids, kept_rids = _render_immutable_step_delta(step_num, step_nids, nodes, step_rels)
+            block_text, kept_nids, kept_rids = _render_immutable_step_delta(
+                step_num, step_nids, nodes, step_rels, node_steps=owners,
+            )
             cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
             frozen_blocks[step_num] = cached
         if not cached["content"]:
