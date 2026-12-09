@@ -621,6 +621,11 @@ class StreamingTrajectorySession:
             self._buf_has_answer = None
 
         self._ingest(role, content, date=date, has_answer=has_answer)
+        ctx_state = turn.get("context_state")
+        if isinstance(ctx_state, dict) and self._builder is not None:
+            set_ctx = getattr(self._builder, "set_client_context_state", None)
+            if callable(set_ctx):
+                set_ctx(ctx_state)
         self._write_trajectory(complete=is_traj_end)
         snap = self._emit_snapshot(stage="turn")
 

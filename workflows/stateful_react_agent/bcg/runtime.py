@@ -589,6 +589,10 @@ class BCGMemory:
         self._workspace_checkpoint = 0
         self._targeted_compacted_steps: set[int] = set()
         self._targeted_decision_meta: dict[str, Any] = {}
+        self._last_prompt_tokens = 0
+        self._last_estimated_tokens = 0
+        self._token_calibration_offset = 0
+        self._last_compaction_step = 0
         self._load()
 
     def _load(self) -> None:
@@ -705,8 +709,86 @@ class BCGMemory:
         self._cached_workspace = {}
         self._cached_watermark_ts = {}
         self._cached_subgraph = {}
+        self._last_prompt_tokens = 0
+        self._last_estimated_tokens = 0
+        self._token_calibration_offset = 0
+        self._last_compaction_step = 0
 
-    async def _ingest(self, turns: list[dict[str, str]]) -> int:
+    def record_prompt_tokens(self, prompt_tokens: int) -> None:
+        """Calibrate local message token estimates against provider-reported prompt_tokens."""
+        if prompt_tokens <= 0:
+            return
+        self._last_prompt_tokens = prompt_tokens
+        if self._last_estimated_tokens > 0:
+            offset = prompt_tokens - self._last_estimated_tokens
+            self._token_calibration_offset = max(0, min(16_000, offset))
+
+    def _build_client_context_state(
+        self,
+        messages: list[Message],
+        plan: Projection,
+    ) -> dict[str, Any]:
+        """Measure real working-memory usage, growth pace, and step headroom for the Graph server."""
+        from .routes import _tokens_of
+
+        compacted = sorted(
+            s for s in self._targeted_compacted_steps if type(s) is int and 1 <= s < plan.total_steps
+        )
+        retained_toks = _tokens_of(plan.retained)
+        archived_toks = 0
+        for s in compacted:
+            blk = self._frozen_blocks.get(s)
+            archived_toks += (len(blk["content"]) // 4 + 12) if blk else 220
+        ts_msg = self._cached_watermark_ts.get("message") if isinstance(self._cached_watermark_ts, dict) else None
+        ts_toks = _tokens_of([ts_msg]) if isinstance(ts_msg, dict) else (1600 if compacted else 0)
+        overhead = self._token_calibration_offset if self._last_prompt_tokens > 0 else 2200
+        current_tokens = retained_toks + archived_toks + ts_toks + overhead
+
+        # Estimate recent per-step growth from the last up to 3 completed raw interactions.
+        step_tok_samples: list[int] = []
+        if plan.all_step_turn_indices:
+            # Map each step's raw messages by walking assistant + tool spans.
+            step_msg_toks: list[int] = []
+            cur_step_msgs: list[Message] = []
+            for msg in messages:
+                role = msg.get("role")
+                if role == "assistant":
+                    if cur_step_msgs:
+                        step_msg_toks.append(_tokens_of(cur_step_msgs))
+                    cur_step_msgs = [msg]
+                elif role == "tool" and cur_step_msgs:
+                    cur_step_msgs.append(msg)
+            if cur_step_msgs:
+                step_msg_toks.append(_tokens_of(cur_step_msgs))
+            step_tok_samples = step_msg_toks[-3:]
+        recent_step_tokens = (
+            max(500, round(sum(step_tok_samples) / len(step_tok_samples)))
+            if step_tok_samples
+            else max(500, current_tokens // max(1, plan.total_steps))
+        )
+
+        input_limit = int(self.settings.input_limit_tokens or 0)
+        remaining_tokens = max(0, input_limit - current_tokens) if input_limit > 0 else 0
+        headroom_steps = (
+            round(remaining_tokens / recent_step_tokens, 1) if input_limit > 0 else None
+        )
+        return {
+            "current_tokens": int(current_tokens),
+            "input_limit_tokens": input_limit,
+            "remaining_tokens": int(remaining_tokens),
+            "recent_step_tokens": int(recent_step_tokens),
+            **({"headroom_steps": headroom_steps} if headroom_steps is not None else {}),
+            "compacted_step_ids": compacted,
+            "steps_since_last_compaction": max(0, plan.total_steps - self._last_compaction_step),
+            "calibrated": self._last_prompt_tokens > 0,
+        }
+
+    async def _ingest(
+        self,
+        turns: list[dict[str, str]],
+        *,
+        context_state: dict[str, Any] | None = None,
+    ) -> int:
         turns = [GRAPH_PREAMBLE, *turns]
         if self.tainted or self.acknowledged != turns[: len(self.acknowledged)]:
             self._reset()
@@ -739,13 +821,16 @@ class BCGMemory:
             else [pending]
         )
         total_written = 0
-        for batch in slices:
+        for idx, batch in enumerate(slices):
             # Persist uncertainty BEFORE sending. A crash between server commit and
             # client checkpoint must not repeat a non-idempotent append after resume.
             self.tainted = True
             await self._persist()
             expected = len(self.acknowledged) + len(batch)
-            snapshot = await self.backend.push(self.problem_id, batch)
+            wire_batch: list[dict[str, Any]] = [dict(t) for t in batch]
+            if context_state is not None and idx == len(slices) - 1 and wire_batch:
+                wire_batch[-1] = {**wire_batch[-1], "context_state": context_state}
+            snapshot = await self.backend.push(self.problem_id, wire_batch)
             if snapshot.get("n_turns_ingested") != expected:
                 raise GraphError("graph_turn_count_mismatch")
             _nodes(snapshot)
@@ -968,7 +1053,9 @@ class BCGMemory:
                     raise GraphError("graph_retry_cooldown")
                 if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
                     if plan.turns and plan.total_steps > 0:
-                        event["graph_turns_written"] = await self._ingest(plan.turns)
+                        ctx_state = self._build_client_context_state(messages, plan)
+                        event["client_context_state"] = ctx_state
+                        event["graph_turns_written"] = await self._ingest(plan.turns, context_state=ctx_state)
                     from .routes import resolve_semantic_targeted_steps
 
                     prev_compacted = set(self._targeted_compacted_steps)
@@ -981,6 +1068,7 @@ class BCGMemory:
                         total_steps=plan.total_steps,
                     )
                     if self._targeted_compacted_steps != prev_compacted:
+                        self._last_compaction_step = plan.total_steps
                         await self._persist()
                     plan = self._plan_for_route(messages, update_state=False)
                 elif self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
@@ -1080,6 +1168,10 @@ class BCGMemory:
                 # Full original input is the fallback, not a stale graph plus
                 # already-trimmed history. No model call is retried here.
             self._cached_key, self._cached_projection = key, copy.deepcopy(result)
+            if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
+                from .routes import _tokens_of
+
+                self._last_estimated_tokens = _tokens_of(result)
             event["graph_usage_cumulative"] = self.snapshot.get("token_usage", {})
             event["duration_ms"] = round((time.monotonic() - started) * 1_000)
             self.last_event = self._cached_event = event
@@ -1228,6 +1320,11 @@ class BCGObserver(BaseObserver):
     async def on_llm_response(self, ctx: TurnContext) -> None:
         meta = getattr(ctx, "metadata", None)
         self._sync_origins(ctx.messages, meta if isinstance(meta, dict) else {})
+        usage = getattr(ctx, "usage", None)
+        if isinstance(usage, dict):
+            pt = usage.get("prompt_tokens")
+            if type(pt) is int and pt > 0:
+                self.memory.record_prompt_tokens(pt)
         if isinstance(meta, dict):
             meta["bcg"] = copy.deepcopy(self.memory.last_event)
 

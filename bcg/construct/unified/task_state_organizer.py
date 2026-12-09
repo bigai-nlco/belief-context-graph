@@ -578,6 +578,98 @@ def collect_organizer_candidates(
     }
 
 
+def _summarize_working_memory(
+    profiles: list[dict[str, Any]],
+    *,
+    previous_organized: dict[str, Any] | None,
+    context_limit_tokens: int = 0,
+    context_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a unified working-memory snapshot combining BCG step profiles and client telemetry."""
+    latest_step = profiles[-1]["step"] if profiles else 0
+    prev_ma = (previous_organized or {}).get("memory_action") if isinstance(previous_organized, dict) else None
+    prev_compacted = {
+        s for s in (prev_ma.get("compacted_step_ids") or ())
+        if type(s) is int and 1 <= s < latest_step
+    } if isinstance(prev_ma, dict) else set()
+
+    cs = context_state if isinstance(context_state, dict) else {}
+    client_compacted = {
+        s for s in (cs.get("compacted_step_ids") or ())
+        if type(s) is int and 1 <= s < latest_step
+    }
+    compacted_set = prev_compacted | client_compacted
+    raw_steps = [p for p in profiles if p["step"] not in compacted_set]
+
+    # Prefix-cache invalidation scope: folding step s forces all later raw steps to re-prefill.
+    downstream_raw: dict[int, int] = {}
+    running_after = 0
+    for p in reversed(raw_steps):
+        downstream_raw[p["step"]] = running_after
+        running_after += int(p.get("est_tokens") or 0)
+
+    raw_tokens = sum(int(p.get("est_tokens") or 0) for p in raw_steps)
+    cold_steps = [
+        p for p in raw_steps
+        if p["step"] < latest_step
+        and not p.get("has_unresolved_contradiction")
+        and (
+            bool(p.get("is_dead_end"))
+            or not (
+                (p.get("reused_by_steps") or [])
+                and int(p["reused_by_steps"][-1]) >= max(1, latest_step - 2)
+            )
+        )
+    ]
+    cold_tokens = sum(int(p.get("est_tokens") or 0) for p in cold_steps)
+
+    limit_tokens = int(cs.get("input_limit_tokens") or context_limit_tokens or 0)
+    if type(cs.get("current_tokens")) is int and cs["current_tokens"] > 0:
+        current_tokens = int(cs["current_tokens"])
+        telemetry_source = "client"
+    else:
+        current_tokens = 1600 + len(compacted_set) * 260 + raw_tokens
+        telemetry_source = "estimated"
+
+    if type(cs.get("recent_step_tokens")) is int and cs["recent_step_tokens"] > 0:
+        recent_step_tokens = int(cs["recent_step_tokens"])
+    else:
+        recent_samples = [int(p.get("est_tokens") or 0) for p in profiles[-3:] if int(p.get("est_tokens") or 0) > 0]
+        recent_step_tokens = max(500, round(sum(recent_samples) / len(recent_samples))) if recent_samples else 2000
+
+    remaining_tokens = max(0, limit_tokens - current_tokens) if limit_tokens > 0 else 0
+    hs_raw = cs.get("headroom_steps")
+    if limit_tokens > 0 and isinstance(hs_raw, (int, float)) and not isinstance(hs_raw, bool) and hs_raw >= 0:
+        headroom_steps: float | None = round(float(hs_raw), 1)
+    elif limit_tokens > 0:
+        headroom_steps = round(remaining_tokens / max(500, recent_step_tokens), 1)
+    else:
+        headroom_steps = None
+
+    steps_since_compaction = (
+        int(cs["steps_since_last_compaction"])
+        if type(cs.get("steps_since_last_compaction")) is int and cs["steps_since_last_compaction"] >= 0
+        else None
+    )
+    return {
+        "latest_step": latest_step,
+        "compacted_set": compacted_set,
+        "compacted_list": sorted(compacted_set),
+        "raw_steps": raw_steps,
+        "raw_tokens": raw_tokens,
+        "downstream_raw": downstream_raw,
+        "cold_steps": cold_steps,
+        "cold_tokens": cold_tokens,
+        "current_tokens": current_tokens,
+        "limit_tokens": limit_tokens,
+        "remaining_tokens": remaining_tokens,
+        "recent_step_tokens": recent_step_tokens,
+        "headroom_steps": headroom_steps,
+        "steps_since_last_compaction": steps_since_compaction,
+        "telemetry_source": telemetry_source,
+    }
+
+
 def should_organize_task_state(
     cfg: dict[str, Any],
     *,
@@ -586,6 +678,7 @@ def should_organize_task_state(
     candidates: dict[str, Any],
     last_organized_node_id: int,
     previous_organized: dict[str, Any] | None = None,
+    context_state: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Decide whether to wake TSG Organizer (periodic cadence or BCG event-driven)."""
     if not cfg.get("enabled"):
@@ -611,15 +704,23 @@ def should_organize_task_state(
         return True, "initial_event"
 
     profiles = candidates.get("step_profiles") or []
-    prev_ma = (previous_organized or {}).get("memory_action") if isinstance(previous_organized, dict) else None
-    prev_compacted = set(prev_ma.get("compacted_step_ids") or ()) if isinstance(prev_ma, dict) else set()
-    raw_steps = [p for p in profiles if p["step"] not in prev_compacted]
-    latest_step = profiles[-1]["step"] if profiles else assistant_turns
+    ctx_limit = int(cfg.get("context_limit_tokens") or 0)
+    wm = _summarize_working_memory(
+        profiles,
+        previous_organized=previous_organized,
+        context_limit_tokens=ctx_limit,
+        context_state=context_state,
+    )
+    raw_steps = wm["raw_steps"]
+    latest_step = wm["latest_step"] or assistant_turns
     steps_since = assistant_turns - last_organized_assistant_turn
 
-    ctx_limit = int(cfg.get("context_limit_tokens") or 0)
-    est_cur_tokens = 1600 + len(prev_compacted) * 260 + sum(p["est_tokens"] for p in raw_steps)
-    if ctx_limit > 0 and est_cur_tokens >= int(ctx_limit * 0.80) and steps_since >= 2:
+    eff_limit = wm["limit_tokens"]
+    headroom_steps = wm["headroom_steps"]
+    if eff_limit > 0 and steps_since >= 2 and (
+        (headroom_steps is not None and headroom_steps <= 3.0)
+        or wm["current_tokens"] >= int(eff_limit * 0.85)
+    ):
         return True, "pressure_event"
     if steps_since < 2:
         return False, "event_cooldown"
@@ -707,6 +808,7 @@ def build_organizer_prompt(
     assistant_turns: int,
     memory_control: bool = False,
     context_limit_tokens: int = 0,
+    context_state: dict[str, Any] | None = None,
 ) -> str:
     prev_deliverables = []
     prev_stagnant = 0
@@ -788,17 +890,40 @@ def build_organizer_prompt(
 
     if memory_control and candidates.get("step_profiles"):
         profiles = candidates["step_profiles"]
-        prev_ma = (previous_organized or {}).get("memory_action") if isinstance(previous_organized, dict) else None
-        prev_compacted = sorted(set(prev_ma.get("compacted_step_ids") or ())) if isinstance(prev_ma, dict) else []
-        prev_compacted_set = set(prev_compacted)
-        latest_step = profiles[-1]["step"]
-        uncompacted_raw = [p for p in profiles if p["step"] not in prev_compacted_set]
-        est_total = 1600 + len(prev_compacted) * 260 + sum(p["est_tokens"] for p in uncompacted_raw)
-        budget_part = f" / limit ~{context_limit_tokens:,} tok" if context_limit_tokens > 0 else ""
+        wm = _summarize_working_memory(
+            profiles,
+            previous_organized=previous_organized,
+            context_limit_tokens=context_limit_tokens,
+            context_state=context_state,
+        )
+        latest_step = wm["latest_step"]
+        uncompacted_raw = wm["raw_steps"]
+        downstream_raw = wm["downstream_raw"]
+        cur_k = wm["current_tokens"] / 1000.0
+        lim_tok = wm["limit_tokens"]
+        if lim_tok > 0:
+            pct = round(wm["current_tokens"] / lim_tok * 100)
+            rem_k = wm["remaining_tokens"] / 1000.0
+            window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
+            pace_line = (
+                f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step -> "
+                f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit"
+            )
+        else:
+            window_line = f"Context window: ~{cur_k:.1f}K tok"
+            pace_line = f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step"
+        since_part = (
+            f" ({wm['steps_since_last_compaction']} steps since last compaction)"
+            if wm["steps_since_last_compaction"] is not None
+            else ""
+        )
         catalog_lines: list[str] = [
-            f"Already compacted steps: {prev_compacted or 'none'} | "
-            f"Current working-memory estimate: ~{est_total:,} tok{budget_part} across {len(uncompacted_raw)} raw steps "
-            f"(latest active Step {latest_step} is ALWAYS kept raw).",
+            window_line,
+            pace_line,
+            f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
+            f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
+            f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
+            f"latest active Step {latest_step} is ALWAYS kept raw).",
         ]
         for p in uncompacted_raw:
             s = p["step"]
@@ -823,12 +948,14 @@ def build_organizer_prompt(
                 heat_tags.append("DEAD-END")
             heat = "+".join(heat_tags) if heat_tags else "cold"
             tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
+            after_k = downstream_raw.get(s, 0) / 1000.0
             catalog_lines.append(
-                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok) | {heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
+                f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok, downstream_raw ~{after_k:.1f}K) | "
+                f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
             )
         sections.extend([
             "",
-            "## UNCOMPACTED RAW STEPS (Working Memory Catalog)",
+            "## UNCOMPACTED RAW STEPS (Working Memory State & Step Catalog)",
             *catalog_lines,
         ])
 
@@ -859,11 +986,12 @@ def build_organizer_prompt(
     if memory_control:
         sections.extend([
             "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
-            "   Autonomously manage working memory by choosing WHEN to compact and WHICH specific raw steps from UNCOMPACTED RAW STEPS to fold into compact `<belief_graph>` blocks (non-contiguous targeted selection is encouraged!).",
-            "   - Choose `\"hold\"` (`compact_step_ids: []`) when working memory is still comfortable and most raw steps remain actively needed, OR when only 1 small step is cold (avoid frequent single-step compactions that break prefix KV cache!).",
-            "   - Choose `\"compact\"` when a meaningful batch (>= 2 cold/settled/dead-end steps, or working memory is getting heavy) can be folded together:",
-            "     * INCLUDE in `compact_step_ids`: DEAD-END/blocked steps, superseded search-list steps, and cold steps whose useful facts are already captured in `covered` deliverables or Candidate Findings (cached sources `S1..Sk` stay accessible via `find_in_source`/`read_source` after compaction).",
-            "     * KEEP RAW (exclude): the latest step, steps marked `HOT` or `CONFLICT`, and steps whose raw tables/details are still actively needed for `partial`/`missing` deliverables right now.",
+            "   Autonomously decide whether to leave the live raw transcript untouched (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
+            "   Weigh the BCG step signals together with `estimated headroom` and prefix-cache cost:",
+            "   - Prefix-cache & detail trade-off: folding an earlier step invalidates KV-cache prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces verbatim tables/quotes with concise belief nodes (cached `/sources/Sx.txt` files remain readable via `find_in_source`/`read_source`). Fewer, larger consolidations preserve far better cache efficiency and analytical depth than frequent piecemeal folds.",
+            "   - Prefer `\"hold\"` (`compact_step_ids: []`) when `estimated headroom` is still comfortable AND folding a small cold prefix would force a much larger active `downstream_raw` span to re-prefill, or while the active investigation thread is still mid-flight. Choosing `\"hold\"` still updates `<task_state>` on the server without disrupting the agent's cached context.",
+            "   - Choose `\"compact\"` when `estimated headroom` is tightening OR a substantial volume of settled/dead-end steps has accumulated at a natural research boundary (completed deliverable, topic shift, or failed branch). When compacting, consolidate ALL currently cold, settled, and `DEAD-END` steps in a single sweep so subsequent turns can run undisturbed for several steps.",
+            "   - Always KEEP RAW (exclude from `compact_step_ids`): the latest step, `HOT` steps referenced by recent turns, `CONFLICT` steps with unresolved contradictions, and raw steps whose exact tables/figures are actively needed for `partial` or `missing` deliverables.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` IDs outside the lists above. Output raw JSON only.")
@@ -915,6 +1043,7 @@ def parse_and_validate_organized_state(
     previous_organized: dict[str, Any] | None = None,
     memory_control: bool = False,
     context_limit_tokens: int = 0,
+    context_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Validate every ID and enforce grounding + anti-premature-stop + stagnation invariants."""
     parsed = _extract_json_dict(raw_text)
@@ -1071,12 +1200,14 @@ def parse_and_validate_organized_state(
     if memory_control:
         profiles = candidates.get("step_profiles") or []
         p_by_step = {p["step"]: p for p in profiles if type(p.get("step")) is int}
-        latest_step = max(p_by_step, default=0)
-        prev_ma = (previous_organized or {}).get("memory_action") if isinstance(previous_organized, dict) else None
-        prev_compacted = {
-            s for s in (prev_ma.get("compacted_step_ids") or ())
-            if type(s) is int and 1 <= s < latest_step
-        } if isinstance(prev_ma, dict) else set()
+        wm = _summarize_working_memory(
+            profiles,
+            previous_organized=previous_organized,
+            context_limit_tokens=context_limit_tokens,
+            context_state=context_state,
+        )
+        latest_step = wm["latest_step"]
+        prev_compacted = wm["compacted_set"]
         conflict_steps = {
             s for s, p in p_by_step.items() if p.get("has_unresolved_contradiction")
         }
@@ -1108,19 +1239,9 @@ def parse_and_validate_organized_state(
 
         if decision == "compact":
             newly_compacted = list(proposed_ids)
-            est_cur = 1600 + len(prev_compacted) * 260 + sum(
-                p["est_tokens"] for s, p in p_by_step.items() if s not in prev_compacted
-            )
-            under_pressure = context_limit_tokens > 0 and est_cur >= int(context_limit_tokens * 0.78)
-            net_savings = sum(max(0, p_by_step[s]["est_tokens"] - 240) for s in newly_compacted)
             if not newly_compacted:
                 decision = "hold"
                 guardrail = "no_eligible_steps"
-            elif not under_pressure and len(newly_compacted) < 2 and net_savings < 4500:
-                # KV-cache anti-thrash coalescing: avoid mutating prefix for a single tiny step.
-                decision = "hold"
-                newly_compacted = []
-                guardrail = "batch_coalesce_hold"
 
         compacted_step_ids = sorted(prev_compacted | set(newly_compacted))
         out["memory_action"] = {
@@ -1158,6 +1279,7 @@ def organize_task_state(
     max_tokens: int | None = None,
     default_reasoning_effort: str | None = None,
     candidates: dict[str, Any] | None = None,
+    context_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Run one grounded organizer LLM call and return the validated overlay."""
     if not original_task.strip():
@@ -1172,6 +1294,7 @@ def organize_task_state(
         assistant_turns=assistant_turns,
         memory_control=memory_control,
         context_limit_tokens=context_limit_tokens,
+        context_state=context_state,
     )
     effort = organizer_cfg.get("reasoning_effort") or default_reasoning_effort
     json_limit = int(organizer_cfg.get("max_output_tokens", 2560))
@@ -1193,4 +1316,5 @@ def organize_task_state(
         previous_organized=previous_organized,
         memory_control=memory_control,
         context_limit_tokens=context_limit_tokens,
+        context_state=context_state,
     )

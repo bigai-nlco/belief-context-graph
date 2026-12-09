@@ -498,6 +498,8 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         "Analyze X and Y.", candidates, None, assistant_turns=6, memory_control=True, context_limit_tokens=53248,
     )
     assert "## UNCOMPACTED RAW STEPS" in prompt
+    assert "estimated headroom:" in prompt
+    assert "downstream_raw ~" in prompt
     assert "DEAD-END" in prompt and "CONFLICT(keep raw)" in prompt and "HOT(reused@Step 5)" in prompt
     assert "`memory_action`" in prompt
 
@@ -531,8 +533,9 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert ma["newly_compacted_step_ids"] == [2, 3]
     assert ma["compacted_step_ids"] == [2, 3]
 
-    # Guardrail 2: single tiny step without pressure is coalesced into hold (protects KV cache)
-    org_small = parse_and_validate_organized_state(
+    # Guardrail 2: respects autonomous model decision without hardcoded ratio overrides;
+    # only converts to hold when zero eligible steps survive filtering (e.g., latest/conflict only).
+    org_empty = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
                 {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
@@ -544,8 +547,8 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
             "ready_to_write": False,
             "memory_action": {
                 "decision": "compact",
-                "compact_step_ids": [2],
-                "reason": "Tiny single step",
+                "compact_step_ids": [4, 6],
+                "reason": "Attempted conflict and latest steps only",
             },
         }),
         candidates,
@@ -554,10 +557,62 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         memory_control=True,
         context_limit_tokens=53248,
     )
-    assert org_small is not None
-    assert org_small["memory_action"]["decision"] == "hold"
-    assert org_small["memory_action"]["guardrail"] == "batch_coalesce_hold"
-    assert org_small["memory_action"]["compacted_step_ids"] == []
+    assert org_empty is not None
+    assert org_empty["memory_action"]["decision"] == "hold"
+    assert org_empty["memory_action"]["guardrail"] == "no_eligible_steps"
+    assert org_empty["memory_action"]["compacted_step_ids"] == []
+
+    # Client telemetry synchronization: real headroom_steps and client-compacted steps flow into
+    # prompt, pressure wakeup, and monotonic compacted_step_ids without server/client drift.
+    ctx_state = {
+        "current_tokens": 41_200,
+        "input_limit_tokens": 53_248,
+        "remaining_tokens": 12_048,
+        "recent_step_tokens": 4_800,
+        "headroom_steps": 2.5,
+        "compacted_step_ids": [2],
+        "steps_since_last_compaction": 3,
+        "calibrated": True,
+    }
+    ok_p, r_p = should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=4,
+        candidates=candidates, last_organized_node_id=8, context_state=ctx_state,
+    )
+    assert ok_p is True and r_p == "pressure_event"
+
+    prompt_tel = build_organizer_prompt(
+        "Analyze X and Y.", candidates, None, assistant_turns=6,
+        memory_control=True, context_limit_tokens=53248, context_state=ctx_state,
+    )
+    assert "~41.2K / 53.2K tok" in prompt_tel
+    assert "estimated headroom: ~2.5 steps before window limit" in prompt_tel
+    assert "Already compacted steps: [2] (3 steps since last compaction)" in prompt_tel
+    assert "- Step 2 (" not in prompt_tel  # already compacted on client -> excluded from raw catalog
+
+    org_sync = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]}],
+            "drop_finding_ids": [],
+            "keep_gap_ids": [],
+            "retired_gap_ids": [],
+            "ready_to_write": False,
+            "readiness_reason": "Continue",
+            "memory_action": {
+                "decision": "hold",
+                "compact_step_ids": [],
+                "reason": "Keep active tail intact for now",
+            },
+        }),
+        candidates,
+        assistant_turns=6,
+        trigger_reason="pressure_event",
+        memory_control=True,
+        context_limit_tokens=53248,
+        context_state=ctx_state,
+    )
+    assert org_sync is not None
+    assert org_sync["memory_action"]["decision"] == "hold"
+    assert org_sync["memory_action"]["compacted_step_ids"] == [2]
 
     # Guardrail 3: unknown/legacy decisions like synthesis_flush are treated cleanly as hold (strictly two-state)
     org_legacy = parse_and_validate_organized_state(
@@ -729,7 +784,10 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
         {"problem_id": "reuse_test", "role": "assistant", "content": f"<thinking>\nI will first verify Chinese green bond regulatory supervision across PBoC and CSRC before checking EU rules.\n</thinking>\n\n<tool_call>\n{tc1}\n</tool_call>"},
         {"problem_id": "reuse_test", "role": "tool", "content": f"<tool_result>\n{tr1}\n</tool_result>"},
         {"problem_id": "reuse_test", "role": "assistant", "content": f"<thinking>\nReading S1 in depth to extract CSRC rules for corporate green bonds.\n</thinking>\n\n<tool_call>\n{tc2}\n</tool_call>"},
-        {"problem_id": "reuse_test", "role": "tool", "content": f"<tool_result>\n{tr2}\n</tool_result>"},
+        {"problem_id": "reuse_test", "role": "tool", "content": f"<tool_result>\n{tr2}\n</tool_result>", "context_state": {
+            "current_tokens": 18500, "input_limit_tokens": 53248, "remaining_tokens": 34748,
+            "recent_step_tokens": 3200, "headroom_steps": 10.9, "compacted_step_ids": [], "steps_since_last_compaction": 2,
+        }},
     ])
     # 1) Tool result from Step 1 inherited task_ids from Step 1's assistant task node
     step1_tool = [n for n in snap["nodes"] if n.get("role") == "tool" and (n.get("source") or {}).get("turn_id") == 2]
@@ -740,3 +798,7 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
     same_edges = [r for r in rels if str(r.get("note") or "").startswith("[same_source:S1]")]
     assert reuse_edges and reuse_edges[0]["type"] == "depends_on" and reuse_edges[0]["weight"] == 0.0
     assert same_edges and same_edges[0]["type"] == "supplements" and same_edges[0]["weight"] is None
+    # 3) Client working-memory telemetry flowed into builder state cleanly
+    assert sess._builder is not None
+    assert sess._builder._client_context_state["headroom_steps"] == 10.9
+    assert sess._builder._client_context_state["current_tokens"] == 18500

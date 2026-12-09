@@ -381,9 +381,12 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
 
     # Inject a TSG memory_action directly through the fake backend
     mem.backend.memory_action = None
+    seen_context_states: list[dict] = []
     orig_push = mem.backend.push
 
     async def push_with_ma(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        if turns and isinstance(turns[-1].get("context_state"), dict):
+            seen_context_states.append(copy.deepcopy(turns[-1]["context_state"]))
         snap = await orig_push(problem_id, turns)
         if mem.backend.memory_action is not None:
             snap.setdefault("task_state", {})["organized"] = {
@@ -416,6 +419,14 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     assert ev4["compacted_step_nums"] == []
     assert ev4["evicted_steps"] == 0
     assert mem.snapshot["n_turns_ingested"] > 0  # Shadow online ingestion happened!
+    # Client telemetry with real headroom_steps is sent on the wire without polluting acknowledged turns
+    assert seen_context_states
+    assert seen_context_states[-1]["input_limit_tokens"] == 49152
+    assert seen_context_states[-1]["headroom_steps"] > 0
+    assert all("context_state" not in t for t in mem.acknowledged)
+    # Calibration against provider prompt_tokens updates offset cleanly
+    mem.record_prompt_tokens(mem._last_estimated_tokens + 3200)
+    assert mem._token_calibration_offset == 3200
     # All 4 raw steps remain verbatim
     assert sum(1 for m in res4 if m.get("role") == "assistant") == 4
 

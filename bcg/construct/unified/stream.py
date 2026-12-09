@@ -348,6 +348,7 @@ class StreamingBeliefBuilder:
         self._last_organized_node_id = -1
         self._organizer_calls = 0
         self._organizer_client: Any = None
+        self._client_context_state: dict[str, Any] | None = None
         # Results prepared by one batch extraction call and consumed later by
         # the normal per-turn pipeline. Keys are future flat turn indices;
         # values retain independent nodes/evidence for exactly one tool turn.
@@ -395,6 +396,26 @@ class StreamingBeliefBuilder:
             return self._trajectory[self._initial_user_turn]["content"]
         return ""
 
+    def set_client_context_state(self, state: dict[str, Any] | None) -> None:
+        """Record latest real working-memory telemetry reported by the agent client."""
+        if not isinstance(state, dict):
+            return
+        cleaned: dict[str, Any] = {}
+        for k in ("current_tokens", "input_limit_tokens", "remaining_tokens", "recent_step_tokens", "steps_since_last_compaction"):
+            v = state.get(k)
+            if type(v) is int and v >= 0:
+                cleaned[k] = v
+        hs = state.get("headroom_steps")
+        if isinstance(hs, (int, float)) and not isinstance(hs, bool) and hs >= 0:
+            cleaned["headroom_steps"] = round(float(hs), 1)
+        cids = state.get("compacted_step_ids")
+        if isinstance(cids, list):
+            cleaned["compacted_step_ids"] = sorted({s for s in cids if type(s) is int and s > 0})
+        if isinstance(state.get("calibrated"), bool):
+            cleaned["calibrated"] = state["calibrated"]
+        if cleaned:
+            self._client_context_state = cleaned
+
     def maybe_organize_task_state(self) -> bool:
         """Optionally organize `<task_state>` at a step boundary via one grounded LLM call."""
         if (
@@ -431,6 +452,7 @@ class StreamingBeliefBuilder:
             candidates=candidates,
             last_organized_node_id=self._last_organized_node_id,
             previous_organized=self.graph.task_state_organized,
+            context_state=self._client_context_state,
         )
         if not should_run:
             return False
@@ -457,6 +479,7 @@ class StreamingBeliefBuilder:
                 max_tokens=org_max_tokens,
                 default_reasoning_effort=self.options.reasoning_effort,
                 candidates=candidates,
+                context_state=self._client_context_state,
             )
         except Exception as exc:  # never fail graph ingestion on organizer hiccup
             self._last_organized_assistant_turn = assistant_turns
@@ -514,10 +537,12 @@ class StreamingBeliefBuilder:
             if isinstance(ma, dict)
             else ""
         )
+        hs_val = (self._client_context_state or {}).get("headroom_steps")
+        hs_str = f" headroom={hs_val}s" if isinstance(hs_val, (int, float)) else ""
         print(
             f"  [task-state-organizer] model={org_model} step={assistant_turns} trigger={reason} "
             f"findings={len(organized['keep_finding_ids'])} gaps={len(organized['keep_gap_ids'])} "
-            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']}{ma_str} ({elapsed:.2f}s)"
+            f"(retired {len(organized['retired_gap_ids'])}) ready={organized['ready_to_write']}{ma_str}{hs_str} ({elapsed:.2f}s)"
         )
         return True
 
