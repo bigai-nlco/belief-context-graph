@@ -717,14 +717,18 @@ def _extract_previous_state_summary(
             prev_deliverables.append(entry)
     if prev_deliverables:
         prev_state["deliverables"] = prev_deliverables
-    prev_focus = str(
-        previous_organized.get("focus")
+    prev_explore = str(
+        previous_organized.get("next_explore")
+        or previous_organized.get("focus")
         or previous_organized.get("readiness_reason")
         or previous_organized.get("strategy_note")
         or ""
     ).strip()
-    if prev_focus:
-        prev_state["focus"] = prev_focus
+    if prev_explore:
+        prev_state["next_explore"] = prev_explore
+    prev_synth = str(previous_organized.get("synthesis_angle") or "").strip()
+    if prev_synth:
+        prev_state["synthesis_angle"] = prev_synth
     for key in ("verify_finding_ids", "backbone_finding_ids", "resolved_conflict_ids"):
         vals = [i for i in (previous_organized.get(key) or ()) if type(i) is int]
         if vals:
@@ -973,15 +977,13 @@ def build_organizer_prompt(
         "   - Mark `\"blocked\"` (stop-loss) once RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows >= 3 failed/blocked attempts for the same paywalled roster, dataset, or document (or the same gap persisted unchanged across >= 2 stagnant cycles); objectively state what is unavailable so the report notes the limitation cleanly and the agent redirects effort to higher-value dimensions.",
         "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
         "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or key cross-step analytical insights, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
-        "4. `focus`: single concise constructive recommendation (<= 220 chars, same language as ROOT) following a clear two-phase rhythm driven by BCG graph coverage:",
-        "   - **Exploration phase** (while core deliverables remain `missing`/`partial`/`contested`, OR high-value `preview only — unread` primary `Sx` sources remain uninspected, OR concrete frameworks/databases/agencies mentioned in snippets or low-confidence `[Bn]` leads have not yet been searched/read): point directly to the 1–2 highest-information-gain concrete search or deep-read targets (name the specific entity, framework, database, unread `Sx`, or resolvable `[Rn]` conflict). Do NOT pivot prematurely to report-synthesis wording while key sub-dimensions remain uncovered.",
-        "   - **Synthesis phase** (once core deliverables are substantively `strong` and key primary sources are inspected): pivot `focus` to high-leverage analytical synthesis — explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons to articulate in the report.",
-        "   - NEVER issue \"do not generalize / avoid concluding\" cautions, NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
-        "5. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have been settled by newer authoritative findings, superseded tentative guesses, or proved unresolvable due to >= 3 failed/blocked attempts on a paywalled source (return `[]` if none).",
+        "4. `next_explore`: single concise actionable exploration target (<= 200 chars, same language as ROOT) naming the 1–2 highest-information-gain concrete search or deep-read actions while core deliverables remain `missing`/`partial`/`contested`, high-value `preview only — unread` primary `Sx` sources remain uninspected, or key frameworks/databases/agencies mentioned in snippets or low-confidence `[Bn]` leads have not yet been investigated. Return `\"\"` once core deliverables are substantively `strong` and primary sources are inspected. NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
+        "5. `synthesis_angle`: single concise analytical synthesis spine (<= 220 chars, same language as ROOT) — ALWAYS populate once meaningful `high`-confidence findings exist (EVEN while `next_explore` is still active!), explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons connecting high-confidence evidence across steps so the agent always has clear analytical scaffolding whenever it writes. NEVER issue \"do not generalize / avoid concluding\" cautions.",
+        "6. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have been settled by newer authoritative findings, superseded tentative guesses, or proved unresolvable due to >= 3 failed/blocked attempts on a paywalled source (return `[]` if none).",
     ])
     if memory_control:
         sections.extend([
-            "6. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
+            "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
             "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
             "   Weigh `estimated headroom`, BCG step heat, and prefix-cache cost:",
             "   - Raw fidelity & prefix-cache principle: verbatim history preserves maximum recall and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces full prose/tables with concise belief nodes (cached `/sources/Sx.txt` files stay readable via `find_in_source`/`read_source`).",
@@ -1100,11 +1102,15 @@ def parse_and_validate_organized_state(
     if not clean_deliverables:
         return None
 
-    focus = _sanitize_note(
-        parsed.get("focus") or parsed.get("readiness_reason") or parsed.get("strategy_note"),
+    next_explore = _sanitize_note(
+        parsed.get("next_explore")
+        or parsed.get("focus")
+        or parsed.get("readiness_reason")
+        or parsed.get("strategy_note"),
         allowed_all,
-        220,
+        200,
     )
+    synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220)
 
     raw_verify = parsed.get("verify_finding_ids")
     verify_finding_ids: list[int] = []
@@ -1167,7 +1173,9 @@ def parse_and_validate_organized_state(
         "deliverables": clean_deliverables,
         "verify_finding_ids": verify_finding_ids,
         "backbone_finding_ids": backbone_finding_ids,
-        "focus": focus,
+        "next_explore": next_explore,
+        "focus": next_explore,
+        **({"synthesis_angle": synthesis_angle} if synthesis_angle else {}),
         "resolved_conflict_ids": sorted(resolved_conflicts),
     }
 

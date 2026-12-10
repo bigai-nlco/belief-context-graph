@@ -206,7 +206,8 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
             ],
             "verify_finding_ids": [40, 41, 99999],  # 41 is untainted high-confidence -> guardrail drops it!
             "backbone_finding_ids": [15, 41, 40],  # 40 already in verify_finding_ids -> deduplicated
-            "focus": "Inspect S1 (/sources/S1.txt) for OVX series and reconcile [B20] vs [B15].",
+            "next_explore": "Inspect S1 (/sources/S1.txt) for OVX series and reconcile [B20] vs [B15].",
+            "synthesis_angle": "Contrast equity (VIX) vs commodity (GVZ, OVX) implied-volatility spikes during stress regimes.",
             "resolved_conflict_ids": [],
         }),
         candidates,
@@ -231,7 +232,9 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "https://cdn.cboe.com/data/OVX_History.csv" in org_fresh  # Full official URL preserved in registry
     assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
     assert "token=abc" not in org_fresh  # Sensitive auth token query stripped
-    assert "Exploration phase" in prompt and "Synthesis phase" in prompt
+    assert "`next_explore`" in prompt and "`synthesis_angle`" in prompt
+    assert "- Next explore: Inspect S1 (/sources/S1.txt)" in org_fresh
+    assert "- Synthesis angle: Contrast equity (VIX) vs commodity (GVZ, OVX)" in org_fresh
     assert "Continue targeted searching and reading" in org_fresh
     assert "### Recent blocked / failed attempts" in org_fresh and "[B30]" in org_fresh
     assert "Subtasks:" not in org_fresh and "Open gaps" not in org_fresh and "Latest plan" not in org_fresh
@@ -248,6 +251,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "## PREVIOUS ORGANIZED STATE" in prompt2
     assert "Inspect S1 and compute summary stats" in prompt2
     assert "Inspect S1 (/sources/S1.txt)" in prompt2
+    assert "Contrast equity (VIX) vs commodity (GVZ, OVX)" in prompt2
 
     organized2 = parse_and_validate_organized_state(
         json.dumps({

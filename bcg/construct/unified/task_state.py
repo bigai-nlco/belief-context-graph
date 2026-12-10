@@ -1276,14 +1276,18 @@ def _render_organized_task_state(
         )
     if deliv_lines:
         add(0, 0, 0, deliv_lines, deliv_refs)
-    focus = str(
-        organized.get("focus")
+    next_explore = str(
+        organized.get("next_explore")
+        or organized.get("focus")
         or organized.get("readiness_reason")
         or organized.get("strategy_note")
         or ""
     ).strip()
-    if focus:
-        add(0, 0, 1, [f"- Focus: {escape(focus, quote=False)}"], set())
+    if next_explore:
+        add(0, 0, 1, [f"- Next explore: {escape(next_explore, quote=False)}"], set())
+    synthesis_angle = str(organized.get("synthesis_angle") or "").strip()
+    if synthesis_angle:
+        add(0, 0, 2, [f"- Synthesis angle: {escape(synthesis_angle, quote=False)}"], set())
 
     # 1. Verification & conflict radar (live confidence-annotated conflicts + TSG-curated fragile claims)
     def ref_with_conf(v: int) -> str:
@@ -1469,7 +1473,12 @@ def render_task_state(
         and type(raw_org.get("as_of_node_id")) is int
         else None
     )
-    if organized is not None and (organized.get("deliverables") or organized.get("focus")):
+    if organized is not None and (
+        organized.get("deliverables")
+        or organized.get("next_explore")
+        or organized.get("synthesis_angle")
+        or organized.get("focus")
+    ):
         return _render_organized_task_state(
             state,
             nodes,
