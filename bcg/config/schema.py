@@ -109,6 +109,27 @@ class EdgeGenerationSettings(_ForbidExtra):
     fail_on_error: bool | None = None
     search_previous_turns: bool | None = None
     max_previous_windows: int | None = Field(default=None, ge=0)
+    # Modular multi-subgraph cross-source anchor edge building settings.
+    strategy: Literal["legacy", "modular_rerank"] | None = None
+    preselect_top_k: int | None = Field(default=None, ge=4)
+    tool_max_candidates: int | None = Field(default=None, ge=4)
+    tool_max_thinking: int | None = Field(default=None, ge=0)
+    tool_max_recent: int | None = Field(default=None, ge=0)
+    tool_max_recalled: int | None = Field(default=None, ge=0)
+    max_per_host: int | None = Field(default=None, ge=1)
+    allow_same_turn_cross_source: bool | None = None
+    assistant_max_candidates: int | None = Field(default=None, ge=4)
+    assistant_max_prev_tool: int | None = Field(default=None, ge=0)
+    skip_no_thinking_assistant: bool | None = None
+    max_edges_per_new_node: int | None = Field(default=None, ge=1)
+    extra_contradicts_per_new_node: int | None = Field(default=None, ge=0)
+    reranker_model: str | None = None
+    reranker_device: str | None = None
+    reranker_dtype: str | None = None
+    reranker_batch_size: int | None = Field(default=None, ge=1)
+    reranker_max_length: int | None = Field(default=None, ge=128)
+    reranker_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    dense_fallback_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class RuntimeSettings(_ForbidExtra):

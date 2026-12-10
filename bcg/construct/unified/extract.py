@@ -1886,3 +1886,210 @@ def extract_layered_relations(
         "raw_output": raw,
         "skipped": False,
     }
+
+
+def format_modular_relation_node_sets(
+    candidate_nodes: list[dict[str, Any]],
+    current_nodes: list[dict[str, Any]],
+    *,
+    step_by_node_id: dict[int, int] | None = None,
+    source_by_node_id: dict[int, str] | None = None,
+    char_budget: int | None = 18000,
+) -> tuple[str, str, set[int]]:
+    """Render candidate anchor nodes and current nodes with epistemic metadata."""
+    step_map = step_by_node_id or {}
+    source_map = source_by_node_id or {}
+
+    def _entry(node: dict[str, Any], is_current: bool) -> tuple[int, bool, str] | None:
+        node_id = node.get("id")
+        if not isinstance(node_id, int):
+            return None
+        content = (
+            node.get("decision")
+            if node.get("node_type") == "decision"
+            else node.get("belief")
+        )
+        content = str(content or node.get("belief") or node.get("decision") or "").strip()
+        if len(content) > 320:
+            content = content[:300].rstrip() + " …"
+        payload: dict[str, Any] = {
+            "id": node_id,
+            "step": int(step_map.get(node_id, 0)),
+            "role": str(node.get("role") or ""),
+        }
+        tr = node.get("task_role")
+        if tr:
+            payload["task_role"] = str(tr)
+        src = source_map.get(node_id) or str(node.get("role") or "")
+        if src:
+            payload["source"] = src
+        conf = node.get("confidence")
+        if isinstance(conf, (int, float)):
+            payload["confidence"] = round(float(conf), 3)
+        payload["content"] = content
+        return (node_id, is_current, json.dumps(payload, ensure_ascii=False))
+
+    cand_entries: list[tuple[int, bool, str]] = []
+    cur_entries: list[tuple[int, bool, str]] = []
+    for node in candidate_nodes:
+        item = _entry(node, False)
+        if item is not None:
+            cand_entries.append(item)
+    for node in current_nodes:
+        item = _entry(node, True)
+        if item is not None:
+            cur_entries.append(item)
+
+    # Preserve candidate priority ordering (highest-ranked anchors first) while
+    # keeping all current nodes intact when enforcing a character budget.
+    total = sum(len(line) + 4 for _id, _c, line in cand_entries) + sum(
+        len(line) + 4 for _id, _c, line in cur_entries
+    )
+    while char_budget is not None and cand_entries and total > char_budget:
+        _id, _c, line = cand_entries.pop()
+        total -= len(line) + 4
+    while char_budget is not None and cur_entries and total > char_budget:
+        _id, _c, line = cur_entries.pop(0)
+        total -= len(line) + 4
+
+    retained_ids = {nid for nid, _c, _l in cand_entries} | {
+        nid for nid, _c, _l in cur_entries
+    }
+
+    def _render(items: list[tuple[int, bool, str]]) -> str:
+        if not items:
+            return "[]"
+        return "[\n" + ",\n".join("  " + line for _id, _c, line in items) + "\n]"
+
+    return _render(cand_entries), _render(cur_entries), retained_ids
+
+
+def build_modular_relation_extraction_prompt(
+    *,
+    role: str,
+    candidate_nodes: str,
+    current_nodes: str,
+    graph_edges: str = "[]",
+    allow_same_turn_cross_source: bool = True,
+    max_edges_per_new_node: int = 2,
+    extra_contradicts_per_new_node: int = 1,
+) -> str:
+    """Build the modular multi-subgraph sparse hub-anchor relation prompt."""
+    is_tool = role.strip().lower() == "tool"
+    if is_tool and allow_same_turn_cross_source:
+        endpoint_rule = (
+            "1. Every relation MUST have `from` in CURRENT_NODES and `to` in either "
+            "CANDIDATE_NODES OR another node in CURRENT_NODES that has a STRICTLY DIFFERENT "
+            "non-empty external `source` (never link two CURRENT_NODES from the same source/host)."
+        )
+    else:
+        endpoint_rule = (
+            "1. Every relation MUST have `from` in CURRENT_NODES and `to` in CANDIDATE_NODES "
+            "(no current-to-current relations)."
+        )
+
+    role_guidance = (
+        "These CURRENT_NODES are newly extracted atomic tool-result facts. Link them ONLY to "
+        "specific matching anchors within the same research subtopic (or concrete cross-source "
+        "corroboration/conflicts with another current node from a different source)."
+        if is_tool
+        else "These CURRENT_NODES are substantive assistant reasoning conclusions, evidence "
+        "syntheses, or research tasks. Link each conclusion/synthesis via `depends_on` to the "
+        "specific historical factual anchor(s) it draws on (across subtopics when synthesizing), "
+        "or via `contradicts` when it challenges an earlier claim."
+    )
+
+    return (
+        "# Task\n"
+        "You are maintaining a modular, sparse Belief Context Graph for Deep Research.\n"
+        f"{role_guidance}\n\n"
+        "## Strict Anti-Hairball & Hub-Anchor Rules\n"
+        f"{endpoint_rule}\n"
+        f"2. Sparsity cap: emit at most {max_edges_per_new_node} non-contradiction relations per "
+        f"`from` node (plus at most {extra_contradicts_per_new_node} extra relation ONLY if it is "
+        "a concrete `contradicts` edge). Fewer high-signal edges are much better than many weak edges.\n"
+        "3. Hub-anchor preference: when multiple candidates make a similar point in the same "
+        "subtopic cluster, link ONLY to the single strongest / highest-confidence representative "
+        "anchor instead of linking redundantly to all of them.\n"
+        "4. No broad-topic linking: NEVER emit `supplements` merely because two nodes discuss the "
+        "same country, industry, policy domain, or general research theme. Both nodes MUST address "
+        "the same specific metric, entity, time series, mechanism, or causal claim.\n"
+        "5. Do not repeat edges already present in EXISTING_EDGES.\n\n"
+        "## Relation Types (direction matters for confidence propagation)\n"
+        "- `contradicts` (`from` = new node, `to` = historical/peer node): Use when `from` directly "
+        "negates `to`, OR reports a materially conflicting number/percentage/share/date for the same "
+        "metric, OR exposes an incompatible denominator/scope/definition, OR shows policy-vs-practice "
+        "opposition across independent sources (e.g., one source reports 42% share while another "
+        "reports 30%; or one reports legal access opened while a field study reports de facto exclusion). "
+        "PRIORITIZE surfacing genuine discrepancies as `contradicts` rather than softening them into "
+        "`supplements`, and state the exact discrepancy in `note`.\n"
+        "- `supplements` (`from` = new node, `to` = historical/peer node): Use when an INDEPENDENT "
+        "source corroborates, refines, extends the time series of, or adds concrete quantitative/"
+        "mechanistic evidence directly supporting the SAME specific claim or metric in `to`.\n"
+        "- `depends_on` (`from` = new node, `to` = historical node): Use when `from` derives from, "
+        "synthesizes, verifies, or directly answers a specific premise, definition, or open `task` in `to`.\n\n"
+        "## EXISTING_EDGES\n"
+        f"{graph_edges}\n\n"
+        "## CANDIDATE_NODES (curated historical anchors & local context)\n"
+        f"{candidate_nodes}\n\n"
+        "## CURRENT_NODES (new nodes from this turn)\n"
+        f"{current_nodes}\n\n"
+        "## Output (strict JSON only — no markdown fences, no commentary)\n"
+        '{"relations": [{"from": 133, "to": 34, "type": "supplements | contradicts | depends_on", '
+        '"note": "concise specific reason citing exact shared metric/entity or discrepancy"}]}'
+    )
+
+
+def extract_modular_relations(
+    client,
+    model: str,
+    *,
+    role: str,
+    candidate_nodes_str: str,
+    current_nodes_str: str,
+    graph_edges_str: str = "[]",
+    new_node_ids: set[int],
+    allow_same_turn_cross_source: bool = True,
+    max_edges_per_new_node: int = 2,
+    extra_contradicts_per_new_node: int = 1,
+    temperature: float = 0.0,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    classifier: DecisionClassifier | None = None,
+) -> dict[str, Any]:
+    """Run one modular hub-anchor relation extraction LLM call."""
+    prompt = build_modular_relation_extraction_prompt(
+        role=role,
+        candidate_nodes=candidate_nodes_str,
+        current_nodes=current_nodes_str,
+        graph_edges=graph_edges_str,
+        allow_same_turn_cross_source=allow_same_turn_cross_source,
+        max_edges_per_new_node=max_edges_per_new_node,
+        extra_contradicts_per_new_node=extra_contradicts_per_new_node,
+    )
+    try:
+        raw = llm.call_model(
+            client,
+            model,
+            prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+        )
+    except Exception as exc:
+        return {"relations": [], "raw_output": f"[ERROR] {exc}", "skipped": True}
+
+    parsed = llm.parse_json_response(raw)
+    parsed = parsed if isinstance(parsed, dict) else {}
+    raw_rels = parsed.get("relations", []) or []
+    relations = (
+        classifier.edges(
+            raw_rels,
+            _shown_contents(candidate_nodes_str, current_nodes_str),
+            new_node_ids,
+            role=role,
+        )
+        if classifier
+        else _clean_relations(raw_rels)
+    )
+    return {"relations": relations, "raw_output": raw, "skipped": False}

@@ -49,6 +49,17 @@ from .confidence import (
     recompute_evidence_confidence_from_node,
     relation_output_node_id,
 )
+from .edge_recall import (
+    ModularEdgePolicy,
+    are_independent_external_sources,
+    build_assistant_candidate_pool,
+    build_tool_candidate_pool,
+    enforce_sparse_edge_budget,
+    get_local_reranker,
+    is_atomic_factual_node,
+    is_substantive_thinking_node,
+    node_source_host,
+)
 from .evidence import (
     evidence_from_excerpt,
     evidence_from_sentence,
@@ -61,12 +72,14 @@ from .extract import (
     extract_compact_tool_result_nodes,
     extract_compact_tool_result_nodes_batch,
     extract_layered_relations,
+    extract_modular_relations,
     extract_nodes,
     extract_relations,
     extract_rule_tool_result_nodes,
     format_extraction_nodes,
     format_graph_edges,
     format_graph_nodes,
+    format_modular_relation_node_sets,
     format_relation_node_sets,
 )
 from .graph import BeliefGraph
@@ -161,6 +174,7 @@ class StreamOptions:
     entity_config: dict[str, Any] = field(default_factory=dict)
     confidence_config: dict[str, Any] = field(default_factory=dict)
     classification: dict[str, Any] = field(default_factory=dict)
+    edge_generation: dict[str, Any] = field(default_factory=dict)
 
     def apply_belief_graph_config(self, cfg: dict[str, Any] | None) -> None:
         """Apply shared relation-propagation settings from model_config.json."""
@@ -186,11 +200,16 @@ class StreamOptions:
         else:
             self.confidence_config = normalize_confidence_config(self.confidence_config)
         edge_cfg = cfg.get("edge_generation") or {}
-        if (
-            isinstance(edge_cfg, dict)
-            and edge_cfg.get("max_previous_windows") is not None
-        ):
-            self.max_previous_windows = max(1, int(edge_cfg["max_previous_windows"]))
+        if isinstance(edge_cfg, dict):
+            merged_edge_cfg = dict(self.edge_generation or {})
+            merged_edge_cfg.update(
+                {k: v for k, v in edge_cfg.items() if v is not None}
+            )
+            self.edge_generation = merged_edge_cfg
+            if edge_cfg.get("max_previous_windows") is not None:
+                self.max_previous_windows = max(
+                    1, int(edge_cfg["max_previous_windows"])
+                )
         runtime_cfg = cfg.get("runtime") or {}
         if (
             isinstance(runtime_cfg, dict)
@@ -264,6 +283,11 @@ class StreamOptions:
             "context_chars": self.context_chars,
             "extraction_history_turns": self.extraction_history_turns,
             "max_previous_windows": self.max_previous_windows,
+            **(
+                {"edge_generation": dict(self.edge_generation)}
+                if self.edge_generation
+                else {}
+            ),
             "reasoning_effort": self.reasoning_effort,
             "min_content_len": self.min_content_len,
             "task_state": {
@@ -327,6 +351,23 @@ class StreamingBeliefBuilder:
         )
         self.options.stance_config = normalize_stance_config(self.options.stance_config)
         self.options.entity_config = normalize_entity_config(self.options.entity_config)
+        self._edge_policy = ModularEdgePolicy.from_config(self.options.edge_generation)
+        self._edge_reasoning_effort = llm.resolve_reasoning_effort(
+            model,
+            self._edge_policy.reasoning_effort or self.options.reasoning_effort,
+        )
+        self._edge_reranker = (
+            get_local_reranker(
+                self._edge_policy.reranker_model,
+                device=self._edge_policy.reranker_device,
+                dtype=self._edge_policy.reranker_dtype,
+                batch_size=self._edge_policy.reranker_batch_size,
+                max_length=self._edge_policy.reranker_max_length,
+            )
+            if self._edge_policy.strategy == "modular_rerank"
+            and self._edge_policy.reranker_model
+            else None
+        )
         # These optional arguments remain accepted for API compatibility, but
         # Unified now obtains both metadata fields from the graph-model response.
         self.stance_classifier = stance_classifier
@@ -1596,7 +1637,36 @@ class StreamingBeliefBuilder:
                 "previous_trajectory_index"
             )
             thinking_ids = set(deterministic_report.get("thinking_node_ids") or [])
-            if surviving_new_ids and thinking_ids:
+            if self._edge_policy.strategy == "modular_rerank":
+                atomic_new_facts = [
+                    active_nodes_by_id[nid]
+                    for nid in sorted(surviving_new_ids)
+                    if nid in active_nodes_by_id
+                    and is_atomic_factual_node(active_nodes_by_id[nid])
+                ]
+                if atomic_new_facts:
+                    _t_edge = time.perf_counter()
+                    added, attempt = self._extract_modular_relations_for_turn(
+                        role="tool",
+                        turn_idx=turn_idx,
+                        flat_idx=flat_idx,
+                        active_nodes=active_nodes,
+                        active_nodes_by_id=active_nodes_by_id,
+                        active_ids=active_ids,
+                        current_nodes=atomic_new_facts,
+                        step_thinking_ids=thinking_ids,
+                        previous_tool_turn_idx=None,
+                        context_chars=opt.context_chars,
+                    )
+                    timing["edge_generation"] += time.perf_counter() - _t_edge
+                    report["edge_attempts"].append(attempt)
+                    report["raw_relation_output"] = attempt.get("raw_relation_output")
+                    relations_added += added
+                elif surviving_new_ids:
+                    report["edge_skip_reason"] = (
+                        "no atomic factual tool nodes for modular edge building"
+                    )
+            elif surviving_new_ids and thinking_ids:
                 _t_edge = time.perf_counter()
                 added, _added_cross, attempt = self._extract_relations_for_edge_window(
                     role=role,
@@ -1625,40 +1695,89 @@ class StreamingBeliefBuilder:
                     else "no current-turn nodes extracted"
                 )
         elif surviving_new_ids and role == "assistant":
-            candidate_layers: list[tuple[int, set[int]]] = []
-            for candidate_idx in range(flat_idx - 1, -1, -1):
-                previous_node_ids = self._node_ids_from_trajectory_index(
-                    active_nodes, candidate_idx
-                )
-                if not previous_node_ids:
-                    continue
-                candidate_layers.append((candidate_idx, previous_node_ids))
-                if len(candidate_layers) >= opt.max_previous_windows:
-                    break
-
-            if candidate_layers:
-                _t_edge = time.perf_counter()
-                added, attempt = self._extract_relations_for_layered_edge_window(
-                    role=role,
-                    content=content,
-                    turn_idx=turn_idx,
-                    active_nodes=active_nodes,
-                    active_ids=active_ids,
-                    surviving_new_ids=surviving_new_ids,
-                    candidate_layers=candidate_layers,
-                    context_chars=opt.context_chars,
-                )
-                timing["edge_generation"] += time.perf_counter() - _t_edge
-                report["edge_attempts"].append(attempt)
-                report["raw_relation_output"] = attempt.get("raw_relation_output")
-                report["edge_linked_previous_trajectory_index"] = attempt.get(
-                    "selected_previous_trajectory_index"
-                )
-                relations_added += added
+            if self._edge_policy.strategy == "modular_rerank":
+                substantive_new = [
+                    active_nodes_by_id[nid]
+                    for nid in sorted(surviving_new_ids)
+                    if nid in active_nodes_by_id
+                    and is_substantive_thinking_node(active_nodes_by_id[nid])
+                ]
+                if not substantive_new and self._edge_policy.skip_no_thinking_assistant:
+                    report["edge_skip_reason"] = (
+                        "skipped semantic edges on pure tool-call assistant turn (modular_rerank)"
+                    )
+                else:
+                    target_nodes = substantive_new or [
+                        active_nodes_by_id[nid]
+                        for nid in sorted(surviving_new_ids)
+                        if nid in active_nodes_by_id
+                    ]
+                    prev_tool_idx: int | None = None
+                    for candidate_idx in range(flat_idx - 1, -1, -1):
+                        if (
+                            normalize_role(
+                                str(self._trajectory[candidate_idx].get("role") or "")
+                            )
+                            == "tool"
+                            and self._node_ids_from_trajectory_index(
+                                active_nodes, candidate_idx
+                            )
+                        ):
+                            prev_tool_idx = candidate_idx
+                            break
+                    _t_edge = time.perf_counter()
+                    added, attempt = self._extract_modular_relations_for_turn(
+                        role="assistant",
+                        turn_idx=turn_idx,
+                        flat_idx=flat_idx,
+                        active_nodes=active_nodes,
+                        active_nodes_by_id=active_nodes_by_id,
+                        active_ids=active_ids,
+                        current_nodes=target_nodes,
+                        step_thinking_ids=set(),
+                        previous_tool_turn_idx=prev_tool_idx,
+                        context_chars=opt.context_chars,
+                    )
+                    timing["edge_generation"] += time.perf_counter() - _t_edge
+                    report["edge_attempts"].append(attempt)
+                    report["raw_relation_output"] = attempt.get("raw_relation_output")
+                    report["edge_linked_previous_trajectory_index"] = prev_tool_idx
+                    relations_added += added
             else:
-                report["edge_skip_reason"] = (
-                    "no non-empty previous Graph layer available for Assistant relations"
-                )
+                candidate_layers: list[tuple[int, set[int]]] = []
+                for candidate_idx in range(flat_idx - 1, -1, -1):
+                    previous_node_ids = self._node_ids_from_trajectory_index(
+                        active_nodes, candidate_idx
+                    )
+                    if not previous_node_ids:
+                        continue
+                    candidate_layers.append((candidate_idx, previous_node_ids))
+                    if len(candidate_layers) >= opt.max_previous_windows:
+                        break
+
+                if candidate_layers:
+                    _t_edge = time.perf_counter()
+                    added, attempt = self._extract_relations_for_layered_edge_window(
+                        role=role,
+                        content=content,
+                        turn_idx=turn_idx,
+                        active_nodes=active_nodes,
+                        active_ids=active_ids,
+                        surviving_new_ids=surviving_new_ids,
+                        candidate_layers=candidate_layers,
+                        context_chars=opt.context_chars,
+                    )
+                    timing["edge_generation"] += time.perf_counter() - _t_edge
+                    report["edge_attempts"].append(attempt)
+                    report["raw_relation_output"] = attempt.get("raw_relation_output")
+                    report["edge_linked_previous_trajectory_index"] = attempt.get(
+                        "selected_previous_trajectory_index"
+                    )
+                    relations_added += added
+                else:
+                    report["edge_skip_reason"] = (
+                        "no non-empty previous Graph layer available for Assistant relations"
+                    )
         elif surviving_new_ids:
             tried_prior_window = False
             linked_prior_turn = None
@@ -2364,6 +2483,248 @@ class StreamingBeliefBuilder:
         if propagation_report is not None:
             attempt_report["confidence_propagation"] = propagation_report
         return relations_added, attempt_report
+
+    def _priority_anchor_ids(self) -> set[int]:
+        """Collect backbone, verify, and active conflict node IDs as subgraph hub anchors."""
+        anchors: set[int] = set()
+        org = self.graph.task_state_organized
+        if isinstance(org, dict):
+            for key in ("backbone_finding_ids", "verify_finding_ids"):
+                for nid in org.get(key) or ():
+                    if isinstance(nid, int):
+                        anchors.add(nid)
+            for item in org.get("deliverables") or ():
+                if isinstance(item, dict):
+                    for key in ("evidence_ids", "anchor_ids", "key_node_ids"):
+                        for nid in item.get(key) or ():
+                            if isinstance(nid, int):
+                                anchors.add(nid)
+        for rel in self.graph.relations:
+            if rel.get("type") == "contradicts":
+                for key in ("from_id", "to_id"):
+                    nid = rel.get(key)
+                    if isinstance(nid, int):
+                        anchors.add(nid)
+        return anchors
+
+    def _step_number_by_node_id(self, nodes: list[dict[str, Any]]) -> dict[int, int]:
+        """Map each active node ID to its 1-based research step number (0 for user ROOT)."""
+        asst_turns = [
+            idx
+            for idx, entry in enumerate(self._trajectory)
+            if normalize_role(str(entry.get("role") or "")) == "assistant"
+        ]
+        step_by_id: dict[int, int] = {}
+        for node in nodes:
+            nid = node.get("id")
+            if not isinstance(nid, int):
+                continue
+            if normalize_role(str(node.get("role") or "")) == "user":
+                step_by_id[nid] = 0
+                continue
+            t_id = (node.get("source") or {}).get("turn_id")
+            if not isinstance(t_id, int):
+                step_by_id[nid] = len(asst_turns)
+                continue
+            step = 0
+            for idx, at in enumerate(asst_turns, start=1):
+                if at <= t_id:
+                    step = idx
+                else:
+                    break
+            step_by_id[nid] = step
+        return step_by_id
+
+    def _extract_modular_relations_for_turn(
+        self,
+        *,
+        role: str,
+        turn_idx: int,
+        flat_idx: int,
+        active_nodes: list[dict[str, Any]],
+        active_nodes_by_id: dict[int, dict[str, Any]],
+        active_ids: set,
+        current_nodes: list[dict[str, Any]],
+        step_thinking_ids: set[int],
+        previous_tool_turn_idx: int | None,
+        context_chars: int,
+    ) -> tuple[int, dict[str, Any]]:
+        """Run modular multi-subgraph candidate recall, reranking, relation LLM, and hard sparse pruning."""
+        is_tool = normalize_role(role) == "tool"
+        policy = self._edge_policy
+        priority_ids = self._priority_anchor_ids()
+
+        if is_tool:
+            candidate_ids_ordered, recall_diag = build_tool_candidate_pool(
+                new_facts=current_nodes,
+                active_nodes=active_nodes,
+                current_turn_idx=flat_idx,
+                step_thinking_ids=step_thinking_ids,
+                policy=policy,
+                embedder=self.embedder,
+                reranker=self._edge_reranker,
+                priority_anchor_ids=priority_ids,
+            )
+            strategy_name = "modular_tool_rerank"
+        else:
+            candidate_ids_ordered, recall_diag = build_assistant_candidate_pool(
+                new_thinking=current_nodes,
+                active_nodes=active_nodes,
+                current_turn_idx=flat_idx,
+                previous_tool_turn_idx=previous_tool_turn_idx,
+                policy=policy,
+                embedder=self.embedder,
+                reranker=self._edge_reranker,
+                priority_anchor_ids=priority_ids,
+            )
+            strategy_name = "modular_assistant_rerank"
+
+        current_id_set = {
+            int(n["id"]) for n in current_nodes if isinstance(n.get("id"), int)
+        }
+        allow_intra = bool(is_tool and policy.allow_same_turn_cross_source)
+        has_intra_cross_source = allow_intra and any(
+            are_independent_external_sources(current_nodes[i], current_nodes[j])
+            for i in range(len(current_nodes))
+            for j in range(i + 1, len(current_nodes))
+        )
+
+        if not candidate_ids_ordered and not has_intra_cross_source:
+            return 0, {
+                "strategy": strategy_name,
+                "previous_node_ids": [],
+                "new_node_ids": sorted(current_id_set),
+                "relations_added": 0,
+                "cross_turn_relations_added": 0,
+                "recall": recall_diag,
+                "skip_reason": "no qualified historical anchors or cross-source peer facts",
+            }
+
+        candidate_nodes_ordered = [
+            active_nodes_by_id[nid]
+            for nid in candidate_ids_ordered
+            if nid in active_nodes_by_id
+        ]
+        window_nodes = candidate_nodes_ordered + current_nodes
+        step_map = self._step_number_by_node_id(window_nodes)
+        source_map = {
+            int(n["id"]): (node_source_host(n) or str(n.get("role") or ""))
+            for n in window_nodes
+            if isinstance(n.get("id"), int)
+        }
+
+        candidate_nodes_str, current_nodes_str, displayed_ids = (
+            format_modular_relation_node_sets(
+                candidate_nodes_ordered,
+                current_nodes,
+                step_by_node_id=step_map,
+                source_by_node_id=source_map,
+                char_budget=min(int(context_chars or 18000), 18000),
+            )
+        )
+        displayed_candidate_ids = set(candidate_ids_ordered) & displayed_ids
+        displayed_new_ids = current_id_set & displayed_ids
+        edge_window_ids = displayed_candidate_ids | displayed_new_ids
+        graph_edges_str = format_graph_edges(
+            self.graph.relations,
+            keep_ids=edge_window_ids,
+            include_id=False,
+        )
+
+        edge_effort = self._edge_reasoning_effort
+        edge_max_tokens = (
+            max(int(self.max_tokens or 4096), 8192)
+            if edge_effort and edge_effort != "none"
+            else self.max_tokens
+        )
+        USAGE.set_label(f"t{turn_idx}.relations:{strategy_name}")
+        rel_res = extract_modular_relations(
+            self.client,
+            self.model,
+            role=role,
+            candidate_nodes_str=candidate_nodes_str,
+            current_nodes_str=current_nodes_str,
+            graph_edges_str=graph_edges_str,
+            new_node_ids=displayed_new_ids,
+            allow_same_turn_cross_source=allow_intra,
+            max_edges_per_new_node=policy.max_edges_per_new_node,
+            extra_contradicts_per_new_node=policy.extra_contradicts_per_new_node,
+            max_tokens=edge_max_tokens,
+            reasoning_effort=edge_effort,
+            classifier=self.classifier,
+        )
+
+        resolved = self._resolve_relations(
+            rel_res.get("relations", []),
+            {},
+            active_ids,
+            new_node_ids=displayed_new_ids,
+            previous_node_ids=displayed_candidate_ids,
+            allow_current_to_current=allow_intra,
+        )
+        pruned, prune_stats = enforce_sparse_edge_budget(
+            resolved,
+            new_ids=displayed_new_ids,
+            candidate_ids=displayed_candidate_ids,
+            nodes_by_id=active_nodes_by_id,
+            policy=policy,
+            is_tool_turn=is_tool,
+        )
+
+        before_relation_count = len(self.graph.relations)
+        relations_added = self.graph.add_relations(pruned)
+        added_relations = self.graph.relations[before_relation_count:]
+        cross_turn_added = sum(
+            1
+            for r in added_relations
+            if r.get("from_id") in displayed_new_ids
+            and r.get("to_id") in displayed_candidate_ids
+        )
+        intra_cross_source_added = sum(
+            1
+            for r in added_relations
+            if r.get("from_id") in displayed_new_ids
+            and r.get("to_id") in displayed_new_ids
+        )
+
+        seed_output_node_ids = [
+            node_id
+            for node_id in (
+                relation_output_node_id(relation) for relation in added_relations
+            )
+            if node_id is not None
+        ]
+        propagation_report = (
+            self._propagate_relation_confidences(
+                seed_output_node_ids=seed_output_node_ids,
+                step=f"relation_propagation_after_{strategy_name}",
+            )
+            if seed_output_node_ids
+            else None
+        )
+
+        attempt: dict[str, Any] = {
+            "strategy": strategy_name,
+            "previous_node_ids": [
+                nid for nid in candidate_ids_ordered if nid in displayed_candidate_ids
+            ],
+            "new_node_ids": sorted(displayed_new_ids),
+            "edge_window_ids": sorted(edge_window_ids),
+            "edge_reasoning_effort": edge_effort,
+            "relations_added": relations_added,
+            "cross_turn_relations_added": cross_turn_added,
+            "intra_turn_cross_source_added": intra_cross_source_added,
+            "recall": recall_diag,
+            "pruning": prune_stats,
+            "raw_relation_output": rel_res.get("raw_output"),
+        }
+        if propagation_report is not None:
+            attempt["confidence_propagation"] = propagation_report
+        if rel_res.get("skipped"):
+            attempt["skip_reason"] = (
+                rel_res.get("skip_reason") or "modular relation extraction skipped"
+            )
+        return relations_added, attempt
 
     def _extract_relations_for_edge_window(
         self,
