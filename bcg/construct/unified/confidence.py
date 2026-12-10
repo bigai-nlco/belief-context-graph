@@ -107,6 +107,40 @@ def normalize_confidence_config(config: dict[str, Any] | None = None) -> dict[st
                     )
                 ),
             ),
+            "supplements_weight_factor": min(
+                3.0,
+                max(
+                    0.0,
+                    _as_float(
+                        rel_raw.get("supplements_weight_factor"),
+                        rel_defaults.get(
+                            "supplements_weight_factor", _SUPPLEMENTS_WEIGHT_FACTOR
+                        ),
+                    ),
+                ),
+            ),
+            "contradicts_weight_factor": min(
+                3.0,
+                max(
+                    0.0,
+                    _as_float(
+                        rel_raw.get("contradicts_weight_factor"),
+                        rel_defaults.get("contradicts_weight_factor", 1.0),
+                    ),
+                ),
+            ),
+            "independent_supplements_cap": min(
+                5,
+                max(
+                    1,
+                    int(
+                        _as_float(
+                            rel_raw.get("independent_supplements_cap"),
+                            rel_defaults.get("independent_supplements_cap", 1),
+                        )
+                    ),
+                ),
+            ),
         }
     return merged
 
@@ -450,7 +484,13 @@ def relation_factor_contribution(
 
     weight = _relation_weight(relation, prop_cfg)
     if relation.get("type") == "supplements":
-        weight = round(weight * _SUPPLEMENTS_WEIGHT_FACTOR, 6)
+        sup_factor = float(
+            prop_cfg.get("supplements_weight_factor", _SUPPLEMENTS_WEIGHT_FACTOR)
+        )
+        weight = round(weight * sup_factor, 6)
+    elif relation.get("type") == "contradicts":
+        con_factor = float(prop_cfg.get("contradicts_weight_factor", 1.0))
+        weight = round(weight * con_factor, 6)
     available_range = 1.0 - threshold
     if available_range <= 0.0:
         return None
@@ -473,6 +513,28 @@ def relation_factor_contribution(
     }
 
 
+_INDEPENDENT_SUPPLEMENTS_DECAY = (1.0, 0.7, 0.5, 0.35, 0.25)
+
+
+def _independent_source_key(node: dict[str, Any] | None, fallback_id: int) -> str:
+    if isinstance(node, dict):
+        for key in ("source_host", "source_url", "source_id"):
+            val = str(node.get(key) or "").strip().lower()
+            if val:
+                if "://" in val:
+                    val = val.split("://", 1)[1].split("/", 1)[0]
+                return f"src:{val}"
+        sc = node.get("source_cache")
+        if isinstance(sc, dict):
+            for key in ("url", "source_id"):
+                val = str(sc.get(key) or "").strip().lower()
+                if val:
+                    if "://" in val:
+                        val = val.split("://", 1)[1].split("/", 1)[0]
+                    return f"src:{val}"
+    return f"node:{fallback_id}"
+
+
 def compute_factor_confidence(
     output_node_id: int,
     nodes_by_id: dict[int, dict[str, Any]],
@@ -481,6 +543,8 @@ def compute_factor_confidence(
     config: dict[str, Any] | None = None,
     confidence_by_id: dict[int, float] | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
+    prop_cfg = relation_propagation_config(config)
+    sup_cap = int(prop_cfg.get("independent_supplements_cap") or 1)
     contributions: list[dict[str, Any]] = []
     for relation in relations:
         signal = _relation_signal(relation)
@@ -504,7 +568,42 @@ def compute_factor_confidence(
     ]
     selected: list[dict[str, Any]] = []
     if positive:
-        selected.append(max(positive, key=lambda item: float(item["contribution"])))
+        if sup_cap <= 1:
+            selected.append(max(positive, key=lambda item: float(item["contribution"])))
+        else:
+            sup_pos = [item for item in positive if item.get("relation_type") == "supplements"]
+            other_pos = [item for item in positive if item.get("relation_type") != "supplements"]
+            # Keep strongest corroborator per distinct external source host
+            best_by_src: dict[str, dict[str, Any]] = {}
+            for item in sup_pos:
+                src_key = _independent_source_key(
+                    nodes_by_id.get(int(item["input_id"])), int(item["input_id"])
+                )
+                prev = best_by_src.get(src_key)
+                if prev is None or float(item["contribution"]) > float(prev["contribution"]):
+                    best_by_src[src_key] = item
+            ranked_sup = sorted(
+                best_by_src.values(),
+                key=lambda item: (-float(item["contribution"]), str(item.get("relation_id"))),
+            )[:sup_cap]
+            scaled_sup: list[dict[str, Any]] = []
+            sup_total = 0.0
+            for idx, item in enumerate(ranked_sup):
+                decay = _INDEPENDENT_SUPPLEMENTS_DECAY[
+                    min(idx, len(_INDEPENDENT_SUPPLEMENTS_DECAY) - 1)
+                ]
+                eff = round(float(item["contribution"]) * decay, 6)
+                scaled_sup.append({**item, "contribution": eff})
+                sup_total += eff
+            best_other = (
+                max(other_pos, key=lambda item: float(item["contribution"]))
+                if other_pos
+                else None
+            )
+            if best_other is not None and float(best_other["contribution"]) >= sup_total:
+                selected.append(best_other)
+            else:
+                selected.extend(scaled_sup)
     if negative:
         selected.append(min(negative, key=lambda item: float(item["contribution"])))
     selected.sort(

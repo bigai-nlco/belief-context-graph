@@ -297,3 +297,50 @@ def test_default_threshold_and_cross_source_supplements_guardrails() -> None:
     assert nodes[5]["factor_confidence"] == 0.0  # Procedural task target did not inflate
     assert nodes[6]["confidence"] > 0.545 and nodes[6]["factor_confidence"] > 0.0
     assert nodes[3]["confidence"] < 0.733 and nodes[3]["factor_confidence"] < 0.0
+
+
+def test_amplified_multi_source_supplements_and_contradicts_tier_crossings() -> None:
+    cfg = unified_confidence.normalize_confidence_config(
+        {
+            "relation_propagation": {
+                "supplements_weight_factor": 1.2,
+                "contradicts_weight_factor": 1.6,
+                "independent_supplements_cap": 3,
+            }
+        }
+    )
+    assert cfg["relation_propagation"]["supplements_weight_factor"] == pytest.approx(1.2)
+    assert cfg["relation_propagation"]["contradicts_weight_factor"] == pytest.approx(1.6)
+    assert cfg["relation_propagation"]["independent_supplements_cap"] == 3
+
+    nodes = {
+        # Authoritative independent corroborators & challenger
+        1: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org", source_id="S1"),
+        2: _node(0.827, role="tool", task_role="evidence", source_host="worldbank.org", source_id="S2"),
+        3: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org", source_id="S1b"),
+        4: _node(0.880, role="tool", task_role="evidence", source_host="stats.gov.cn", source_id="S3"),
+        # Target A: medium general-web node (0.545) corroborated by TWO distinct hosts -> crosses >= 0.70!
+        10: _node(0.545, role="tool", task_role="evidence", source_host="blog.example", source_id="S10"),
+        # Target B: medium general-web node (0.545) corroborated by TWO nodes from SAME host (oecd.org) -> deduplicated!
+        11: _node(0.545, role="tool", task_role="evidence", source_host="news.example", source_id="S11"),
+        # Target C: scholarly high-conf node (0.733) contradicted by official stats.gov.cn -> demoted below 0.70!
+        12: _node(0.733, role="tool", task_role="evidence", source_host="nature.com", source_id="S12"),
+    }
+    relations = [
+        {"id": 1, "from_id": 1, "to_id": 10, "type": "supplements", "note": "OECD confirms"},
+        {"id": 2, "from_id": 2, "to_id": 10, "type": "supplements", "note": "World Bank confirms"},
+        {"id": 3, "from_id": 1, "to_id": 11, "type": "supplements", "note": "OECD excerpt 1"},
+        {"id": 4, "from_id": 3, "to_id": 11, "type": "supplements", "note": "OECD excerpt 2 same host"},
+        {"id": 5, "from_id": 4, "to_id": 12, "type": "contradicts", "note": "Official data contradicts"},
+    ]
+    unified_confidence.propagate_relation_confidences(
+        nodes, relations, config=cfg, record_history=False
+    )
+
+    # 2 distinct independent hosts promote medium 0.545 across the 0.70 high-confidence tier
+    assert nodes[10]["confidence"] >= 0.70
+    # Same-host corroborators are deduplicated (strictly weaker than 2 distinct hosts)
+    assert nodes[11]["confidence"] < nodes[10]["confidence"]
+    assert nodes[11]["confidence"] < 0.70
+    # Substantive authoritative contradiction demotes 0.733 below 0.70
+    assert nodes[12]["confidence"] < 0.70

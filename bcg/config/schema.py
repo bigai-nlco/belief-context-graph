@@ -176,6 +176,9 @@ class RelationPropagationSettings(_ForbidExtra):
     input_confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     min_confidence_delta: float | None = Field(default=None, ge=0.0)
     max_iterations: int | None = Field(default=None, ge=1)
+    supplements_weight_factor: float | None = Field(default=None, ge=0.0, le=3.0)
+    contradicts_weight_factor: float | None = Field(default=None, ge=0.0, le=3.0)
+    independent_supplements_cap: int | None = Field(default=None, ge=1, le=5)
 
 
 class ConfidenceSettings(_ForbidExtra):

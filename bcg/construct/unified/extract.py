@@ -1910,6 +1910,14 @@ def format_modular_relation_node_sets(
             else node.get("belief")
         )
         content = str(content or node.get("belief") or node.get("decision") or "").strip()
+        if node.get("extraction_method") == "rule_tool_result":
+            content = re.sub(
+                r"^(?:the\s+[a-z0-9_]+\s+tool\s+returned:\s*)?(?:\[S\d+\s+https?://[^\]]+\]\s*)?",
+                "",
+                content,
+                count=1,
+                flags=re.I,
+            ).strip()
         if len(content) > 320:
             content = content[:300].rstrip() + " …"
         payload: dict[str, Any] = {
@@ -2016,15 +2024,17 @@ def build_modular_relation_extraction_prompt(
         "the same specific metric, entity, time series, mechanism, or causal claim.\n"
         "5. Do not repeat edges already present in EXISTING_EDGES.\n\n"
         "## Relation Types (direction matters for confidence propagation)\n"
-        "- `contradicts` (`from` = new node, `to` = historical/peer node): Use when `from` directly "
-        "negates `to`, OR reports a materially conflicting number/percentage/share/date for the same "
-        "metric, OR exposes an incompatible denominator/scope/definition, OR shows policy-vs-practice "
-        "opposition across independent sources (e.g., one source reports 42% share while another "
-        "reports 30%; or one reports legal access opened while a field study reports de facto exclusion). "
-        "PRIORITIZE surfacing genuine discrepancies as `contradicts` rather than softening them into "
-        "`supplements`, and state the exact discrepancy in `note`.\n"
+        "- `contradicts` (`from` = new node, `to` = historical/peer node): Use ONLY for SUBSTANTIVE "
+        "domain conflicts: direct negation, materially conflicting core statistics/percentages/shares/"
+        "denominators/geographic scopes for the same domain metric (e.g., 42% vs 30% fiscal share; "
+        "global ex-China 28% misattributed as China-specific; 30% proceeds allowance vs 95% green rule), "
+        "or opposing causal/theoretical/policy-vs-practice conclusions. NEVER use `contradicts` for "
+        "bibliographic or metadata trivia such as working-paper vs journal publication year (e.g. 2010 "
+        "vs 2014 or 2022 vs 2023), journal/venue name mismatches, or database size growth across years "
+        "(e.g. 40,000 entries earlier vs 80,000+ later — treat newer counts as `supplements`). State the "
+        "exact substantive discrepancy in `note`.\n"
         "- `supplements` (`from` = new node, `to` = historical/peer node): Use when an INDEPENDENT "
-        "source corroborates, refines, extends the time series of, or adds concrete quantitative/"
+        "source corroborates, refines, updates/extends the time series of, or adds concrete quantitative/"
         "mechanistic evidence directly supporting the SAME specific claim or metric in `to`.\n"
         "- `depends_on` (`from` = new node, `to` = historical node): Use when `from` derives from, "
         "synthesizes, verifies, or directly answers a specific premise, definition, or open `task` in `to`.\n\n"

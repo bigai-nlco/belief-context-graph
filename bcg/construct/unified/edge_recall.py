@@ -44,7 +44,33 @@ _DEFAULT_RERANK_INSTRUCTION = (
 _NON_FACTUAL_THINKING_ROLES = frozenset({"plan", "progress", "other"})
 _SUBSTANTIVE_THINKING_ROLES = frozenset({"conclusion", "evidence", "task", "decision"})
 _FACTUAL_ROLES = frozenset({"evidence", "conclusion"})
-_RULE_DUMP_METHODS = frozenset({"rule_tool_call", "rule_tool_result"})
+_SINGLE_SOURCE_READING_TOOLS = frozenset({"web_fetch", "read_source", "find_in_source"})
+_RULE_TOOL_PREFIX_RE = re.compile(
+    r"^(?:the\s+[a-z0-9_]+\s+tool\s+returned:\s*)?(?:\[S\d+\s+https?://[^\]]+\]\s*)?",
+    re.I,
+)
+_ERROR_TEXT_PREFIXES = (
+    "[tool call skipped]",
+    "[tool call blocked]",
+    "[blocked]",
+    "error:",
+    "error -",
+    "fetch unavailable",
+    "fetch failed",
+    "traceback (most recent call last)",
+    "(no readable text)",
+    "no matches found",
+    "0 matches",
+    "due to aggressive automated scraping",
+)
+_MAINTENANCE_SNIPPETS = (
+    "website and some associated back-office functions are currently unavailable",
+    "programmatic access to these sites is",
+    "access denied",
+    "403 forbidden",
+    "checking your browser before accessing",
+    "cookies must be enabled",
+)
 
 _TOK_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", re.I)
 _NUM_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
@@ -450,12 +476,60 @@ def are_independent_external_sources(a: dict[str, Any], b: dict[str, Any]) -> bo
     return ha != hb
 
 
+def clean_rule_excerpt_text(text: str) -> str:
+    """Strip repetitive ``The <tool> tool returned: [Sn url]`` wrapper from rule excerpts."""
+    return _RULE_TOOL_PREFIX_RE.sub("", (text or "").strip(), count=1).strip()
+
+
+def semantic_node_text(node: dict[str, Any], max_chars: int = 600) -> str:
+    """Clean text fed to embedding/reranker/lexical matchers."""
+    txt = node_text(node)
+    if node.get("extraction_method") == "rule_tool_result":
+        txt = clean_rule_excerpt_text(txt)
+    if max_chars > 0 and len(txt) > max_chars:
+        txt = txt[:max_chars].rstrip()
+    return txt
+
+
+def _is_excluded_rule_dump(node: dict[str, Any]) -> bool:
+    """True for procedural calls, multi-snippet search dump blobs, and error/trivial rule results.
+
+    Clean single-source reading-tool excerpts (web_fetch / read_source / find_in_source)
+    that fell back to ``rule_tool_result`` are RETAINED so deep-reading turns still
+    participate in cross-step modular edge building.
+    """
+    method = str(node.get("extraction_method") or "")
+    if method == "rule_tool_call":
+        return True
+    if method != "rule_tool_result":
+        return False
+    tool_name = str(node.get("tool_name") or "").strip().lower()
+    if tool_name not in _SINGLE_SOURCE_READING_TOOLS:
+        return True
+    items = node.get("tool_result_items")
+    if isinstance(items, list) and len(items) > 1:
+        return True
+    if not node_source_host(node):
+        return True
+    body = clean_rule_excerpt_text(node_text(node))
+    if len(body) < 50:
+        return True
+    low = body.lower()
+    if low.startswith(_ERROR_TEXT_PREFIXES):
+        return True
+    if ("returned" in low[:80] and "result(s)" in low[:100]) or any(
+        s in low[:240] for s in _MAINTENANCE_SNIPPETS
+    ):
+        return True
+    return False
+
+
 def is_atomic_factual_node(node: dict[str, Any]) -> bool:
-    """True for substantive atomic facts/conclusions (excluding ROOT and rule dump blobs)."""
+    """True for substantive atomic facts/conclusions (excluding ROOT and multi-snippet dump blobs)."""
     role = str(node.get("role") or "").strip().lower()
     if role == "user":
         return False
-    if node.get("extraction_method") in _RULE_DUMP_METHODS:
+    if _is_excluded_rule_dump(node):
         return False
     if node.get("node_type") == "decision":
         return True
@@ -577,7 +651,7 @@ def build_tool_candidate_pool(
     }
 
     # Pre-compute lexical features for new facts
-    q_texts = [node_text(n) for n in new_facts]
+    q_texts = [semantic_node_text(n) for n in new_facts]
     q_toks = [_tokens(t) for t in q_texts]
     q_ents = [_entities(n) for n in new_facts]
     q_nums = [_numbers(t) for t in q_texts]
@@ -629,7 +703,7 @@ def build_tool_candidate_pool(
 
     # Compute dense vectors once for new_facts + hist_facts
     t_emb0 = time.perf_counter()
-    h_texts = [node_text(n) for n in hist_facts]
+    h_texts = [semantic_node_text(n) for n in hist_facts]
     all_vecs = _safe_embed(embedder, q_texts + h_texts, purpose="modular_edge_recall")
     embed_ms = (time.perf_counter() - t_emb0) * 1000.0
     if all_vecs is not None:
@@ -727,7 +801,7 @@ def build_tool_candidate_pool(
     if preselected and reranker is not None:
         try:
             pairs = [
-                (q_texts[qi], node_text(nodes_by_id[hid]))
+                (q_texts[qi], semantic_node_text(nodes_by_id[hid]))
                 for qi, hid, _cos, _lh, _ps in preselected
             ]
             rscores = reranker.score_pairs(pairs)
@@ -855,7 +929,7 @@ def build_assistant_candidate_pool(
         and int(n["id"]) not in new_ids
         and int((n.get("source") or {}).get("turn_id") or -1) < current_turn_idx
         and str(n.get("role") or "").strip().lower() != "user"
-        and n.get("extraction_method") not in _RULE_DUMP_METHODS
+        and not _is_excluded_rule_dump(n)
         and (is_atomic_factual_node(n) or n.get("task_role") == "task")
     ]
 
@@ -876,12 +950,12 @@ def build_assistant_candidate_pool(
             "total_recall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
-    q_texts = [node_text(n) for n in new_thinking]
+    q_texts = [semantic_node_text(n) for n in new_thinking]
     q_toks = [_tokens(t) for t in q_texts]
     q_ents = [_entities(n) for n in new_thinking]
     q_nums = [_numbers(t) for t in q_texts]
 
-    h_texts = [node_text(n) for n in hist_non_user]
+    h_texts = [semantic_node_text(n) for n in hist_non_user]
     t_emb0 = time.perf_counter()
     all_vecs = _safe_embed(
         embedder, q_texts + h_texts, purpose="modular_assistant_edge_recall"
@@ -962,7 +1036,7 @@ def build_assistant_candidate_pool(
     if preselected and reranker is not None:
         try:
             pairs = [
-                (q_texts[qi], node_text(nodes_by_id[hid]))
+                (q_texts[qi], semantic_node_text(nodes_by_id[hid]))
                 for qi, hid, _cos, _lh, _ps in preselected
             ]
             rscores = reranker.score_pairs(pairs)

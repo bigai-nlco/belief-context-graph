@@ -13,7 +13,10 @@ from bcg.construct.unified.edge_recall import (
     build_assistant_candidate_pool,
     build_tool_candidate_pool,
     enforce_sparse_edge_budget,
+    is_atomic_factual_node,
+    semantic_node_text,
 )
+from bcg.construct.unified.extract import build_modular_relation_extraction_prompt
 from bcg.construct.unified.stream import StreamOptions, StreamingBeliefBuilder
 
 
@@ -396,3 +399,59 @@ def test_stream_builder_modular_skips_no_thinking_assistant_and_links_no_thinkin
     old_fact = builder.graph.beliefs[contra_edges[0]["to_id"]]
     assert old_fact["confidence"] < old_fact["initial_confidence"]
     assert any(a.get("strategy") == "modular_tool_rerank" for a in (r_tool2.get("edge_attempts") or []))
+
+
+def test_rule_tool_result_filter_retains_clean_single_source_reads_and_excludes_noise():
+    # Clean single-source deep reads MUST be kept as atomic factual nodes
+    clean_fetch = _make_node(
+        101,
+        turn_id=4,
+        extraction_method="rule_tool_result",
+        host="oqmd.org",
+        belief=(
+            "The web_fetch tool returned: [S16 https://oqmd.org/] "
+            "The OQMD is a database of DFT calculated thermodynamic properties of 1,407,395 materials."
+        ),
+    )
+    clean_fetch["tool_name"] = "web_fetch"
+    assert is_atomic_factual_node(clean_fetch) is True
+    assert semantic_node_text(clean_fetch).startswith("The OQMD is a database")
+
+    clean_read = _make_node(
+        102,
+        turn_id=5,
+        extraction_method="rule_tool_result",
+        host="climatepolicyinitiative.org",
+        belief=(
+            "The read_source tool returned: [S1 https://climatepolicyinitiative.org/report.pdf] "
+            "L1500: Green bonds are exempt from issuance quotas and granted special review."
+        ),
+    )
+    clean_read["tool_name"] = "read_source"
+    assert is_atomic_factual_node(clean_read) is True
+
+    # Multi-snippet web_search, python output, errors, empty reads, anti-bot pages MUST be excluded
+    noisy_cases = [
+        ("web_search", "worldbank.org", "The web_search tool returned 10 result(s) about green bonds in China."),
+        ("run_python_code", "local", "The run_python_code tool returned: mean=42.1 std=3.2 median=41.5 across 120 samples."),
+        ("web_fetch", "", "The web_fetch tool returned: [tool call skipped] exceeded the per-turn tool-call cap of 5."),
+        ("web_fetch", "", "The web_fetch tool returned: Fetch unavailable (HTTP 403)."),
+        ("find_in_source", "climatebonds.net", "The find_in_source tool returned: [S3 https://www.climatebonds.net/r.pdf] (no readable text)"),
+        ("web_fetch", "pmc.ncbi.nlm.nih.gov", "The web_fetch tool returned: [S9 https://pmc.ncbi.nlm.nih.gov/a] Checking your browser before accessing pmc.ncbi.nlm.nih.gov"),
+        ("web_fetch", "pubmed.ncbi.nlm.nih.gov", "The web_fetch tool returned: [S9 https://pubmed.ncbi.nlm.nih.gov/a] Cookies must be enabled to continue viewing this site."),
+    ]
+    for idx, (tool_name, host, belief) in enumerate(noisy_cases, start=200):
+        node = _make_node(idx, turn_id=6, extraction_method="rule_tool_result", host=host, belief=belief)
+        node["tool_name"] = tool_name
+        assert is_atomic_factual_node(node) is False, f"Expected excluded: {tool_name} / {belief[:50]}"
+
+
+def test_modular_prompt_excludes_bibliographic_and_growth_contradicts():
+    prompt = build_modular_relation_extraction_prompt(
+        role="tool",
+        candidate_nodes="[]",
+        current_nodes="[]",
+    )
+    assert "SUBSTANTIVE domain conflicts" in prompt
+    assert "bibliographic or metadata trivia" in prompt
+    assert "database size growth" in prompt
