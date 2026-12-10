@@ -198,6 +198,7 @@ class BCGSettings:
     compaction_task_state_hops: int = 2
     compaction_route: str = "legacy"
     step_block_style: str = "v1"
+    explicit_step_thought: bool = False
     input_limit_tokens: int = 0
     workspace_interval: int = 4
     ingest_chunk_turns: int = 0
@@ -287,6 +288,10 @@ class BCGSettings:
             step_block_style=str(
                 cfg.get("step_block_style", os.environ.get("BCG_STEP_BLOCK_STYLE", cls.step_block_style))
             ).strip().lower(),
+            explicit_step_thought=parse_bool_flag(
+                cfg.get("explicit_step_thought", os.environ.get("BCG_EXPLICIT_STEP_THOUGHT", False)),
+                name="BCG_EXPLICIT_STEP_THOUGHT",
+            ),
             input_limit_tokens=int(cfg.get("input_limit_tokens") or agent.get("max_input_tokens") or 0),
             workspace_interval=max(1, int(cfg.get("workspace_interval", os.environ.get("BCG_WORKSPACE_INTERVAL", 4)))),
             ingest_chunk_turns=max(0, int(cfg.get("ingest_chunk_turns", os.environ.get("BCG_INGEST_CHUNK_TURNS", 0)))),
@@ -471,9 +476,17 @@ def _build_compaction_context_guide(
                 "tracked in <task_state>."
             )
         )
+        thought_line = (
+            "Before issuing tool calls on EVERY research step, first write 1–2 concise sentences of "
+            "visible reasoning stating the key finding, conflict, or gap you just noticed and the "
+            "exact goal of your next tool call(s).\n"
+            if settings.explicit_step_thought
+            else ""
+        )
         return (
             "<context_blocks_guide>\n"
             f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
+            f"{thought_line}"
             "The trailing <task_state> developer message provides live propagated confidence tiers, "
             "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
             "backbone, the Cached sources full-URL registry (/sources/Sx.txt), and deduplicated failed attempts.\n"

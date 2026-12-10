@@ -977,6 +977,17 @@ class StreamingBeliefBuilder:
             assistant_content,
             flags=re.DOTALL | re.IGNORECASE,
         )
+        # Capture explicit visible pre-tool prose emitted alongside tool calls so
+        # ReAct Thought text enters the assistant thinking layer cleanly even when
+        # provider reasoning summary is empty.
+        non_tool_prose = re.sub(
+            r"<thinking>.*?</thinking>|<tool_call>.*?</tool_call>",
+            "",
+            assistant_content,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+        if non_tool_prose:
+            thinking_blocks.append(f"<thinking>\n{non_tool_prose}\n</thinking>")
         tool_call_content = "\n".join(call.excerpt for call in calls)
         if calls:
             tool_call_result = extract_nodes(
