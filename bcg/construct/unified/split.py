@@ -31,6 +31,8 @@ class Sentence:
 
 # Sentence-final punctuation possibly followed by closing quotes/brackets.
 _SENT_END_RE = re.compile(r'[.!?。！？；;…]+[\'"”’\)\]）】」』]*')
+# Fullwidth CJK sentence-ending marks do not require trailing whitespace.
+_CJK_SENT_END_CHARS = frozenset("。！？；")
 _MIN_FRAGMENT_LEN = 4  # fragments shorter than this merge into a neighbour
 
 # Agent / XML-ish tags (e.g. <think>, </think>, <tool_call>, <tool_response>,
@@ -82,7 +84,13 @@ def split_sentences(text: str) -> list[Sentence]:
     cuts = set()
     for m in _SENT_END_RE.finditer(text):
         e = m.end()
-        if e >= len(text) or text[e].isspace():
+        token = m.group(0)
+        if (
+            e >= len(text)
+            or text[e].isspace()
+            or any(ch in _CJK_SENT_END_CHARS for ch in token)
+            or "……" in token
+        ):
             cuts.add(e)
     for m in re.finditer(r"\n", text):
         cuts.add(m.start() + 1)

@@ -43,6 +43,7 @@ class SemanticChunk:
 
 
 _SENT_END_RE = re.compile(r'[.!?。！？；;…]+[\'"”’\)\]）】」』]*')
+_CJK_SENT_END_CHARS = frozenset("。！？；")
 _MIN_FRAGMENT_LEN = 4
 _TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9_]*(?:\s+[^<>]*?)?\s*/?>")
 
@@ -75,7 +76,13 @@ def split_sentences(text: str) -> list[Sentence]:
     cuts = set()
     for match in _SENT_END_RE.finditer(text):
         end = match.end()
-        if end >= len(text) or text[end].isspace():
+        token = match.group(0)
+        if (
+            end >= len(text)
+            or text[end].isspace()
+            or any(ch in _CJK_SENT_END_CHARS for ch in token)
+            or "……" in token
+        ):
             cuts.add(end)
     for match in re.finditer(r"\n", text):
         cuts.add(match.start() + 1)
