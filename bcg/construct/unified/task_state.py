@@ -13,7 +13,7 @@ from collections import Counter, deque
 from collections.abc import Collection, Sequence
 from html import escape
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 ANCHOR_ROLES = frozenset({"task"})
 TASK_ROLES = ANCHOR_ROLES | {"plan", "evidence", "progress", "conclusion", "other"}
@@ -1124,8 +1124,31 @@ def collect_failed_attempts(
     return formatted, [a[0] for a in raw_attempts]
 
 
+_SENSITIVE_OR_TRACKING_QUERY_KEYS = frozenset({
+    "token", "access_token", "auth", "sig", "signature", "api_key", "apikey",
+    "expires", "exp", "fbclid", "gclid", "mc_cid", "mc_eid",
+})
+
+
+def _clean_display_url(url: str) -> str:
+    """Keep the full official URL while stripping ephemeral auth/tracking query parameters."""
+    raw = (url or "").strip()
+    if not raw or "?" not in raw:
+        return raw
+    try:
+        parsed = urlsplit(raw)
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k.lower() not in _SENSITIVE_OR_TRACKING_QUERY_KEYS and not k.lower().startswith("utm_")
+        ]
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(kept, doseq=True), parsed.fragment))
+    except ValueError:
+        return raw
+
+
 def _format_cached_source_line(entry: dict[str, Any]) -> str:
-    """Render one cached-source registry bullet shared by organized and fallback task states."""
+    """Render one cached-source registry bullet with full official URL (single-point Sx↔URL binding)."""
     meta_parts: list[str] = []
     if entry["python_path"]:
         meta_parts.append(entry["python_path"])
@@ -1136,7 +1159,19 @@ def _format_cached_source_line(entry: dict[str, Any]) -> str:
     elif entry["preview_truncated"]:
         meta_parts.append("preview only — unread")
     meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
-    suffix = f": {escape(entry['label'], quote=False)}" if entry["label"] else ""
+    raw_url = str(entry.get("url") or "").strip()
+    clean_url = _clean_display_url(raw_url)
+    clean_title = " ".join(str(entry.get("title") or "").split()).strip()
+    has_distinct_title = bool(clean_title) and clean_title != raw_url and not clean_title.startswith(("http://", "https://"))
+    if has_distinct_title and clean_url:
+        short_title = clean_title[:70].rstrip()
+        suffix = f": {escape(short_title, quote=False)} — {escape(clean_url, quote=False)}"
+    elif clean_url:
+        suffix = f" — {escape(clean_url, quote=False)}"
+    elif entry.get("label"):
+        suffix = f": {escape(entry['label'], quote=False)}"
+    else:
+        suffix = ""
     return f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"
 
 
@@ -1175,13 +1210,21 @@ def _render_organized_task_state(
         header = (
             "## Task state\n"
             f"Live BCG reasoning state ({freshness}). "
-            "Confidence tiers reflect propagated source authority and graph relations; rely on high-confidence findings to synthesize clear causal mechanisms, structural trends, and comparative conclusions, and cross-check only genuinely low-confidence or conflicted items."
+            "Confidence tiers reflect propagated source authority and graph relations. "
+            "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
+            "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
+            "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
+            "and cross-check only genuinely low-confidence or conflicted items."
         )
     else:
         header = (
             "## Task state\n"
             "Live BCG reasoning state. "
-            "Confidence tiers reflect propagated source authority and graph relations; rely on high-confidence findings to synthesize clear causal mechanisms, structural trends, and comparative conclusions, and cross-check only genuinely low-confidence or conflicted items."
+            "Confidence tiers reflect propagated source authority and graph relations. "
+            "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
+            "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
+            "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
+            "and cross-check only genuinely low-confidence or conflicted items."
         )
 
     resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}

@@ -39,6 +39,12 @@ class RichTaskGraph(TaskGraph):
                     f"Verified finding on {topic} cohort{n['id']}: metric {n['id']}.5% "
                     f"[S{n['id']} https://example.org/doc/{n['id']}]."
                 )
+                n["source_cache"] = {
+                    "source_id": f"S{n['id']}",
+                    "url": f"https://example.org/doc/{n['id']}",
+                    "python_path": f"/sources/S{n['id']}.txt",
+                    "total_lines": 50,
+                }
                 n["entities"] = ["StVG §18", f"Study{n['id'] % 3}"]
             elif n.get("role") == "assistant" and n["id"] % 4 == 0:
                 n["task_role"] = "conclusion"
@@ -76,9 +82,10 @@ async def test_route_c_delta_stream_prefix_is_strictly_append_only(tmp_path) -> 
     assert ev6["evicted_steps"] == 4
     blocks6 = [m["content"] for m in res6 if str(m.get("content", "")).startswith("<belief_graph>")]
     assert len(blocks6) == 4
-    # Must omit verbose confidence adjectives & keep [Sx url] distilled facts.
+    # Must omit verbose confidence adjectives; findings carry [Sx] while <task_state> holds full URLs.
     assert all("confidence" not in b.lower() for b in blocks6)
-    assert any("https://example.org/doc/" in b for b in blocks6)
+    assert any("[S" in b for b in blocks6)
+    assert "https://example.org/doc/" in str((ev6.get("task_state_message") or {}).get("content") or "")
 
     # Between checkpoints (step 7 -> still checkpoint 4): ENTIRE res6 prefix is an exact prefix of res7!
     h7 = [*h6, *step(6)]
@@ -447,7 +454,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         if m.get("role") == "system":
             continue
         if m.get("role") == "user" and c.startswith("<belief_graph>"):
-            first_step_line = [ln for ln in c.splitlines() if ln.startswith("Step ")][0]
+            first_step_line = [ln for ln in c.splitlines() if ln.startswith("## Step ")][0].removeprefix("## ")
             markers.append(f"BG:{first_step_line}")
         elif m.get("role") == "developer" and c.startswith("<task_state>"):
             markers.append("TS")
@@ -645,19 +652,21 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
 
     block, kept_nids, kept_rids = _render_immutable_step_delta(4, step4_ids, nodes, rels, node_steps=node_steps)
 
-    # Hierarchical v1 structure + substantive Thought only (plan dropped) + compact actions + BLOCKED folding
-    assert block.startswith("<belief_graph>\nStep 4\n")
-    assert "  Thought:\n" in block
+    # Markdown B1 structure: ## Step N, ### Thought (plan dropped), ### Actions & Findings
+    assert block.startswith("<belief_graph>\n## Step 4\n")
+    assert "### Thought\n" in block
+    assert "### Actions & Findings\n" in block
+    assert "Findings:\n" not in block  # No redundant per-action Findings: wrapper
     assert "[B20]" not in block  # procedural plan dropped
     assert "[B31]" not in block  # HTTP 403 failed stub dropped
-    assert "[B21] Provisional share is 43%." in block
-    assert "[B29] Establish official 2021 budget denominator." in block
-    assert '  - [B22] web_fetch "https://mof.gov.cn/2021.html"' in block
-    assert "  - [B23] read_source S1 L10-45" in block
-    assert '  - [B24] web_fetch "https://paywall.example/doc" → BLOCKED' in block
-    assert "[B27]" not in block and 27 not in kept_nids  # redundant blocked result suppressed
-    # B26 paired under B23 via depends_on even without tool_call_id
-    assert "  - [B23] read_source S1 L10-45\n    Findings:\n      [B26]" in block
+    assert "- [B21] Provisional share is 43%." in block
+    assert "- [B29] Establish official 2021 budget denominator." in block
+    # Explicit web_fetch -> [S2] binding; read_source S1 already names S1 so no redundant arrow
+    assert '- [B22] web_fetch "https://mof.gov.cn/2021.html" → [S2]' in block
+    assert "- [B23] read_source S1 L10-45\n  - [B26]" in block
+    # Blocked/empty action [B24] and blocked result [B27] are omitted from <belief_graph> (tracked in <task_state>)
+    assert "[B24]" not in block and 24 not in kept_nids
+    assert "[B27]" not in block and 27 not in kept_nids
 
     # Zero mutable confidence labels
     assert "confidence" not in block.lower()
@@ -671,9 +680,10 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     assert "[B25] contradicts [B21]: Official MOF figure revises provisional estimate.; [B25] supplements [B10] (Step 3))" in block
     assert "Verbose supplement prose" not in block
 
-    # Step-level URL dedup: B25's S2 URL is already in web_fetch B22 -> [S2]; B26 keeps full [S1 url], B30 shortens to [S1]
+    # Unified [Sx] tags on all cached-source findings (full URLs live in web_fetch line & <task_state> Cached sources)
     assert "[S2]" in block and "[S2 https://mof.gov.cn/2021.html]" not in block
-    assert block.count("https://lincolninst.edu/paper") == 1
+    assert "https://lincolninst.edu/paper" not in block
+    assert "Land share rose to 43.5% in 2008. [S1]" in block
     assert "Owner-occupied housing was excluded from tax base. [S1]" in block
     assert "rand.org/search-snippet-only" not in block
 
@@ -682,6 +692,39 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     nodes[21]["confidence"] = 0.92
     block_after, _, _ = _render_immutable_step_delta(4, step4_ids, nodes, rels, node_steps=node_steps)
     assert block_after == block
+
+    # All-failed / blocked step with zero substantive thoughts or findings is omitted completely ("")
+    empty_block, empty_nids, empty_rids = _render_immutable_step_delta(9, [24, 27, 31], nodes, rels, node_steps=node_steps)
+    assert empty_block == "" and empty_nids == [] and empty_rids == []
+
+    # Rule-fallback wrapper prefix is stripped and long un-distilled dumps are capped cleanly
+    rule_nodes = {
+        40: {"id": 40, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search",
+             "tool_call_id": "tc_r", "tool_arguments": {"query": "green bond"}, "belief": 'web_search "green bond"', "source": {"turn_id": 10}},
+        41: {"id": 41, "role": "tool", "task_role": "evidence", "extraction_method": "rule_tool_result",
+             "tool_name": "web_search", "tool_call_id": "tc_r",
+             "belief": "The web_search tool returned 9 result(s). The bounded graph summary contains: " + ("detail " * 80),
+             "source": {"turn_id": 11}},
+    }
+    rule_block, _, _ = _render_immutable_step_delta(5, [40, 41], rule_nodes, [], node_steps={40: 5, 41: 5})
+    assert "The web_search tool returned" not in rule_block
+    assert "bounded graph summary contains" not in rule_block
+    assert "..." in rule_block
+
+    # Cache-safe cross-step duplicate pruning skips repeated findings from earlier frozen steps
+    dup_nodes = {
+        50: {"id": 50, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search",
+             "tool_call_id": "tc_d", "tool_arguments": {"query": "18 agencies"}, "belief": 'web_search "18 agencies"', "source": {"turn_id": 12}},
+        51: {"id": 51, "role": "tool", "task_role": "evidence", "tool_name": "web_search", "tool_call_id": "tc_d",
+             "belief": "Green Bond Standards Committee designated 18 agencies as official green bond reviewers in China.",
+             "source": {"turn_id": 13}},
+    }
+    prior_sigs = [{"green", "bond", "standards", "committee", "designated", "agencies", "official", "reviewers", "china"}]
+    dup_block, dup_nids, _ = _render_immutable_step_delta(
+        6, [50, 51], dup_nodes, [], node_steps={50: 6, 51: 6},
+        prior_finding_sigs=prior_sigs, prior_source_ids=set(),
+    )
+    assert dup_block == "" and dup_nids == []
 
     # Legacy render_v1_block defaults remain 100% backward compatible (confidence + full edges kept)
     legacy_block, legacy_rids = render_v1_block(nodes, step4_ids, rels, allow_external_edges=True, absolute_step=4)

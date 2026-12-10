@@ -463,11 +463,12 @@ def _build_compaction_context_guide(
             "supplements, contradicts)."
             if settings.step_block_style == "flat"
             else (
-                "Each <belief_graph> block uses chronological Step N headings with Thought: nodes, "
-                "compact tool actions (→ BLOCKED marks unsuccessful calls), paired Findings: "
-                "carrying [Sx url] provenance, and inline semantic relations ([Bfrom] "
-                "depends_on|supplements|contradicts [Bto]: note; cross-step targets are tagged "
-                "with (Step K) or (user request))."
+                "Each <belief_graph> block uses Markdown headings (## Step N, optional ### Thought, "
+                "and ### Actions & Findings), pairing compact actions (web_fetch \"url\" → [Sx]) "
+                "with indented finding bullets tagged [Sx] and inline semantic relations ([Bfrom] "
+                "depends_on|supplements|contradicts [Bto]: note; cross-step targets carry (Step K) "
+                "or (user request)). Empty or all-failed steps are omitted from <belief_graph> and "
+                "tracked in <task_state>."
             )
         )
         return (
@@ -475,7 +476,7 @@ def _build_compaction_context_guide(
             f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
             "The trailing <task_state> developer message provides live propagated confidence tiers, "
             "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
-            "backbone, cached sources (/sources/Sx.txt), and deduplicated failed attempts.\n"
+            "backbone, the Cached sources full-URL registry (/sources/Sx.txt), and deduplicated failed attempts.\n"
             "When a cached source is marked 'preview only — unread' or you need exact methodology, "
             "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
             "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "

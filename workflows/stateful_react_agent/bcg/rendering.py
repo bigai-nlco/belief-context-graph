@@ -193,6 +193,11 @@ def styled_node_line(node: dict[str, Any], style: str = "v0") -> str:
 
 _MECHANICAL_SAME_SOURCE_RE = re.compile(r"^\[(?:same_source|reuses_source|reuses_url)[:\]]", re.I)
 _SC_URL_TAG_RE = re.compile(r"\[(S\d{1,3})\s+(https?://[^\]]+)\]")
+_RULE_WRAPPER_PREFIX_RE = re.compile(
+    r"^The\s+\w+\s+tool\s+returned(?:\s+\d+\s+result\(s\)\.?\s*(?:The bounded graph summary contains:)?|\s*:)\s*",
+    re.I,
+)
+_RULE_RESULT_MAX_CHARS = 320
 
 
 def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str | None:
@@ -241,6 +246,17 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
     return None
 
 
+def _clean_rule_result_body(node: dict[str, Any], raw_body: str) -> str:
+    """Strip noisy rule-fallback tool-wrapper boilerplate and cap un-distilled dumps."""
+    cleaned = _RULE_WRAPPER_PREFIX_RE.sub("", raw_body).strip() or raw_body
+    if node.get("extraction_method") != "rule_tool_result":
+        return cleaned
+    compact = " ".join(cleaned.split()).strip()
+    if len(compact) <= _RULE_RESULT_MAX_CHARS:
+        return compact
+    return compact[: _RULE_RESULT_MAX_CHARS - 3].rstrip() + "..."
+
+
 def _format_v1_node_body(
     node: dict[str, Any],
     content: str,
@@ -248,9 +264,11 @@ def _format_v1_node_body(
     action: bool,
     compact_actions: bool,
     append_missing_source_cache: bool,
+    compact_source_tags: bool,
+    clean_rule_results: bool,
     seen_source_urls: set[str] | None,
 ) -> str:
-    """Format the textual body of a v1 node (compact action or URL-deduped finding)."""
+    """Format the textual body of a v1 node (compact action or clean finding)."""
     if action:
         info = classify_node(node)
         if compact_actions:
@@ -266,8 +284,10 @@ def _format_v1_node_body(
             return f'{tool} "{escape(query, quote=False)}"'
         return escape(content, quote=False)
 
-    raw_body = content
-    if seen_source_urls is not None:
+    raw_body = _clean_rule_result_body(node, content) if clean_rule_results else content
+    if compact_source_tags:
+        raw_body = _SC_URL_TAG_RE.sub(r"[\1]", raw_body)
+    elif seen_source_urls is not None:
         def _dedup_sc(match: re.Match[str]) -> str:
             sid_m, url_m = match.group(1), match.group(2).strip()
             if url_m in seen_source_urls:
@@ -285,15 +305,18 @@ def _format_v1_node_body(
     sid = str(sc.get("source_id") or "").strip()
     if not sid or f"[{sid}" in body or f"({sid}" in body:
         return body
-    url = str(sc.get("url") or "").strip()
-    if seen_source_urls is not None and url:
-        if url in seen_source_urls:
-            sid_tag = sid
-        else:
-            seen_source_urls.add(url)
-            sid_tag = f"{sid} {url}"
+    if compact_source_tags:
+        sid_tag = sid
     else:
-        sid_tag = f"{sid} {url}".strip()
+        url = str(sc.get("url") or "").strip()
+        if seen_source_urls is not None and url:
+            if url in seen_source_urls:
+                sid_tag = sid
+            else:
+                seen_source_urls.add(url)
+                sid_tag = f"{sid} {url}"
+        else:
+            sid_tag = f"{sid} {url}".strip()
     return f"{body} [{escape(sid_tag, quote=False)}]"
 
 
@@ -332,6 +355,8 @@ def v1_node_line(
     max_edge_note_chars: int | None = None,
     note_edge_types: Collection[str] | None = None,
     append_missing_source_cache: bool = False,
+    compact_source_tags: bool = False,
+    clean_rule_results: bool = False,
     edge_target_labels: dict[int, str] | None = None,
     seen_source_urls: set[str] | None = None,
 ) -> str:
@@ -349,6 +374,8 @@ def v1_node_line(
         action=action,
         compact_actions=compact_actions,
         append_missing_source_cache=append_missing_source_cache,
+        compact_source_tags=compact_source_tags,
+        clean_rule_results=clean_rule_results,
         seen_source_urls=seen_source_urls,
     )
     label = confidence_label(node) if include_confidence else None
@@ -402,6 +429,10 @@ def render_v1_block(
     note_edge_types: Collection[str] | None = None,
     append_missing_source_cache: bool = False,
     dedup_step_urls: bool = False,
+    compact_source_tags: bool = False,
+    clean_rule_results: bool = False,
+    markdown_layout: bool = False,
+    omit_empty_actions: bool = False,
     edge_target_labels: dict[int, str] | None = None,
 ) -> tuple[str, list[int]]:
     """Chronological step -> assistant thought -> calls -> paired tool findings.
@@ -523,37 +554,94 @@ def render_v1_block(
             max_edge_note_chars=max_edge_note_chars,
             note_edge_types=note_edge_types,
             append_missing_source_cache=append_missing_source_cache,
+            compact_source_tags=compact_source_tags,
+            clean_rule_results=clean_rule_results,
             edge_target_labels=edge_target_labels,
             seen_source_urls=seen_urls,
         )
 
+    def _action_source_suffix(action_id: int) -> str:
+        args = nodes[action_id].get("tool_arguments")
+        action_sid = str(args.get("source_id") or "").strip() if isinstance(args, dict) else ""
+        sids: list[str] = []
+        for rid in paired[action_id]:
+            sc = nodes[rid].get("source_cache")
+            sid = str(sc.get("source_id") or "").strip() if isinstance(sc, dict) else ""
+            if sid and sid != action_sid and sid not in sids:
+                sids.append(sid)
+        if not sids:
+            return ""
+        return " → " + " ".join(f"[{escape(sid, quote=False)}]" for sid in sids)
+
     lines = ["<belief_graph>"]
+    rendered_ids: set[int] = set()
+    any_step_rendered = False
     for index in range(len(assistant_turns)):
         members = [i for i in visible if step_for(i) == index]
         if not members:
             continue
-        step_seen_urls: set[str] | None = set() if dedup_step_urls else None
+        step_contexts = [i for i in context_ids if i in members]
+        step_thoughts = [i for i in thought_ids if i in members]
+        step_actions = [
+            i for i in action_ids
+            if i in members and (not omit_empty_actions or bool(paired[i]))
+        ]
+        step_orphans = [rid for rid in orphan_results if rid in members]
+        if markdown_layout and not (step_contexts or step_thoughts or step_actions or step_orphans):
+            continue
+
+        any_step_rendered = True
+        step_seen_urls: set[str] | None = set() if (dedup_step_urls and not compact_source_tags) else None
         if step_seen_urls is not None:
-            for aid in action_ids:
-                if aid in members:
-                    args = nodes[aid].get("tool_arguments")
-                    if isinstance(args, dict) and isinstance(args.get("url"), str) and args["url"].strip():
-                        step_seen_urls.add(args["url"].strip())
-        lines.append(f"Step {absolute_step}" if absolute_step is not None else f"Step t-{len(assistant_turns) - index}")
-        if any(i in members for i in context_ids):
+            for aid in step_actions:
+                args = nodes[aid].get("tool_arguments")
+                if isinstance(args, dict) and isinstance(args.get("url"), str) and args["url"].strip():
+                    step_seen_urls.add(args["url"].strip())
+
+        step_label = f"Step {absolute_step}" if absolute_step is not None else f"Step t-{len(assistant_turns) - index}"
+        if markdown_layout:
+            lines.append(f"## {step_label}")
+            if step_contexts:
+                lines.append("### Context")
+                for i in step_contexts:
+                    rendered_ids.add(i)
+                    lines.append("- " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n  "))
+            if step_thoughts:
+                lines.append("### Thought")
+                for i in step_thoughts:
+                    rendered_ids.add(i)
+                    lines.append("- " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n  "))
+            if step_actions or step_orphans:
+                lines.append("### Actions & Findings")
+                for i in step_actions:
+                    rendered_ids.add(i)
+                    line = _fmt_node(i, action=True)
+                    src_tag = _action_source_suffix(i)
+                    if src_tag:
+                        first, sep, rest = line.partition(" (")
+                        line = first + src_tag + (" (" + rest if sep else "")
+                    lines.append("- " + line.replace("\n", "\n  "))
+                    for rid in paired[i]:
+                        rendered_ids.add(rid)
+                        lines.append("  - " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n    "))
+                for rid in step_orphans:
+                    rendered_ids.add(rid)
+                    lines.append("- " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n  "))
+            continue
+
+        lines.append(step_label)
+        if step_contexts:
             lines.append("  Context:")
-            for i in context_ids:
-                if i in members:
-                    lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
-        has_thoughts = any(i in members for i in thought_ids)
-        if has_thoughts or not compact_actions:
+            for i in step_contexts:
+                rendered_ids.add(i)
+                lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
+        if step_thoughts or not compact_actions:
             lines.append("  Thought:")
-            for i in thought_ids:
-                if i in members:
-                    lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
-        for i in action_ids:
-            if i not in members:
-                continue
+            for i in step_thoughts:
+                rendered_ids.add(i)
+                lines.append("    " + _fmt_node(i, seen_urls=step_seen_urls).replace("\n", "\n    "))
+        for i in step_actions:
+            rendered_ids.add(i)
             line = _fmt_node(i, action=True)
             if i in blocked_actions:
                 first, sep, rest = line.partition(" (")
@@ -562,15 +650,22 @@ def render_v1_block(
             if paired[i]:
                 lines.append("    Findings:")
                 for rid in paired[i]:
+                    rendered_ids.add(rid)
                     lines.append("      " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n      "))
-        if any(rid in members for rid in orphan_results):
+        if step_orphans:
             lines.append("  Findings:")
-            for rid in orphan_results:
-                if rid in members:
-                    lines.append("    " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n    "))
+            for rid in step_orphans:
+                rendered_ids.add(rid)
+                lines.append("    " + _fmt_node(rid, seen_urls=step_seen_urls).replace("\n", "\n    "))
         lines.append("")
+    if not any_step_rendered:
+        return "", []
     lines.append("</belief_graph>")
-    return "\n".join(lines), [e["id"] for e in selected_edges]
+    kept_edge_ids = [
+        e["id"] for e in selected_edges
+        if (not markdown_layout and not omit_empty_actions) or e["from_id"] in rendered_ids
+    ]
+    return "\n".join(lines), kept_edge_ids
 
 
 def relation_line(edge: dict[str, Any]) -> str:

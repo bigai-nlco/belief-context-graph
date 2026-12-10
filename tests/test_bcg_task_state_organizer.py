@@ -228,8 +228,11 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "Verify [B40] (low 0.48, tainted by [R9])" in org_fresh
     assert "### High-confidence reasoning backbone" in org_fresh and "- [B15] (high)" in org_fresh
     assert "### Cached sources" in org_fresh and "S1 (/sources/S1.txt, 120 lines, preview only — unread)" in org_fresh
+    assert "https://cdn.cboe.com/data/OVX_History.csv" in org_fresh  # Full official URL preserved in registry
     assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
-    assert "token=abc" not in org_fresh  # Query string stripped
+    assert "token=abc" not in org_fresh  # Sensitive auth token query stripped
+    assert "Exploration phase" in prompt and "Synthesis phase" in prompt
+    assert "Continue targeted searching and reading" in org_fresh
     assert "### Recent blocked / failed attempts" in org_fresh and "[B30]" in org_fresh
     assert "Subtasks:" not in org_fresh and "Open gaps" not in org_fresh and "Latest plan" not in org_fresh
     assert "Readiness:" not in org_fresh

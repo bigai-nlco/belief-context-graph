@@ -219,6 +219,13 @@ def _render_immutable_step_delta_flat(
     return "\n".join(lines), facts, sorted(set(used_rids))
 
 
+def _node_source_id(node: dict[str, Any]) -> str:
+    sc = node.get("source_cache")
+    if isinstance(sc, dict):
+        return str(sc.get("source_id") or "").strip()
+    return ""
+
+
 def _render_immutable_step_delta(
     step_num: int,
     step_node_ids: list[int],
@@ -227,25 +234,47 @@ def _render_immutable_step_delta(
     *,
     node_steps: dict[int, int] | None = None,
     step_block_style: str = "v1",
+    prior_finding_sigs: list[set[str]] | None = None,
+    prior_source_ids: set[str] | None = None,
 ) -> tuple[str, list[int], list[int]]:
-    """Render one immutable block for a compacted step (``v1`` hierarchy or ``flat`` v2 delta)."""
+    """Render one immutable block for a compacted step (``v1`` Markdown B1 or ``flat`` v2)."""
     if step_block_style == "flat":
         return _render_immutable_step_delta_flat(step_num, step_node_ids, nodes, relations)
+
+    contradiction_nids: set[int] = set()
+    for edge in relations:
+        if edge.get("type") == "contradicts":
+            contradiction_nids.add(edge["from_id"])
+            contradiction_nids.add(edge["to_id"])
+
     sorted_nids: list[int] = []
     for nid in sorted({nid for nid in step_node_ids if nid in nodes}):
         n = nodes[nid]
-        # Drop purely procedural Thought chatter (plan/progress) and non-blocked failed/empty
-        # tool stubs (HTTP 403 / No results / cap-skipped) to keep step density high while
-        # preserving substantive Thought nodes, compact actions (incl. → BLOCKED), and Findings.
+        # Drop purely procedural Thought chatter (plan/progress) and failed/empty tool stubs.
         if n.get("role") == "assistant" and not _v1_action(n) and n.get("task_role") in {"plan", "progress"}:
             continue
-        if n.get("role") == "tool" and not _v1_blocked_result(n):
+        if n.get("role") == "tool":
+            if _v1_blocked_result(n):
+                continue
             raw_b = str(n.get("belief") or n.get("decision") or "")
             if _FAILED_TOOL_STUB_RE.search(raw_b):
                 continue
+            # Cache-safe cross-step duplicate pruning: only skip a repeated finding when it
+            # matches an already-frozen earlier finding, carries no new cached source, and is
+            # not involved in any contradiction.
+            if prior_finding_sigs is not None and nid not in contradiction_nids:
+                sid = _node_source_id(n)
+                is_new_source = bool(sid) and (prior_source_ids is None or sid not in prior_source_ids)
+                if not is_new_source:
+                    sig = _node_tokens(_clean_text(n))
+                    if len(sig) >= 5 and any(
+                        len(sig & prev) / len(sig) >= 0.80
+                        and len(sig & prev) / max(1, len(sig | prev)) >= 0.70
+                        for prev in prior_finding_sigs
+                    ):
+                        continue
         sorted_nids.append(nid)
-    visible_nids = [nid for nid in sorted_nids if not _v1_blocked_result(nodes[nid])]
-    if not visible_nids:
+    if not sorted_nids:
         return "", [], []
 
     target_labels = _external_target_labels(step_num, nodes, node_steps)
@@ -261,10 +290,16 @@ def _render_immutable_step_delta(
         max_edge_note_chars=90,
         note_edge_types=("contradicts", "depends_on"),
         append_missing_source_cache=True,
-        dedup_step_urls=True,
+        compact_source_tags=True,
+        clean_rule_results=True,
+        markdown_layout=True,
+        omit_empty_actions=True,
         edge_target_labels=target_labels,
     )
-    return block_text, visible_nids, sorted(set(kept_rids))
+    if not block_text:
+        return "", [], []
+    rendered_nids = [nid for nid in sorted_nids if f"[B{nid}]" in block_text]
+    return block_text, rendered_nids, sorted(set(kept_rids))
 
 
 def _ensure_task_state_text(
@@ -331,6 +366,26 @@ def _project_compacted_step_blocks(
     visible_nodes: list[int] = []
     visible_rels: list[int] = []
 
+    prior_finding_sigs: list[set[str]] = []
+    prior_source_ids: set[str] = set()
+
+    def _record_prior(nids: Collection[int]) -> None:
+        for nid in nids:
+            n = nodes.get(nid)
+            if not n or n.get("role") != "tool":
+                continue
+            sig = _node_tokens(_clean_text(n))
+            if len(sig) >= 5:
+                prior_finding_sigs.append(sig)
+            sid = _node_source_id(n)
+            if sid:
+                prior_source_ids.add(sid)
+
+    for prev_step in sorted(frozen_blocks):
+        if prev_step <= omit_through:
+            continue
+        _record_prior(frozen_blocks[prev_step].get("node_ids") or ())
+
     for idx, step_num in enumerate(step_nums):
         if step_num <= omit_through:
             continue
@@ -338,7 +393,7 @@ def _project_compacted_step_blocks(
         if cached is None:
             step_nids = grouped.get(step_num, [])
             step_nids_set = set(step_nids)
-            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set]
+            step_rels = [e for e in all_rels if e["from_id"] in step_nids_set or e["to_id"] in step_nids_set]
             block_text, kept_nids, kept_rids = _render_immutable_step_delta(
                 step_num,
                 step_nids,
@@ -346,9 +401,12 @@ def _project_compacted_step_blocks(
                 step_rels,
                 node_steps=node_steps,
                 step_block_style=step_block_style,
+                prior_finding_sigs=prior_finding_sigs,
+                prior_source_ids=prior_source_ids,
             )
             cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
             frozen_blocks[step_num] = cached
+            _record_prior(kept_nids)
         if not cached["content"]:
             continue
         pos = plan.evicted_step_message_indices[idx]
