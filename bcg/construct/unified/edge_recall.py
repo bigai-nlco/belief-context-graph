@@ -466,14 +466,82 @@ def node_source_host(node: dict[str, Any]) -> str:
     return ""
 
 
+_TWO_PART_PUBLIC_SUFFIXES = frozenset(
+    {
+        "ac.uk", "gov.uk", "co.uk", "org.uk", "nhs.uk",
+        "edu.cn", "gov.cn", "org.cn", "com.cn", "ac.cn",
+        "ac.jp", "go.jp", "or.jp", "co.jp", "ed.jp",
+        "edu.au", "gov.au", "org.au", "com.au",
+        "edu.hk", "gov.hk", "org.hk", "com.hk",
+        "edu.sg", "gov.sg", "org.sg", "com.sg",
+        "edu.tw", "gov.tw", "org.tw", "com.tw",
+        "ac.kr", "go.kr", "or.kr", "re.kr",
+        "ac.in", "edu.in", "gov.in", "nic.in",
+        "gc.ca", "gouv.fr", "gouv.qc.ca", "europa.eu",
+        "co.nz", "govt.nz", "ac.nz",
+        "ac.za", "gov.za", "edu.br", "gov.br",
+    }
+)
+
+
+def registrable_site(host: str) -> str:
+    """Collapse subdomains of the same organization (preserving 2-part public suffixes)."""
+    h = (host or "").strip().lower().rstrip(".")
+    if not h:
+        return ""
+    if "://" in h:
+        h = (urlparse(h).netloc or "").strip().lower().rstrip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    parts = [p for p in h.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _TWO_PART_PUBLIC_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def _node_canonical_page_id(node: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(source_id, source_url)`` identifying the exact fetched page/document."""
+    sid = str(node.get("source_id") or "").strip().lower()
+    url = str(node.get("source_url") or "").strip().lower()
+    sc = node.get("source_cache")
+    if isinstance(sc, dict):
+        if not sid:
+            sid = str(sc.get("source_id") or "").strip().lower()
+        if not url:
+            url = str(sc.get("url") or "").strip().lower()
+    return sid, url
+
+
+def are_same_cached_page(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two nodes come from the exact same cached source_id or URL."""
+    sid_a, url_a = _node_canonical_page_id(a)
+    sid_b, url_b = _node_canonical_page_id(b)
+    if sid_a and sid_b and sid_a == sid_b:
+        return True
+    if url_a and url_b and url_a == url_b:
+        return True
+    return False
+
+
+def are_same_external_site(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """True when two nodes originate from the same external website/organization."""
+    if _are_same_source(a, b) or are_same_cached_page(a, b):
+        return True
+    sa, sb = registrable_site(node_source_host(a)), registrable_site(node_source_host(b))
+    return bool(sa and sb and sa == sb)
+
+
 def are_independent_external_sources(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """True when both nodes originate from strictly different non-empty external hosts."""
-    if _are_same_source(a, b):
+    """True when both nodes originate from strictly different non-empty external sites."""
+    if are_same_external_site(a, b):
         return False
-    ha, hb = node_source_host(a), node_source_host(b)
-    if not ha or not hb:
+    sa, sb = registrable_site(node_source_host(a)), registrable_site(node_source_host(b))
+    if not sa or not sb:
         return False
-    return ha != hb
+    return sa != sb
 
 
 def clean_rule_excerpt_text(text: str) -> str:
@@ -719,11 +787,21 @@ def build_tool_candidate_pool(
     h_nums = [_numbers(t) for t in h_texts]
     h_hosts = [node_source_host(n) for n in hist_facts]
 
-    # Rank recent bucket by semantic+lexical relevance to current facts + confidence
-    recent_scored: list[tuple[float, int]] = []
+    # Rank recent bucket by semantic+lexical relevance to current facts + confidence,
+    # keeping independent external sites ahead of same-site echoes and strictly
+    # excluding chunks from the exact same cached page/URL.
+    indep_recent_scored: list[tuple[float, int]] = []
+    same_site_diff_url_scored: list[tuple[float, int]] = []
     for rn in recent_pool:
         rid = int(rn["id"])
         hi = hist_idx_by_id[rid]
+        if rn.get("role") == "tool" and all(are_same_cached_page(qn, rn) for qn in new_facts):
+            continue
+        is_same_site_all = (
+            rn.get("role") == "tool"
+            and bool(new_facts)
+            and all(are_same_external_site(qn, rn) for qn in new_facts)
+        )
         best_sim = 0.0
         for qi in range(len(new_facts)):
             lex_s, _ = _lexical_overlap_score(
@@ -734,9 +812,18 @@ def build_tool_candidate_pool(
             if s > best_sim:
                 best_sim = s
         conf = float(rn.get("confidence") or 0.5)
-        recent_scored.append((best_sim + 0.1 * conf, rid))
-    recent_scored.sort(reverse=True)
-    selected_recent = [rid for _s, rid in recent_scored[: policy.tool_max_recent]]
+        entry = (best_sim + 0.1 * conf, rid)
+        if is_same_site_all:
+            same_site_diff_url_scored.append(entry)
+        else:
+            indep_recent_scored.append(entry)
+    indep_recent_scored.sort(reverse=True)
+    same_site_diff_url_scored.sort(reverse=True)
+    selected_recent = [rid for _s, rid in indep_recent_scored[: policy.tool_max_recent]]
+    if len(selected_recent) < policy.tool_max_recent and same_site_diff_url_scored:
+        # Allow at most 1 different-URL same-site recent anchor only when independent slots remain,
+        # so same-org cross-report contradictions can still be spotted without crowding out cross-site anchors.
+        selected_recent.append(same_site_diff_url_scored[0][1])
 
     already_selected = set(selected_thinking) | set(selected_recent)
 
@@ -750,8 +837,8 @@ def build_tool_candidate_pool(
             hid = int(hn["id"])
             if hid in already_selected:
                 continue
-            # Strictly exclude same-host / same-source echoes from cross-source anchor pool
-            if _are_same_source(qn, hn) or (qh and h_hosts[hi] and qh == h_hosts[hi]):
+            # Strictly exclude same-site / same-source echoes from cross-source anchor pool
+            if are_same_external_site(qn, hn) or (qh and h_hosts[hi] and qh == h_hosts[hi]):
                 continue
             cos_v = float(cos_mat[qi, hi]) if cos_mat is not None else 0.0
             lex_v, lex_hit = _lexical_overlap_score(
@@ -1142,6 +1229,7 @@ def enforce_sparse_edge_budget(
     seen: set[tuple[int, int, str]] = set()
     dropped_endpoint = 0
     dropped_same_source_intra = 0
+    dropped_same_site_supplements = 0
     dropped_budget = 0
 
     for rel in relations:
@@ -1160,7 +1248,17 @@ def enforce_sparse_edge_budget(
                 dropped_endpoint += 1
                 continue
         if v in candidate_ids:
-            pass
+            if is_tool_turn and rtype == "supplements":
+                nu, nv = nodes_by_id.get(u), nodes_by_id.get(v)
+                if (
+                    nu is not None
+                    and nv is not None
+                    and nu.get("role") == "tool"
+                    and nv.get("role") == "tool"
+                    and are_same_external_site(nu, nv)
+                ):
+                    dropped_same_site_supplements += 1
+                    continue
         elif is_tool_turn and policy.allow_same_turn_cross_source and v in new_ids:
             nu, nv = nodes_by_id.get(u), nodes_by_id.get(v)
             if nu is None or nv is None or not are_independent_external_sources(nu, nv):
@@ -1223,6 +1321,7 @@ def enforce_sparse_edge_budget(
         "kept_relations": len(kept),
         "dropped_endpoint": dropped_endpoint,
         "dropped_same_source_intra": dropped_same_source_intra,
+        "dropped_same_site_supplements": dropped_same_site_supplements,
         "dropped_budget": dropped_budget,
     }
     return kept, stats

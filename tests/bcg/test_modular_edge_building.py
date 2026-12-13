@@ -10,13 +10,18 @@ import pytest
 
 from bcg.construct.unified.edge_recall import (
     ModularEdgePolicy,
+    are_same_external_site,
     build_assistant_candidate_pool,
     build_tool_candidate_pool,
     enforce_sparse_edge_budget,
     is_atomic_factual_node,
+    registrable_site,
     semantic_node_text,
 )
-from bcg.construct.unified.extract import build_modular_relation_extraction_prompt
+from bcg.construct.unified.extract import (
+    build_modular_relation_extraction_prompt,
+    extract_rule_tool_result_nodes,
+)
 from bcg.construct.unified.stream import StreamOptions, StreamingBeliefBuilder
 
 
@@ -455,3 +460,118 @@ def test_modular_prompt_excludes_bibliographic_and_growth_contradicts():
     assert "SUBSTANTIVE domain conflicts" in prompt
     assert "bibliographic or metadata trivia" in prompt
     assert "database size growth" in prompt
+    assert "DIFFERENT external websites" in prompt
+
+
+def test_registrable_site_and_same_site_supplements_pruning():
+    assert registrable_site("docs.materialsproject.org") == "materialsproject.org"
+    assert registrable_site("next-gen.materialsproject.org") == "materialsproject.org"
+    assert registrable_site("www.climatebonds.net") == "climatebonds.net"
+    # Multi-part public suffixes must stay distinct organizations!
+    assert registrable_site("english.ckgsb.edu.cn") == "ckgsb.edu.cn"
+    assert registrable_site("www.pku.edu.cn") == "pku.edu.cn"
+    assert registrable_site("gks.mof.gov.cn") == "mof.gov.cn"
+    assert registrable_site("www.stats.gov.cn") == "stats.gov.cn"
+    assert registrable_site("users.physics.ox.ac.uk") == "ox.ac.uk"
+
+    policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        allow_same_turn_cross_source=True,
+        max_edges_per_new_node=2,
+        extra_contradicts_per_new_node=1,
+    )
+    nodes = {
+        10: _make_node(10, turn_id=2, belief="Materials Project API", host="docs.materialsproject.org", confidence=0.73),
+        11: _make_node(11, turn_id=2, belief="CBI Q1 2019 newsletter", host="www.climatebonds.net", confidence=0.83),
+        12: _make_node(12, turn_id=2, belief="Nature paper on MP", host="www.nature.com", confidence=0.73),
+        20: _make_node(20, turn_id=6, belief="Materials Project next-gen", host="next-gen.materialsproject.org", confidence=0.73),
+        21: _make_node(21, turn_id=6, belief="CBI 2019 annual report", host="www.climatebonds.net", confidence=0.83),
+    }
+    raw = [
+        # Same registrable site (subdomain -> subdomain) supplements MUST be dropped!
+        {"from_id": 20, "to_id": 10, "type": "supplements", "note": "same org docs"},
+        # True cross-site supplements MUST be kept!
+        {"from_id": 20, "to_id": 12, "type": "supplements", "note": "independent nature paper"},
+        # Same-site different-report CONTRADICTS MUST STILL be kept!
+        {"from_id": 21, "to_id": 11, "type": "contradicts", "note": "annual report vs Q1 newsletter"},
+    ]
+    kept, stats = enforce_sparse_edge_budget(
+        raw,
+        new_ids={20, 21},
+        candidate_ids={10, 11, 12},
+        nodes_by_id=nodes,
+        policy=policy,
+        is_tool_turn=True,
+    )
+    assert stats["dropped_same_site_supplements"] == 1
+    assert any(r["from_id"] == 20 and r["to_id"] == 12 for r in kept)
+    assert not any(r["from_id"] == 20 and r["to_id"] == 10 for r in kept)
+    assert any(r["from_id"] == 21 and r["to_id"] == 11 and r["type"] == "contradicts" for r in kept)
+
+
+def test_tool_recent_bucket_excludes_same_cached_page_and_prioritizes_independent_sites():
+    policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        tool_max_candidates=10,
+        tool_max_thinking=0,
+        tool_max_recent=2,
+        tool_max_recalled=4,
+        max_per_host=2,
+        reranker_threshold=0.50,
+    )
+    same_page = _make_node(10, turn_id=8, belief="Land revenue chunk 1 from Lincoln", host="www.lincolninst.edu", confidence=0.80)
+    same_page["source_id"] = "S6"
+    same_page["source_url"] = "https://www.lincolninst.edu/paper.pdf"
+
+    diff_site_1 = _make_node(11, turn_id=8, belief="Land revenue from World Bank", host="worldbank.org", confidence=0.83)
+    diff_site_2 = _make_node(12, turn_id=9, belief="Land revenue from OECD", host="oecd.org", confidence=0.83)
+
+    new_chunk = _make_node(20, turn_id=10, belief="Land revenue chunk 2 from Lincoln", host="www.lincolninst.edu", confidence=0.80)
+    new_chunk["source_id"] = "S6"
+    new_chunk["source_url"] = "https://www.lincolninst.edu/paper.pdf"
+
+    selected, _ = build_tool_candidate_pool(
+        new_facts=[new_chunk],
+        active_nodes=[same_page, diff_site_1, diff_site_2, new_chunk],
+        current_turn_idx=10,
+        step_thinking_ids=set(),
+        policy=policy,
+        embedder=_StubEmbedder(),
+        reranker=None,
+    )
+    assert 10 not in selected  # exact same cached page S6 excluded from recent bucket!
+    assert 11 in selected and 12 in selected
+
+
+def test_clean_single_source_rule_tool_result_gets_confirmed_stance():
+    def _wrap(name: str, cid: str, body: str) -> str:
+        return (
+            "<tool_result>\n"
+            + json.dumps({"tool_call_id": cid, "name": name, "content": body})
+            + "\n</tool_result>"
+        )
+
+    clean_wire = _wrap(
+        "read_source",
+        "c1",
+        "Source: https://www.lincolninst.edu/paper.pdf\n"
+        "Source ID: S6\n"
+        "Lines 10-12 of 100:\n"
+        "L10: Land lease fees rose from 5.7% to 43.5% of local government revenue between 1991 and 2008.",
+    )
+    res_clean = extract_rule_tool_result_nodes(role="tool", content=clean_wire, mode="sentence")
+    assert res_clean is not None and res_clean["nodes"][0]["stance"] == "confirmed"
+
+    empty_wire = _wrap(
+        "find_in_source",
+        "c2",
+        "Source: https://www.climatebonds.net/report.pdf\n"
+        "Source ID: S3\n"
+        "(no readable text)",
+    )
+    res_empty = extract_rule_tool_result_nodes(role="tool", content=empty_wire, mode="sentence")
+    assert res_empty is not None and res_empty["nodes"][0]["stance"] == "possible"
+
+    err_wire = _wrap("web_fetch", "c3", "Fetch unavailable (HTTP 403).")
+    res_err = extract_rule_tool_result_nodes(role="tool", content=err_wire, mode="sentence")
+    assert res_err is not None and res_err["nodes"][0]["stance"] == "possible"

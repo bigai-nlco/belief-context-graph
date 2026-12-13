@@ -372,6 +372,10 @@ def extract_rule_tool_result_nodes(
             cache_meta = source_cache_metadata(parse_source_body(parsed.body), parsed.tool_name)
             if cache_meta is not None:
                 node["source_cache"] = cache_meta
+                from .edge_recall import _is_excluded_rule_dump
+
+                if not _is_excluded_rule_dump(node):
+                    node["stance"] = "confirmed"
         if mode == "excerpt":
             node["supporting_excerpts"] = [
                 (parsed.body or content) if grouped_wire else content
@@ -2035,7 +2039,10 @@ def build_modular_relation_extraction_prompt(
         "exact substantive discrepancy in `note`.\n"
         "- `supplements` (`from` = new node, `to` = historical/peer node): Use when an INDEPENDENT "
         "source corroborates, refines, updates/extends the time series of, or adds concrete quantitative/"
-        "mechanistic evidence directly supporting the SAME specific claim or metric in `to`.\n"
+        "mechanistic evidence directly supporting the SAME specific claim or metric in `to`. Between two "
+        "tool facts, `from` and `to` MUST originate from DIFFERENT external websites (NEVER emit "
+        "`supplements` between two tool nodes from the same website/host; same-site continuations are "
+        "linked automatically).\n"
         "- `depends_on` (`from` = new node, `to` = historical node): Use when `from` derives from, "
         "synthesizes, verifies, or directly answers a specific premise, definition, or open `task` in `to`.\n\n"
         "## EXISTING_EDGES\n"

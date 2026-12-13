@@ -364,10 +364,16 @@ _SUPPLEMENTS_WEIGHT_FACTOR = 0.6
 
 
 def _are_same_source(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """True when two nodes clearly originate from the same external page/source."""
+    """True when two nodes clearly originate from the same external page/source/site."""
     for key in ("source_url", "source_id", "source_host"):
         va, vb = a.get(key), b.get(key)
         if isinstance(va, str) and isinstance(vb, str) and va.strip() and va.strip().lower() == vb.strip().lower():
+            return True
+    ha = str(a.get("source_host") or a.get("source_url") or "").strip()
+    hb = str(b.get("source_host") or b.get("source_url") or "").strip()
+    if ha and hb:
+        sa, sb = _registrable_site_key(ha), _registrable_site_key(hb)
+        if sa and sb and sa == sb:
             return True
     sca, scb = a.get("source_cache"), b.get("source_cache")
     if isinstance(sca, dict) and isinstance(scb, dict):
@@ -514,6 +520,39 @@ def relation_factor_contribution(
 
 
 _INDEPENDENT_SUPPLEMENTS_DECAY = (1.0, 0.7, 0.5, 0.35, 0.25)
+_TWO_PART_PUBLIC_SUFFIXES = frozenset(
+    {
+        "ac.uk", "gov.uk", "co.uk", "org.uk", "nhs.uk",
+        "edu.cn", "gov.cn", "org.cn", "com.cn", "ac.cn",
+        "ac.jp", "go.jp", "or.jp", "co.jp", "ed.jp",
+        "edu.au", "gov.au", "org.au", "com.au",
+        "edu.hk", "gov.hk", "org.hk", "com.hk",
+        "edu.sg", "gov.sg", "org.sg", "com.sg",
+        "edu.tw", "gov.tw", "org.tw", "com.tw",
+        "ac.kr", "go.kr", "or.kr", "re.kr",
+        "ac.in", "edu.in", "gov.in", "nic.in",
+        "gc.ca", "gouv.fr", "gouv.qc.ca", "europa.eu",
+        "co.nz", "govt.nz", "ac.nz",
+        "ac.za", "gov.za", "edu.br", "gov.br",
+    }
+)
+
+
+def _registrable_site_key(raw: str) -> str:
+    val = (raw or "").strip().lower().rstrip(".")
+    if not val:
+        return ""
+    if "://" in val:
+        val = val.split("://", 1)[1].split("/", 1)[0]
+    if val.startswith("www."):
+        val = val[4:]
+    parts = [p for p in val.split(".") if p]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    tail2 = ".".join(parts[-2:])
+    if tail2 in _TWO_PART_PUBLIC_SUFFIXES and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
 
 
 def _independent_source_key(node: dict[str, Any] | None, fallback_id: int) -> str:
@@ -521,17 +560,15 @@ def _independent_source_key(node: dict[str, Any] | None, fallback_id: int) -> st
         for key in ("source_host", "source_url", "source_id"):
             val = str(node.get(key) or "").strip().lower()
             if val:
-                if "://" in val:
-                    val = val.split("://", 1)[1].split("/", 1)[0]
-                return f"src:{val}"
+                site = _registrable_site_key(val)
+                return f"src:{site or val}"
         sc = node.get("source_cache")
         if isinstance(sc, dict):
             for key in ("url", "source_id"):
                 val = str(sc.get(key) or "").strip().lower()
                 if val:
-                    if "://" in val:
-                        val = val.split("://", 1)[1].split("/", 1)[0]
-                    return f"src:{val}"
+                    site = _registrable_site_key(val)
+                    return f"src:{site or val}"
     return f"node:{fallback_id}"
 
 

@@ -12,7 +12,10 @@ from urllib.parse import urlsplit
 
 from .._shared.tool_results import extract_tool_results
 
-_OFFICIAL_SUFFIX_RE = re.compile(r"(?:^|\.)(?:gov|mil|int)(?:\.[a-z]{2})?$|(?:^|\.)europa\.eu$", re.I)
+_OFFICIAL_SUFFIX_RE = re.compile(
+    r"(?:^|\.)(?:gov|gouv|mil|int)(?:\.[a-z]{2})?$|(?:^|\.)(?:europa\.eu|gc\.ca|fed\.us)$",
+    re.I,
+)
 _ACADEMIC_SUFFIX_RE = re.compile(r"(?:^|\.)(?:edu(?:\.[a-z]{2})?|ac\.[a-z]{2})$", re.I)
 
 
