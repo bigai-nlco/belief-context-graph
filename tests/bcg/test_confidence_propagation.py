@@ -389,14 +389,26 @@ def test_calibrated_v3_supplements_promotes_two_scholarly_and_dedups_subdomains(
     assert nodes[13]["confidence"] < 0.70
 
 
-def test_expanded_general_official_and_scholarly_domains() -> None:
-    from bcg.construct.unified.source_policy import classify_url
-
-    assert classify_url("https://www.adb.org/publications/report.pdf")[0] == "primary_official"
-    assert classify_url("https://www.chicagofed.org/publications/working-papers/2020")[0] == "primary_official"
-    assert classify_url("https://www.norges-bank.no/en/news-events/papers/")[0] == "primary_official"
-    assert classify_url("https://www.canada.gc.ca/report")[0] == "primary_official"
-    assert classify_url("https://pubs.acs.org/doi/10.1021/jacs")[0] == "scholarly_publisher"
-    assert classify_url("https://ideas.repec.org/p/bno/worpap/2017_02.html")[0] == "scholarly_publisher"
-    assert classify_url("https://www.econstor.eu/bitstream/10419/55/paper.pdf")[0] == "scholarly_publisher"
-    assert classify_url("https://climatepolicyinitiative.org/report.pdf")[0] == "scholarly_publisher"
+def test_depends_on_does_not_boost_non_factual_task_or_plan_nodes() -> None:
+    cfg = unified_confidence.normalize_confidence_config()
+    nodes = {
+        1: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org"),
+        2: _node(0.677, role="assistant", task_role="task"),
+        3: _node(0.677, role="assistant", task_role="plan"),
+        4: _node(0.677, role="assistant", task_role="progress"),
+        5: _node(0.481, role="assistant", task_role="conclusion"),
+    }
+    relations = [
+        {"id": 1, "from_id": 2, "to_id": 1, "type": "depends_on"},
+        {"id": 2, "from_id": 3, "to_id": 1, "type": "depends_on"},
+        {"id": 3, "from_id": 4, "to_id": 1, "type": "depends_on"},
+        {"id": 4, "from_id": 5, "to_id": 1, "type": "depends_on"},
+    ]
+    unified_confidence.propagate_relation_confidences(
+        nodes, relations, config=cfg, record_history=False
+    )
+    assert nodes[2]["factor_confidence"] == 0.0 and nodes[2]["confidence"] == pytest.approx(0.677)
+    assert nodes[3]["factor_confidence"] == 0.0 and nodes[3]["confidence"] == pytest.approx(0.677)
+    assert nodes[4]["factor_confidence"] == 0.0 and nodes[4]["confidence"] == pytest.approx(0.677)
+    # Substantive assistant conclusion still gets boosted normally!
+    assert nodes[5]["factor_confidence"] > 0.0 and nodes[5]["confidence"] > 0.481

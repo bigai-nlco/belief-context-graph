@@ -469,10 +469,14 @@ def relation_factor_contribution(
         return None
     if direction > 0 and (_is_procedural_output(output) or _is_procedural_output(input_node)):
         return None
+    if direction > 0 and output.get("task_role") in _NON_FACTUAL_ROLES:
+        # Procedural/planning/progress nodes have no factual truth probability;
+        # neither supplements nor depends_on should inflate them into high-confidence facts.
+        return None
     if relation.get("type") == "supplements":
         # Non-same-source supplements only boost factual belief targets (never task/plan/progress)
         # and never inflate confidence when both endpoints come from the same external host/source.
-        if output.get("task_role") in _NON_FACTUAL_ROLES or input_node.get("task_role") in _NON_FACTUAL_ROLES:
+        if input_node.get("task_role") in _NON_FACTUAL_ROLES:
             return None
         if _are_same_source(output, input_node):
             return None

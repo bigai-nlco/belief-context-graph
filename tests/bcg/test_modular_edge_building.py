@@ -18,10 +18,7 @@ from bcg.construct.unified.edge_recall import (
     registrable_site,
     semantic_node_text,
 )
-from bcg.construct.unified.extract import (
-    build_modular_relation_extraction_prompt,
-    extract_rule_tool_result_nodes,
-)
+from bcg.construct.unified.extract import build_modular_relation_extraction_prompt
 from bcg.construct.unified.stream import StreamOptions, StreamingBeliefBuilder
 
 
@@ -541,37 +538,3 @@ def test_tool_recent_bucket_excludes_same_cached_page_and_prioritizes_independen
     )
     assert 10 not in selected  # exact same cached page S6 excluded from recent bucket!
     assert 11 in selected and 12 in selected
-
-
-def test_clean_single_source_rule_tool_result_gets_confirmed_stance():
-    def _wrap(name: str, cid: str, body: str) -> str:
-        return (
-            "<tool_result>\n"
-            + json.dumps({"tool_call_id": cid, "name": name, "content": body})
-            + "\n</tool_result>"
-        )
-
-    clean_wire = _wrap(
-        "read_source",
-        "c1",
-        "Source: https://www.lincolninst.edu/paper.pdf\n"
-        "Source ID: S6\n"
-        "Lines 10-12 of 100:\n"
-        "L10: Land lease fees rose from 5.7% to 43.5% of local government revenue between 1991 and 2008.",
-    )
-    res_clean = extract_rule_tool_result_nodes(role="tool", content=clean_wire, mode="sentence")
-    assert res_clean is not None and res_clean["nodes"][0]["stance"] == "confirmed"
-
-    empty_wire = _wrap(
-        "find_in_source",
-        "c2",
-        "Source: https://www.climatebonds.net/report.pdf\n"
-        "Source ID: S3\n"
-        "(no readable text)",
-    )
-    res_empty = extract_rule_tool_result_nodes(role="tool", content=empty_wire, mode="sentence")
-    assert res_empty is not None and res_empty["nodes"][0]["stance"] == "possible"
-
-    err_wire = _wrap("web_fetch", "c3", "Fetch unavailable (HTTP 403).")
-    res_err = extract_rule_tool_result_nodes(role="tool", content=err_wire, mode="sentence")
-    assert res_err is not None and res_err["nodes"][0]["stance"] == "possible"

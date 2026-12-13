@@ -372,10 +372,6 @@ def extract_rule_tool_result_nodes(
             cache_meta = source_cache_metadata(parse_source_body(parsed.body), parsed.tool_name)
             if cache_meta is not None:
                 node["source_cache"] = cache_meta
-                from .edge_recall import _is_excluded_rule_dump
-
-                if not _is_excluded_rule_dump(node):
-                    node["stance"] = "confirmed"
         if mode == "excerpt":
             node["supporting_excerpts"] = [
                 (parsed.body or content) if grouped_wire else content
