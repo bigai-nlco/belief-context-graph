@@ -141,14 +141,46 @@ def normalize_confidence_config(config: dict[str, Any] | None = None) -> dict[st
                     ),
                 ),
             ),
+            "corroboration_mode": (
+                "bayesian_multisource"
+                if str(
+                    rel_raw.get(
+                        "corroboration_mode",
+                        rel_defaults.get("corroboration_mode", "legacy"),
+                    )
+                    or "legacy"
+                )
+                .strip()
+                .lower()
+                == "bayesian_multisource"
+                else "legacy"
+            ),
         }
     return merged
+
+
+_NORMALIZED_PROP_KEYS = frozenset(
+    {
+        "default_relation_weight",
+        "input_confidence_threshold",
+        "min_confidence_delta",
+        "max_iterations",
+        "supplements_weight_factor",
+        "contradicts_weight_factor",
+        "independent_supplements_cap",
+        "corroboration_mode",
+    }
+)
 
 
 def relation_propagation_config(
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return normalized relation-propagation settings."""
+    if isinstance(config, dict):
+        rel = config.get("relation_propagation")
+        if isinstance(rel, dict) and _NORMALIZED_PROP_KEYS.issubset(rel.keys()):
+            return dict(rel)
     return dict(normalize_confidence_config(config).get("relation_propagation") or {})
 
 
@@ -413,6 +445,31 @@ def relation_output_node_id(relation: dict[str, Any]) -> int | None:
     return None if signal is None else signal[0]
 
 
+def relation_affected_node_ids(
+    relation: dict[str, Any],
+    config: dict[str, Any] | None = None,
+    *,
+    _prop_cfg: dict[str, Any] | None = None,
+) -> list[int]:
+    """Return node IDs whose factor_confidence can be directly changed by ``relation``."""
+    prop_cfg = _prop_cfg if _prop_cfg is not None else relation_propagation_config(config)
+    if (
+        prop_cfg.get("corroboration_mode") == "bayesian_multisource"
+        and relation.get("type") == "supplements"
+    ):
+        note = str(relation.get("note") or "").strip()
+        if _SAME_SOURCE_NOTE_RE.match(note):
+            return []
+        try:
+            fid = int(relation.get("from_id"))
+            tid = int(relation.get("to_id"))
+        except (TypeError, ValueError):
+            return []
+        return [] if fid == tid else [tid, fid]
+    out = relation_output_node_id(relation)
+    return [] if out is None else [out]
+
+
 def _relation_input_threshold(
     relation: dict[str, Any],
     config: dict[str, Any],
@@ -458,6 +515,7 @@ def relation_factor_contribution(
     *,
     config: dict[str, Any] | None = None,
     confidence_by_id: dict[int, float] | None = None,
+    _prop_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     signal = _relation_signal(relation)
     if signal is None:
@@ -483,7 +541,7 @@ def relation_factor_contribution(
         if output.get("role") == "assistant" and input_node.get("role") == "assistant":
             return None
 
-    prop_cfg = relation_propagation_config(config)
+    prop_cfg = _prop_cfg if _prop_cfg is not None else relation_propagation_config(config)
     if confidence_by_id is None:
         input_confidence = float(input_node.get("confidence") or 0.0)
     else:
@@ -524,6 +582,10 @@ def relation_factor_contribution(
 
 
 _INDEPENDENT_SUPPLEMENTS_DECAY = (1.0, 0.7, 0.5, 0.35, 0.25)
+_OPEN_WORLD_AGREEMENT_LOG_BF = math.log(1.5)
+_BAYESIAN_LOG_ODDS_DISCOUNT = 0.5
+_BAYESIAN_MAX_CORROBORATING_SITES = 3
+_BAYESIAN_MAX_CONTRADICTING_SOURCES = 2
 _TWO_PART_PUBLIC_SUFFIXES = frozenset(
     {
         "ac.uk", "gov.uk", "co.uk", "org.uk", "nhs.uk",
@@ -576,6 +638,234 @@ def _independent_source_key(node: dict[str, Any] | None, fallback_id: int) -> st
     return f"node:{fallback_id}"
 
 
+def _verified_external_site_key(node: dict[str, Any] | None) -> str:
+    """Return canonical registrable site when a tool node has verified web attribution, else ''."""
+    if not isinstance(node, dict) or node.get("role") != "tool":
+        return ""
+    for key in ("source_host", "source_url"):
+        val = str(node.get(key) or "").strip().lower()
+        if val:
+            site = _registrable_site_key(val)
+            if site:
+                return site
+    sc = node.get("source_cache")
+    if isinstance(sc, dict):
+        val = str(sc.get("url") or "").strip().lower()
+        if val:
+            site = _registrable_site_key(val)
+            if site:
+                return site
+    return ""
+
+
+def _intrinsic_node_confidence(node: dict[str, Any]) -> float:
+    initial = float(node.get("initial_confidence") or 0.55)
+    ev_score = float(node.get("evidence_confidence") or 0.0)
+    return posterior_confidence(initial, ev_score, 0.0)
+
+
+def _open_world_log_bayes_factor(prob: float) -> float:
+    """Open-world proposition-agreement log-Bayes factor for an independent source.
+
+    Combines an open-world specificity Bayes factor (kappa = 1.5, since false claims
+    in open-domain research scatter across alternative values rather than coinciding
+    on one specific proposition) with correlation-discounted source log-odds (0.5).
+    """
+    return _OPEN_WORLD_AGREEMENT_LOG_BF + _BAYESIAN_LOG_ODDS_DISCOUNT * logit(prob)
+
+
+def _compute_bayesian_multisource_factor(
+    output_node_id: int,
+    nodes_by_id: dict[int, dict[str, Any]],
+    relations: Iterable[dict[str, Any]],
+    *,
+    config: dict[str, Any] | None,
+    prop_cfg: dict[str, Any],
+    confidence_by_id: dict[int, float] | None,
+) -> tuple[float, list[dict[str, Any]]]:
+    output = nodes_by_id.get(output_node_id)
+    if output is None:
+        return 0.0, []
+
+    relation_list = list(relations)
+    is_factual_output = (not _is_procedural_output(output)) and (
+        output.get("task_role") not in _NON_FACTUAL_ROLES
+    )
+    selected: list[dict[str, Any]] = []
+
+    # 1. Positive corroboration:
+    #    - External tool nodes pool symmetric 1-hop cross-site tool<->tool supplements
+    #      by distinct registrable site with 1/sqrt(j) correlated-sample decay.
+    #    - Non-tool factual nodes (e.g. assistant syntheses) retain conservative
+    #      single-strongest premise grounding so internal conjectures never self-inflate.
+    if is_factual_output:
+        if output.get("role") == "tool":
+            out_site = _verified_external_site_key(output)
+            best_sup_by_src: dict[str, dict[str, Any]] = {}
+            for relation in relation_list:
+                if not out_site or relation.get("type") != "supplements":
+                    continue
+                note = str(relation.get("note") or "").strip()
+                if _SAME_SOURCE_NOTE_RE.match(note):
+                    continue
+                if (
+                    relation.get("weight") is not None
+                    and _as_float(relation.get("weight"), 1.0) <= 0.0
+                ):
+                    continue
+                try:
+                    fid = int(relation.get("from_id"))
+                    tid = int(relation.get("to_id"))
+                except (TypeError, ValueError):
+                    continue
+                if fid == tid:
+                    continue
+                if output_node_id == tid:
+                    neighbor_id = fid
+                elif output_node_id == fid:
+                    neighbor_id = tid
+                else:
+                    continue
+                neighbor = nodes_by_id.get(neighbor_id)
+                if (
+                    neighbor is None
+                    or neighbor.get("role") != "tool"
+                    or _is_procedural_output(neighbor)
+                    or neighbor.get("task_role") in _NON_FACTUAL_ROLES
+                    or _are_same_source(output, neighbor)
+                ):
+                    continue
+                nbr_site = _verified_external_site_key(neighbor)
+                if not nbr_site or nbr_site == out_site:
+                    continue
+                nbr_src_key = f"src:{nbr_site}"
+                p_intr = _intrinsic_node_confidence(neighbor)
+                p_curr = (
+                    float(neighbor.get("confidence") or 0.0)
+                    if confidence_by_id is None
+                    else float(confidence_by_id.get(neighbor_id, p_intr))
+                )
+                # Cap by intrinsic prior to prevent positive feedback loops while
+                # allowing contested/debunked neighbors to lose corroborating force.
+                p_eff = min(p_intr, p_curr)
+                threshold = _relation_input_threshold(relation, prop_cfg)
+                if p_eff <= threshold:
+                    continue
+                raw_bf = _open_world_log_bayes_factor(p_eff)
+                if raw_bf <= 0.0:
+                    continue
+                candidate = {
+                    "relation_id": relation.get("id"),
+                    "relation_type": "supplements",
+                    "input_id": neighbor_id,
+                    "output_id": output_node_id,
+                    "direction": 1.0,
+                    "source_key": nbr_src_key,
+                    "input_confidence": round(p_eff, 6),
+                    "input_conf_threshold": threshold,
+                    "raw_bf": raw_bf,
+                }
+                prev = best_sup_by_src.get(nbr_src_key)
+                if prev is None or raw_bf > float(prev["raw_bf"]):
+                    best_sup_by_src[nbr_src_key] = candidate
+            ranked_sup = sorted(
+                best_sup_by_src.values(),
+                key=lambda item: (
+                    -float(item["raw_bf"]),
+                    str(item.get("relation_id")),
+                ),
+            )[:_BAYESIAN_MAX_CORROBORATING_SITES]
+            for idx, item in enumerate(ranked_sup):
+                eff = round(float(item["raw_bf"]) / math.sqrt(idx + 1), 6)
+                clean = {k: v for k, v in item.items() if k != "raw_bf"}
+                clean["contribution"] = eff
+                selected.append(clean)
+        else:
+            pos_items: list[dict[str, Any]] = []
+            for relation in relation_list:
+                signal = _relation_signal(relation)
+                if signal is None or signal[0] != output_node_id or signal[2] <= 0:
+                    continue
+                contrib = relation_factor_contribution(
+                    relation,
+                    nodes_by_id,
+                    config=config,
+                    confidence_by_id=confidence_by_id,
+                    _prop_cfg=prop_cfg,
+                )
+                if contrib is not None and float(contrib.get("contribution") or 0.0) > 0:
+                    pos_items.append(contrib)
+            if pos_items:
+                selected.append(
+                    max(pos_items, key=lambda item: float(item["contribution"]))
+                )
+
+    # 2. Negative challenges (contradicts): symmetric open-world log-Bayes factor
+    #    deduplicated by challenging source site (up to 2 distinct challengers).
+    best_con_by_src: dict[str, dict[str, Any]] = {}
+    for relation in relation_list:
+        if relation.get("type") != "contradicts":
+            continue
+        if (
+            relation.get("weight") is not None
+            and _as_float(relation.get("weight"), 0.5) <= 0.0
+        ):
+            continue
+        try:
+            challenger_id = int(relation.get("from_id"))
+            target_id = int(relation.get("to_id"))
+        except (TypeError, ValueError):
+            continue
+        if target_id != output_node_id or challenger_id == target_id:
+            continue
+        challenger = nodes_by_id.get(challenger_id)
+        if challenger is None or _is_procedural_output(challenger):
+            continue
+        if challenger.get("role") == "tool":
+            p_chal = _intrinsic_node_confidence(challenger)
+        elif confidence_by_id is None:
+            p_chal = float(challenger.get("confidence") or 0.0)
+        else:
+            p_chal = float(confidence_by_id.get(challenger_id, 0.0))
+        threshold = _relation_input_threshold(relation, prop_cfg)
+        if p_chal <= threshold:
+            continue
+        raw_bf = _open_world_log_bayes_factor(p_chal)
+        if raw_bf <= 0.0:
+            continue
+        chal_src_key = _independent_source_key(challenger, challenger_id)
+        candidate = {
+            "relation_id": relation.get("id"),
+            "relation_type": "contradicts",
+            "input_id": challenger_id,
+            "output_id": output_node_id,
+            "direction": -1.0,
+            "source_key": chal_src_key,
+            "input_confidence": round(p_chal, 6),
+            "input_conf_threshold": threshold,
+            "raw_bf": raw_bf,
+        }
+        prev = best_con_by_src.get(chal_src_key)
+        if prev is None or raw_bf > float(prev["raw_bf"]):
+            best_con_by_src[chal_src_key] = candidate
+
+    ranked_con = sorted(
+        best_con_by_src.values(),
+        key=lambda item: (-float(item["raw_bf"]), str(item.get("relation_id"))),
+    )[:_BAYESIAN_MAX_CONTRADICTING_SOURCES]
+    for idx, item in enumerate(ranked_con):
+        eff = round(-float(item["raw_bf"]) / math.sqrt(idx + 1), 6)
+        clean = {k: v for k, v in item.items() if k != "raw_bf"}
+        clean["contribution"] = eff
+        selected.append(clean)
+
+    selected.sort(
+        key=lambda item: (float(item["contribution"]), str(item.get("relation_id")))
+    )
+    total = sum(float(item["contribution"]) for item in selected)
+    return round(total, 6), selected
+
+
 def compute_factor_confidence(
     output_node_id: int,
     nodes_by_id: dict[int, dict[str, Any]],
@@ -583,8 +873,18 @@ def compute_factor_confidence(
     *,
     config: dict[str, Any] | None = None,
     confidence_by_id: dict[int, float] | None = None,
+    _prop_cfg: dict[str, Any] | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
-    prop_cfg = relation_propagation_config(config)
+    prop_cfg = _prop_cfg if _prop_cfg is not None else relation_propagation_config(config)
+    if prop_cfg.get("corroboration_mode") == "bayesian_multisource":
+        return _compute_bayesian_multisource_factor(
+            output_node_id,
+            nodes_by_id,
+            relations,
+            config=config,
+            prop_cfg=prop_cfg,
+            confidence_by_id=confidence_by_id,
+        )
     sup_cap = int(prop_cfg.get("independent_supplements_cap") or 1)
     contributions: list[dict[str, Any]] = []
     for relation in relations:
@@ -596,6 +896,7 @@ def compute_factor_confidence(
             nodes_by_id,
             config=config,
             confidence_by_id=confidence_by_id,
+            _prop_cfg=prop_cfg,
         )
         if contribution is None:
             continue
@@ -710,6 +1011,7 @@ def propagate_relation_confidences(
                 relation_list,
                 config=config,
                 confidence_by_id=confidence_snapshot,
+                _prop_cfg=prop_cfg,
             )
             new_confidence = posterior_confidence(
                 float(node.get("initial_confidence") or 0.55),
@@ -754,7 +1056,18 @@ def propagate_relation_confidences(
                     }
                 )
             if abs(confidence_delta) > min_delta:
+                is_bayesian = (
+                    prop_cfg.get("corroboration_mode") == "bayesian_multisource"
+                )
                 for relation in relation_list:
+                    if is_bayesian and relation.get("type") == "supplements":
+                        affected = relation_affected_node_ids(
+                            relation, config=config, _prop_cfg=prop_cfg
+                        )
+                        if node_id in affected:
+                            for partner_id in affected:
+                                if partner_id != node_id and partner_id in nodes_by_id:
+                                    frontier.add(partner_id)
                     output_id = relation_output_node_id(relation)
                     if output_id is None or output_id not in nodes_by_id:
                         continue

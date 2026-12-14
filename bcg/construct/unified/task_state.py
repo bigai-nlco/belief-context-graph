@@ -15,6 +15,8 @@ from html import escape
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
+from .confidence import _registrable_site_key
+
 ANCHOR_ROLES = frozenset({"task"})
 TASK_ROLES = ANCHOR_ROLES | {"plan", "evidence", "progress", "conclusion", "other"}
 ALL_TASK_ROLES = TASK_ROLES | {"decision"}
@@ -741,12 +743,12 @@ def confidence_tier(node: dict[str, Any]) -> str:
 
 
 def _external_source_key(node: dict[str, Any]) -> str:
-    """Canonical external source identity (host or source_id) for independence accounting."""
+    """Canonical external source identity (registrable site or source_id) for independence accounting."""
     if node.get("role") != "tool":
         return ""
     host = str(node.get("source_host") or "").strip().lower()
     if host:
-        return host[4:] if host.startswith("www.") else host
+        return _registrable_site_key(host) or (host[4:] if host.startswith("www.") else host)
     url = str(node.get("source_url") or "").strip()
     sc = node.get("source_cache")
     if not url and isinstance(sc, dict):
@@ -755,7 +757,7 @@ def _external_source_key(node: dict[str, Any]) -> str:
         try:
             h = (urlsplit(url).hostname or "").lower()
             if h:
-                return h[4:] if h.startswith("www.") else h
+                return _registrable_site_key(h) or (h[4:] if h.startswith("www.") else h)
         except ValueError:
             pass
     if isinstance(sc, dict) and sc.get("source_id"):
@@ -779,6 +781,7 @@ def compute_epistemic_signals(
     support_sources: dict[int, set[str]] = {
         nid: ({k} if k else set()) for nid, k in ext_key.items()
     }
+    corroboration_neighbors: dict[int, set[int]] = {}
     dependents: dict[int, set[int]] = {}
 
     for e in edges.values():
@@ -798,10 +801,15 @@ def compute_epistemic_signals(
                 support_sources[a].add(ext_key[b])
             if na.get("task_role") in {"evidence", "conclusion"}:
                 dependents.setdefault(b, set()).add(a)
+                corroboration_neighbors.setdefault(b, set()).add(a)
         elif etype == "supplements":
-            # Non-same-source supplements between distinct sources corroborate the target.
+            # Non-same-source supplements between distinct external sites corroborate symmetrically.
             if ext_key.get(a) and ext_key.get(a) != ext_key.get(b):
                 support_sources[b].add(ext_key[a])
+                corroboration_neighbors.setdefault(b, set()).add(a)
+            if ext_key.get(b) and ext_key.get(a) and ext_key.get(b) != ext_key.get(a):
+                support_sources[a].add(ext_key[b])
+                corroboration_neighbors.setdefault(a, set()).add(b)
 
     # Propagate unresolved contradictions forward along depends_on (up to 3 hops)
     # so downstream calculations/conclusions resting on a contested premise are flagged.
@@ -842,6 +850,7 @@ def compute_epistemic_signals(
             "tier": confidence_tier(n),
             "source_category": src_cat,
             "independent_sources": len(support_sources.get(nid, ())),
+            "corroboration_degree": len(corroboration_neighbors.get(nid, ())),
             "tainted_by_conflicts": sorted(tainted_by.get(nid, ())),
         }
     return signals, tainted_downstream_by_conflict

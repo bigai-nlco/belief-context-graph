@@ -47,6 +47,7 @@ from .confidence import (
     normalize_confidence_config,
     propagate_relation_confidences,
     recompute_evidence_confidence_from_node,
+    relation_affected_node_ids,
     relation_output_node_id,
 )
 from .edge_recall import (
@@ -2450,10 +2451,10 @@ class StreamingBeliefBuilder:
         added_relations = self.graph.relations[before_relation_count:]
         seed_output_node_ids = [
             node_id
-            for node_id in (
-                relation_output_node_id(relation) for relation in added_relations
+            for relation in added_relations
+            for node_id in relation_affected_node_ids(
+                relation, config=self.options.confidence_config
             )
-            if node_id is not None
         ]
         propagation_report = (
             self._propagate_relation_confidences(
@@ -2689,10 +2690,10 @@ class StreamingBeliefBuilder:
 
         seed_output_node_ids = [
             node_id
-            for node_id in (
-                relation_output_node_id(relation) for relation in added_relations
+            for relation in added_relations
+            for node_id in relation_affected_node_ids(
+                relation, config=self.options.confidence_config
             )
-            if node_id is not None
         ]
         propagation_report = (
             self._propagate_relation_confidences(
@@ -2851,10 +2852,10 @@ class StreamingBeliefBuilder:
         added_relations = self.graph.relations[before_relation_count:]
         seed_output_node_ids = [
             node_id
-            for node_id in (
-                relation_output_node_id(relation) for relation in added_relations
+            for relation in added_relations
+            for node_id in relation_affected_node_ids(
+                relation, config=self.options.confidence_config
             )
-            if node_id is not None
         ]
         propagation_report = (
             self._propagate_relation_confidences(

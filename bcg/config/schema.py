@@ -179,6 +179,7 @@ class RelationPropagationSettings(_ForbidExtra):
     supplements_weight_factor: float | None = Field(default=None, ge=0.0, le=3.0)
     contradicts_weight_factor: float | None = Field(default=None, ge=0.0, le=3.0)
     independent_supplements_cap: int | None = Field(default=None, ge=1, le=5)
+    corroboration_mode: Literal["legacy", "bayesian_multisource"] | None = None
 
 
 class ConfidenceSettings(_ForbidExtra):

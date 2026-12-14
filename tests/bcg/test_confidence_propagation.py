@@ -412,3 +412,73 @@ def test_depends_on_does_not_boost_non_factual_task_or_plan_nodes() -> None:
     assert nodes[4]["factor_confidence"] == 0.0 and nodes[4]["confidence"] == pytest.approx(0.677)
     # Substantive assistant conclusion still gets boosted normally!
     assert nodes[5]["factor_confidence"] > 0.0 and nodes[5]["confidence"] > 0.481
+
+
+def test_bayesian_multisource_symmetric_corroboration_and_guardrails() -> None:
+    cfg = unified_confidence.normalize_confidence_config(
+        {"relation_propagation": {"corroboration_mode": "bayesian_multisource"}}
+    )
+    assert cfg["relation_propagation"]["corroboration_mode"] == "bayesian_multisource"
+
+    nodes = {
+        # k=1 uncorroborated general-web node stays strictly at 0.545 (zero single-source inflation)
+        0: _node(0.545, role="tool", task_role="evidence", source_host="solo.example"),
+        # k=2 distinct general-web sites: symmetric corroboration lifts BOTH to ~0.663 (< 0.70, no 2-blog rumor jump)
+        1: _node(0.545, role="tool", task_role="evidence", source_host="site-a.org"),
+        2: _node(0.545, role="tool", task_role="evidence", source_host="site-b.net"),
+        # k=3 distinct general-web sites: star hub 10 crosses >= 0.70 (~0.736) purely via cross-site consensus
+        10: _node(0.545, role="tool", task_role="evidence", source_host="hub.org"),
+        11: _node(0.545, role="tool", task_role="evidence", source_host="spoke1.net"),
+        12: _node(0.545, role="tool", task_role="evidence", source_host="spoke2.com"),
+        # k=2 where general-web (0.545) is corroborated by scholarly (0.733): BOTH cross >= 0.70
+        20: _node(0.545, role="tool", task_role="evidence", source_host="report.org"),
+        21: _node(0.733, role="tool", task_role="evidence", source_host="nature.com"),
+        # Subdomain deduplication: nature.com + docs.nature.com count as 1 site (identical to single nature.com)
+        30: _node(0.545, role="tool", task_role="evidence", source_host="target-sub.org"),
+        31: _node(0.733, role="tool", task_role="evidence", source_host="docs.nature.com"),
+        # Open-domain general-web contradiction (0.545 vs 0.545): target drops < 0.50 into low tier
+        40: _node(0.545, role="tool", task_role="evidence", source_host="sete.gr"),
+        41: _node(0.545, role="tool", task_role="evidence", source_host="statistics.gr"),
+        # Debunked neighbor guardrail: 51 (0.545) debunked by official 52 (0.827) (< 0.50) must NOT boost 50
+        50: _node(0.545, role="tool", task_role="evidence", source_host="echo.org"),
+        51: _node(0.545, role="tool", task_role="evidence", source_host="debunked.net"),
+        52: _node(0.827, role="tool", task_role="evidence", source_host="oecd.org"),
+        # Assistant internal conjecture (0.432) supplemented by official tool (0.827) stays conservative (< 0.55),
+        # while confirmed assistant synthesis (0.677) grounded on 3-site corroborated hub 10 crosses >= 0.70.
+        60: _node(0.432, role="assistant", task_role="conclusion"),
+        61: _node(0.677, role="assistant", task_role="conclusion"),
+        # Unattributed mixed batch tool node (no verified source_host/url) cannot falsely claim cross-site boost
+        70: _node(0.470, role="tool", task_role="evidence", source_category="mixed_or_unattributed"),
+    }
+    relations = [
+        {"id": 1, "from_id": 2, "to_id": 1, "type": "supplements"},
+        {"id": 2, "from_id": 11, "to_id": 10, "type": "supplements"},
+        {"id": 3, "from_id": 12, "to_id": 10, "type": "supplements"},
+        {"id": 4, "from_id": 21, "to_id": 20, "type": "supplements"},
+        {"id": 5, "from_id": 21, "to_id": 30, "type": "supplements"},
+        {"id": 6, "from_id": 31, "to_id": 30, "type": "supplements"},
+        {"id": 7, "from_id": 41, "to_id": 40, "type": "contradicts", "weight": 0.5},
+        {"id": 8, "from_id": 50, "to_id": 51, "type": "supplements"},
+        {"id": 9, "from_id": 52, "to_id": 51, "type": "contradicts", "weight": 0.5},
+        {"id": 10, "from_id": 52, "to_id": 60, "type": "supplements"},
+        {"id": 11, "from_id": 61, "to_id": 10, "type": "depends_on", "weight": 0.5},
+        {"id": 12, "from_id": 52, "to_id": 70, "type": "supplements"},
+    ]
+
+    assert unified_confidence.relation_affected_node_ids(relations[0], config=cfg) == [1, 2]
+    unified_confidence.propagate_relation_confidences(
+        nodes, relations, config=cfg, record_history=False
+    )
+
+    assert nodes[0]["confidence"] == pytest.approx(0.545)
+    assert nodes[1]["confidence"] == pytest.approx(nodes[2]["confidence"])
+    assert 0.65 < nodes[1]["confidence"] < 0.70
+    assert nodes[10]["confidence"] >= 0.70
+    assert nodes[20]["confidence"] >= 0.70 and nodes[21]["confidence"] >= 0.70
+    assert nodes[30]["confidence"] == pytest.approx(nodes[20]["confidence"])
+    assert nodes[40]["confidence"] < 0.50
+    assert nodes[51]["confidence"] < 0.50
+    assert nodes[50]["confidence"] == pytest.approx(0.545)
+    assert 0.432 < nodes[60]["confidence"] < 0.55
+    assert nodes[61]["confidence"] >= 0.70
+    assert nodes[70]["confidence"] == pytest.approx(0.470)

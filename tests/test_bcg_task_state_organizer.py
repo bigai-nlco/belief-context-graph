@@ -909,3 +909,29 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
     assert sess._builder._client_context_state["headroom_steps"] == 10.9
     assert sess._builder._client_context_state["current_tokens"] == 18500
     assert 2 in sess._builder._phase_boundary_steps
+
+
+def test_symmetric_epistemic_signals_and_registrable_site_dedup() -> None:
+    from bcg.construct.unified.task_state import compute_epistemic_signals
+
+    nodes = {
+        1: {"id": 1, "role": "tool", "task_role": "evidence", "source_host": "www.imf.org", "confidence": 0.78},
+        2: {"id": 2, "role": "tool", "task_role": "evidence", "source_host": "data.worldbank.org", "confidence": 0.78},
+        3: {"id": 3, "role": "tool", "task_role": "evidence", "source_host": "nature.com", "confidence": 0.733},
+        4: {"id": 4, "role": "tool", "task_role": "evidence", "source_host": "docs.nature.com", "confidence": 0.733},
+        5: {"id": 5, "role": "tool", "task_role": "evidence", "source_host": "stats.gov.cn", "confidence": 0.827},
+        6: {"id": 6, "role": "tool", "task_role": "evidence", "source_host": "ndrc.gov.cn", "confidence": 0.827},
+    }
+    edges = {
+        1: {"id": 1, "from_id": 2, "to_id": 1, "type": "supplements", "note": "World Bank corroborates IMF"},
+        2: {"id": 2, "from_id": 4, "to_id": 3, "type": "supplements", "note": "Same site subdomain"},
+        3: {"id": 3, "from_id": 6, "to_id": 5, "type": "supplements", "note": "Two distinct .gov.cn ministries"},
+    }
+    signals, _ = compute_epistemic_signals(nodes, edges)
+    # Cross-site supplements symmetrically give BOTH endpoints independent_sources == 2
+    assert signals[1]["independent_sources"] == 2 and signals[2]["independent_sources"] == 2
+    assert signals[1]["corroboration_degree"] == 1 and signals[2]["corroboration_degree"] == 1
+    # Subdomains of the same registrable site collapse to 1 source
+    assert signals[3]["independent_sources"] == 1 and signals[4]["independent_sources"] == 1
+    # Two-part public suffix (.gov.cn) keeps distinct ministries separate
+    assert signals[5]["independent_sources"] == 2 and signals[6]["independent_sources"] == 2
