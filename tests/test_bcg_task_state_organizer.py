@@ -911,7 +911,7 @@ def test_stream_deterministic_source_reuse_edges_and_task_id_inheritance(tmp_pat
     assert 2 in sess._builder._phase_boundary_steps
 
 
-def test_symmetric_epistemic_signals_and_registrable_site_dedup() -> None:
+def test_directed_epistemic_signals_and_registrable_site_dedup() -> None:
     from bcg.construct.unified.task_state import compute_epistemic_signals
 
     nodes = {
@@ -928,10 +928,10 @@ def test_symmetric_epistemic_signals_and_registrable_site_dedup() -> None:
         3: {"id": 3, "from_id": 6, "to_id": 5, "type": "supplements", "note": "Two distinct .gov.cn ministries"},
     }
     signals, _ = compute_epistemic_signals(nodes, edges)
-    # Cross-site supplements symmetrically give BOTH endpoints independent_sources == 2
-    assert signals[1]["independent_sources"] == 2 and signals[2]["independent_sources"] == 2
-    assert signals[1]["corroboration_degree"] == 1 and signals[2]["corroboration_degree"] == 1
+    # Directed entailment: target 1 gets independent_sources == 2, while 2 keeps 1 (no reverse back-wash)
+    assert signals[1]["independent_sources"] == 2 and signals[2]["independent_sources"] == 1
+    assert signals[1]["corroboration_degree"] == 1 and signals[2]["corroboration_degree"] == 0
     # Subdomains of the same registrable site collapse to 1 source
     assert signals[3]["independent_sources"] == 1 and signals[4]["independent_sources"] == 1
-    # Two-part public suffix (.gov.cn) keeps distinct ministries separate
-    assert signals[5]["independent_sources"] == 2 and signals[6]["independent_sources"] == 2
+    # Two-part public suffix (.gov.cn) keeps distinct ministries separate on target 5
+    assert signals[5]["independent_sources"] == 2 and signals[6]["independent_sources"] == 1

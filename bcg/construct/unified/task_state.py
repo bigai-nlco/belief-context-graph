@@ -803,13 +803,10 @@ def compute_epistemic_signals(
                 dependents.setdefault(b, set()).add(a)
                 corroboration_neighbors.setdefault(b, set()).add(a)
         elif etype == "supplements":
-            # Non-same-source supplements between distinct external sites corroborate symmetrically.
+            # Non-same-source supplements between distinct external sites corroborate target (from_id -> to_id).
             if ext_key.get(a) and ext_key.get(a) != ext_key.get(b):
                 support_sources[b].add(ext_key[a])
                 corroboration_neighbors.setdefault(b, set()).add(a)
-            if ext_key.get(b) and ext_key.get(a) and ext_key.get(b) != ext_key.get(a):
-                support_sources[a].add(ext_key[b])
-                corroboration_neighbors.setdefault(a, set()).add(b)
 
     # Propagate unresolved contradictions forward along depends_on (up to 3 hops)
     # so downstream calculations/conclusions resting on a contested premise are flagged.

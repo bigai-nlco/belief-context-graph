@@ -414,7 +414,7 @@ def test_depends_on_does_not_boost_non_factual_task_or_plan_nodes() -> None:
     assert nodes[5]["factor_confidence"] > 0.0 and nodes[5]["confidence"] > 0.481
 
 
-def test_bayesian_multisource_symmetric_corroboration_and_guardrails() -> None:
+def test_bayesian_multisource_directed_triangulation_and_guardrails() -> None:
     cfg = unified_confidence.normalize_confidence_config(
         {"relation_propagation": {"corroboration_mode": "bayesian_multisource"}}
     )
@@ -423,17 +423,19 @@ def test_bayesian_multisource_symmetric_corroboration_and_guardrails() -> None:
     nodes = {
         # k=1 uncorroborated general-web node stays strictly at 0.545 (zero single-source inflation)
         0: _node(0.545, role="tool", task_role="evidence", source_host="solo.example"),
-        # k=2 distinct general-web sites: symmetric corroboration lifts BOTH to ~0.663 (< 0.70, no 2-blog rumor jump)
+        # k=2 (m=1 single corroborator): directed entailment lifts target 1 within medium (< 0.70),
+        # while corroborator 2 (from_id) does NOT receive reverse authority back-wash
         1: _node(0.545, role="tool", task_role="evidence", source_host="site-a.org"),
         2: _node(0.545, role="tool", task_role="evidence", source_host="site-b.net"),
-        # k=3 distinct general-web sites: star hub 10 crosses >= 0.70 (~0.736) purely via cross-site consensus
+        # k=3 (m=2 distinct external general-web corroborators): star hub 10 crosses >= 0.70 via 3-site triangulation!
         10: _node(0.545, role="tool", task_role="evidence", source_host="hub.org"),
         11: _node(0.545, role="tool", task_role="evidence", source_host="spoke1.net"),
         12: _node(0.545, role="tool", task_role="evidence", source_host="spoke2.com"),
-        # k=2 where general-web (0.545) is corroborated by scholarly (0.733): BOTH cross >= 0.70
+        # k=2 (m=1 single scholarly/official corroborator on 0.545): target 20 rises in medium (< 0.70),
+        # preventing a single search-snippet pair from saturating high-tier early-stop!
         20: _node(0.545, role="tool", task_role="evidence", source_host="report.org"),
         21: _node(0.733, role="tool", task_role="evidence", source_host="nature.com"),
-        # Subdomain deduplication: nature.com + docs.nature.com count as 1 site (identical to single nature.com)
+        # Subdomain deduplication: nature.com + docs.nature.com count as 1 site (stays < 0.70, identical to single site)
         30: _node(0.545, role="tool", task_role="evidence", source_host="target-sub.org"),
         31: _node(0.733, role="tool", task_role="evidence", source_host="docs.nature.com"),
         # Open-domain general-web contradiction (0.545 vs 0.545): target drops < 0.50 into low tier
@@ -458,23 +460,23 @@ def test_bayesian_multisource_symmetric_corroboration_and_guardrails() -> None:
         {"id": 5, "from_id": 21, "to_id": 30, "type": "supplements"},
         {"id": 6, "from_id": 31, "to_id": 30, "type": "supplements"},
         {"id": 7, "from_id": 41, "to_id": 40, "type": "contradicts", "weight": 0.5},
-        {"id": 8, "from_id": 50, "to_id": 51, "type": "supplements"},
+        {"id": 8, "from_id": 51, "to_id": 50, "type": "supplements"},
         {"id": 9, "from_id": 52, "to_id": 51, "type": "contradicts", "weight": 0.5},
         {"id": 10, "from_id": 52, "to_id": 60, "type": "supplements"},
         {"id": 11, "from_id": 61, "to_id": 10, "type": "depends_on", "weight": 0.5},
         {"id": 12, "from_id": 52, "to_id": 70, "type": "supplements"},
     ]
 
-    assert unified_confidence.relation_affected_node_ids(relations[0], config=cfg) == [1, 2]
+    assert unified_confidence.relation_affected_node_ids(relations[0], config=cfg) == [1]
     unified_confidence.propagate_relation_confidences(
         nodes, relations, config=cfg, record_history=False
     )
 
     assert nodes[0]["confidence"] == pytest.approx(0.545)
-    assert nodes[1]["confidence"] == pytest.approx(nodes[2]["confidence"])
-    assert 0.65 < nodes[1]["confidence"] < 0.70
+    assert 0.62 < nodes[1]["confidence"] < 0.70
+    assert nodes[2]["confidence"] == pytest.approx(0.545)
     assert nodes[10]["confidence"] >= 0.70
-    assert nodes[20]["confidence"] >= 0.70 and nodes[21]["confidence"] >= 0.70
+    assert 0.65 < nodes[20]["confidence"] < 0.70
     assert nodes[30]["confidence"] == pytest.approx(nodes[20]["confidence"])
     assert nodes[40]["confidence"] < 0.50
     assert nodes[51]["confidence"] < 0.50

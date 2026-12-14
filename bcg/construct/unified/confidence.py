@@ -452,20 +452,7 @@ def relation_affected_node_ids(
     _prop_cfg: dict[str, Any] | None = None,
 ) -> list[int]:
     """Return node IDs whose factor_confidence can be directly changed by ``relation``."""
-    prop_cfg = _prop_cfg if _prop_cfg is not None else relation_propagation_config(config)
-    if (
-        prop_cfg.get("corroboration_mode") == "bayesian_multisource"
-        and relation.get("type") == "supplements"
-    ):
-        note = str(relation.get("note") or "").strip()
-        if _SAME_SOURCE_NOTE_RE.match(note):
-            return []
-        try:
-            fid = int(relation.get("from_id"))
-            tid = int(relation.get("to_id"))
-        except (TypeError, ValueError):
-            return []
-        return [] if fid == tid else [tid, fid]
+    del config, _prop_cfg
     out = relation_output_node_id(relation)
     return [] if out is None else [out]
 
@@ -582,8 +569,10 @@ def relation_factor_contribution(
 
 
 _INDEPENDENT_SUPPLEMENTS_DECAY = (1.0, 0.7, 0.5, 0.35, 0.25)
-_OPEN_WORLD_AGREEMENT_LOG_BF = math.log(1.5)
-_BAYESIAN_LOG_ODDS_DISCOUNT = 0.5
+_OPEN_WORLD_CORROBORATION_LOG_BF = math.log(1.43)
+_BAYESIAN_CORROBORATION_LOG_ODDS_WEIGHT = 0.19
+_OPEN_WORLD_CHALLENGE_LOG_BF = math.log(1.5)
+_BAYESIAN_CHALLENGE_LOG_ODDS_WEIGHT = 0.5
 _BAYESIAN_MAX_CORROBORATING_SITES = 3
 _BAYESIAN_MAX_CONTRADICTING_SOURCES = 2
 _TWO_PART_PUBLIC_SUFFIXES = frozenset(
@@ -664,14 +653,20 @@ def _intrinsic_node_confidence(node: dict[str, Any]) -> float:
     return posterior_confidence(initial, ev_score, 0.0)
 
 
-def _open_world_log_bayes_factor(prob: float) -> float:
-    """Open-world proposition-agreement log-Bayes factor for an independent source.
+def _open_world_corroboration_log_bf(prob: float) -> float:
+    """Directed proposition-entailment log-Bayes factor for an incoming corroborating site.
 
-    Combines an open-world specificity Bayes factor (kappa = 1.5, since false claims
-    in open-domain research scatter across alternative values rather than coinciding
-    on one specific proposition) with correlation-discounted source log-odds (0.5).
+    Calibrated by the 3-site triangulation principle: no single corroborating neighbor
+    (k = 2) can promote a general-web observation (0.545) into high (>= 0.70), preventing
+    unread search snippets from prematurely saturating task state, whereas two or more
+    independent external websites converging on the same target anchor (k >= 3) cross 0.70.
     """
-    return _OPEN_WORLD_AGREEMENT_LOG_BF + _BAYESIAN_LOG_ODDS_DISCOUNT * logit(prob)
+    return _OPEN_WORLD_CORROBORATION_LOG_BF + _BAYESIAN_CORROBORATION_LOG_ODDS_WEIGHT * logit(prob)
+
+
+def _open_world_challenge_log_bf(prob: float) -> float:
+    """Open-world falsification/challenge log-Bayes factor for an incoming contradiction."""
+    return _OPEN_WORLD_CHALLENGE_LOG_BF + _BAYESIAN_CHALLENGE_LOG_ODDS_WEIGHT * logit(prob)
 
 
 def _compute_bayesian_multisource_factor(
@@ -693,9 +688,12 @@ def _compute_bayesian_multisource_factor(
     )
     selected: list[dict[str, Any]] = []
 
-    # 1. Positive corroboration:
-    #    - External tool nodes pool symmetric 1-hop cross-site tool<->tool supplements
-    #      by distinct registrable site with 1/sqrt(j) correlated-sample decay.
+    # 1. Positive corroboration (directed logical entailment: from_id --supplements--> to_id):
+    #    - If A supplements B (A = B & delta_A), observing A corroborates B, whereas B does
+    #      not verify A's extra claims delta_A (preventing authority back-wash onto blogs).
+    #    - External tool anchors pool incoming cross-site tool->tool supplements by distinct
+    #      registrable site with 1/sqrt(j) correlated-sample decay, requiring k >= 3 total
+    #      sites (m >= 2 corroborators) for general-web claims to cross >= 0.70.
     #    - Non-tool factual nodes (e.g. assistant syntheses) retain conservative
     #      single-strongest premise grounding so internal conjectures never self-inflate.
     if is_factual_output:
@@ -718,14 +716,9 @@ def _compute_bayesian_multisource_factor(
                     tid = int(relation.get("to_id"))
                 except (TypeError, ValueError):
                     continue
-                if fid == tid:
+                if fid == tid or tid != output_node_id:
                     continue
-                if output_node_id == tid:
-                    neighbor_id = fid
-                elif output_node_id == fid:
-                    neighbor_id = tid
-                else:
-                    continue
+                neighbor_id = fid
                 neighbor = nodes_by_id.get(neighbor_id)
                 if (
                     neighbor is None
@@ -751,7 +744,7 @@ def _compute_bayesian_multisource_factor(
                 threshold = _relation_input_threshold(relation, prop_cfg)
                 if p_eff <= threshold:
                     continue
-                raw_bf = _open_world_log_bayes_factor(p_eff)
+                raw_bf = _open_world_corroboration_log_bf(p_eff)
                 if raw_bf <= 0.0:
                     continue
                 candidate = {
@@ -830,7 +823,7 @@ def _compute_bayesian_multisource_factor(
         threshold = _relation_input_threshold(relation, prop_cfg)
         if p_chal <= threshold:
             continue
-        raw_bf = _open_world_log_bayes_factor(p_chal)
+        raw_bf = _open_world_challenge_log_bf(p_chal)
         if raw_bf <= 0.0:
             continue
         chal_src_key = _independent_source_key(challenger, challenger_id)
@@ -1056,18 +1049,7 @@ def propagate_relation_confidences(
                     }
                 )
             if abs(confidence_delta) > min_delta:
-                is_bayesian = (
-                    prop_cfg.get("corroboration_mode") == "bayesian_multisource"
-                )
                 for relation in relation_list:
-                    if is_bayesian and relation.get("type") == "supplements":
-                        affected = relation_affected_node_ids(
-                            relation, config=config, _prop_cfg=prop_cfg
-                        )
-                        if node_id in affected:
-                            for partner_id in affected:
-                                if partner_id != node_id and partner_id in nodes_by_id:
-                                    frontier.add(partner_id)
                     output_id = relation_output_node_id(relation)
                     if output_id is None or output_id not in nodes_by_id:
                         continue
