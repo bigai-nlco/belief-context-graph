@@ -850,6 +850,7 @@ def compute_epistemic_signals(
             "tier": confidence_tier(n),
             "source_category": src_cat,
             "independent_sources": len(support_sources.get(nid, ())),
+            "support_sites": sorted(support_sources.get(nid, ())),
             "corroboration_degree": len(corroboration_neighbors.get(nid, ())),
             "tainted_by_conflicts": sorted(tainted_by.get(nid, ())),
         }
@@ -1219,7 +1220,8 @@ def _render_organized_task_state(
         header = (
             "## Task state\n"
             f"Live BCG reasoning state ({freshness}). "
-            "Confidence tiers reflect propagated source authority and graph relations. "
+            "Confidence tiers and site counts reflect individual-claim reliability across the graph, "
+            "whereas deliverable status (`strong`/`partial`/`missing`) tracks sub-dimension coverage completeness. "
             "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
             "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
             "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
@@ -1229,7 +1231,8 @@ def _render_organized_task_state(
         header = (
             "## Task state\n"
             "Live BCG reasoning state. "
-            "Confidence tiers reflect propagated source authority and graph relations. "
+            "Confidence tiers and site counts reflect individual-claim reliability across the graph, "
+            "whereas deliverable status (`strong`/`partial`/`missing`) tracks sub-dimension coverage completeness. "
             "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
             "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
             "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
@@ -1256,7 +1259,17 @@ def _render_organized_task_state(
             continue
         d_status = str(entry.get("status") or "missing")
         eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
-        shown_eids = eids[-4:]
+        if len(eids) > 4:
+            ranked_eids = sorted(
+                enumerate(eids),
+                key=lambda pair: (
+                    int(epistemic.get(pair[1], {}).get("independent_sources", 0)) >= 2,
+                    pair[0],
+                ),
+            )[-4:]
+            shown_eids = [eid for _, eid in sorted(ranked_eids, key=lambda pair: pair[0])]
+        else:
+            shown_eids = eids
         deliv_refs.update(shown_eids)
         if shown_eids:
             any_tainted = any(epistemic.get(eid, {}).get("tainted_by_conflicts") for eid in shown_eids)
@@ -1266,8 +1279,12 @@ def _render_organized_task_state(
                 default="",
             )
             strength = "contested" if any_tainted else best_tier
+            deliv_sites: set[str] = set()
+            for eid in eids:
+                deliv_sites.update(epistemic.get(eid, {}).get("support_sites") or ())
+            site_tag = f", {len(deliv_sites)} sites" if len(deliv_sites) >= 2 else ""
             id_part = ", ".join(f"B{eid}" for eid in shown_eids)
-            ref_suffix = f" [{id_part} | {strength}]" if strength else f" [{id_part}]"
+            ref_suffix = f" [{id_part} | {strength}{site_tag}]" if strength else f" [{id_part}]"
         else:
             ref_suffix = ""
         if d_status == "blocked":
@@ -1353,15 +1370,23 @@ def _render_organized_task_state(
         )
 
     # 2. High-confidence reasoning backbone (TSG-curated core findings + omitted-history safety net)
+    def _backbone_tier_tag(sig: dict[str, Any]) -> str:
+        tier = sig.get("tier") or ""
+        indep = int(sig.get("independent_sources") or 0)
+        if tier and indep >= 2:
+            return f" ({tier}, {indep} sites)"
+        if tier:
+            return f" ({tier})"
+        return ""
+
     backbone_ids = [
         i for i in (organized.get("backbone_finding_ids") or ())
         if type(i) is int and i in nodes and i not in verify_ids
-    ][:8]
+    ][:10]
     shown_backbone: set[int] = set()
     for order_idx, bid in enumerate(backbone_ids):
         sig = epistemic.get(bid) or {}
-        tier = sig.get("tier") or ""
-        t_tag = f" ({tier})" if tier else ""
+        t_tag = _backbone_tier_tag(sig)
         add(2, 2, order_idx, [f"- [B{bid}]{t_tag} {_clip_state_text(_display(nodes[bid]), 240)}"], {bid})
         shown_backbone.add(bid)
 
@@ -1394,6 +1419,7 @@ def _render_organized_task_state(
         ranked = sorted(
             omitted_kept,
             key=lambda i: (
+                int(epistemic.get(i, {}).get("independent_sources") or 0) >= 2,
                 epistemic.get(i, {}).get("confidence") or 0.0,
                 nodes[i].get("task_role") == "conclusion",
                 i,
@@ -1402,8 +1428,7 @@ def _render_organized_task_state(
         omitted_kept = sorted(ranked[-10:])
     for i in omitted_kept:
         sig = epistemic.get(i) or {}
-        tier = sig.get("tier") or ""
-        t_tag = f" ({tier})" if tier else ""
+        t_tag = _backbone_tier_tag(sig)
         add(2, 4, 10**6 + i, [f"- [B{i}]{t_tag} {_clip_state_text(_display(nodes[i]), 240)}"], {i})
 
     # 3. Cached sources (live deterministic registry, filtered & compacted)
