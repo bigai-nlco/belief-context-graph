@@ -200,7 +200,6 @@ def _collect_step_profiles(
     eligible_finding_ids: set[int],
     closed_gap_sources: set[int],
     unresolved_conflicts: list[dict[str, Any]] | None = None,
-    epistemic: dict[int, dict[str, Any]] | None = None,
     trajectory: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[int, int]]:
     """Build deterministic per-step profiles from BCG nodes, edges, and raw turn lengths."""
@@ -313,18 +312,12 @@ def _collect_step_profiles(
         is_dead_end = bool(tool_counts) and not fact_ids and (
             (tool_result_nodes > 0 and bad_tool_results == tool_result_nodes) or tool_result_nodes == 0
         )
-        corroborated_hubs = sum(
-            1
-            for fid in fact_ids
-            if int((epistemic or {}).get(fid, {}).get("independent_sources") or 0) >= 2
-        )
         profiles.append({
             "step": s,
             "turn_ids": list(step_turn_ids[s]),
             "est_tokens": max(60, step_raw_chars.get(s, 0) // 4 + 16),
             "tools": dict(sorted(tool_counts.items())),
             "fact_ids": sorted(fact_ids),
-            "corroborated_hubs": corroborated_hubs,
             "created_sources": sorted(created_sids),
             "reused_sources": sorted(reused_sources.get(s, ())),
             "reused_by_steps": reused_list,
@@ -421,24 +414,20 @@ def collect_organizer_candidates(
     )
     epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
 
-    # Incremental-first bounded pool (64 slots): guarantee newly added findings and
-    # conflict-tainted conclusions are never squeezed out, while protecting cited
-    # evidence and multi-source star-hub anchors across earlier subgraphs.
-    if len(dedup_findings) > 64:
-        new_ids = [i for i in dedup_findings if i > prev_as_of][-28:]
+    # Incremental-first bounded pool (56 slots): guarantee newly added findings and
+    # conflict-tainted conclusions are never squeezed out, while preserving cited evidence.
+    if len(dedup_findings) > 56:
+        new_ids = [i for i in dedup_findings if i > prev_as_of][-32:]
         tainted_ids = [i for i in dedup_findings if epistemic.get(i, {}).get("tainted_by_conflicts")][-8:]
         keep_set = set(new_ids) | set(tainted_ids)
-        remaining = max(0, 64 - len(keep_set))
+        remaining = max(0, 56 - len(keep_set))
         if remaining > 0:
             older = [i for i in dedup_findings if i not in keep_set]
             ranked_older = sorted(
                 older,
                 key=lambda i: (
                     i in prev_cited,
-                    int(epistemic.get(i, {}).get("independent_sources") or 0) >= 2,
                     epistemic.get(i, {}).get("tier") == "high",
-                    min(int(epistemic.get(i, {}).get("independent_sources") or 0), 4),
-                    min(int(epistemic.get(i, {}).get("corroboration_degree") or 0), 4),
                     nodes[i]["task_role"] == "conclusion",
                     bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
                     nodes[i].get("role") == "tool",
@@ -461,7 +450,6 @@ def collect_organizer_candidates(
             "tier": epistemic.get(i, {}).get("tier", ""),
             "source_category": epistemic.get(i, {}).get("source_category", ""),
             "independent_sources": epistemic.get(i, {}).get("independent_sources", 0),
-            "corroboration_degree": epistemic.get(i, {}).get("corroboration_degree", 0),
             "tainted_by_conflicts": epistemic.get(i, {}).get("tainted_by_conflicts", []),
         }
         for i in dedup_findings
@@ -504,28 +492,15 @@ def collect_organizer_candidates(
         eligible_finding_ids=set(raw_findings),
         closed_gap_sources=closed_gap_sources,
         unresolved_conflicts=conflicts,
-        epistemic=epistemic,
         trajectory=trajectory,
     )
     for c in conflicts:
         c["steps"] = sorted({s for nid in (c["from_id"], c["to_id"]) if (s := node_step.get(nid)) is not None})
 
-    epistemic_summary = {
-        fid: {
-            "tier": epistemic.get(fid, {}).get("tier", ""),
-            "confidence": epistemic.get(fid, {}).get("confidence"),
-            "independent_sources": epistemic.get(fid, {}).get("independent_sources", 0),
-            "corroboration_degree": epistemic.get(fid, {}).get("corroboration_degree", 0),
-            "tainted_by_conflicts": epistemic.get(fid, {}).get("tainted_by_conflicts", []),
-        }
-        for fid in raw_findings
-    }
-
     return {
         "max_node_id": max_node_id,
         "all_node_ids": set(nodes.keys()),
         "all_evidence_ids": set(raw_findings),
-        "epistemic_summary": epistemic_summary,
         "candidate_findings": candidate_findings,
         "conflicts": conflicts,
         "cached_sources": cached_sources,
@@ -780,8 +755,6 @@ def _format_finding_candidate_lines(
             meta_bits.append(str(src_cat))
         if f.get("independent_sources") is not None:
             meta_bits.append(f"indep_src={f['independent_sources']}")
-        if int(f.get("independent_sources") or 0) >= 2 and int(f.get("corroboration_degree") or 0) >= 1:
-            meta_bits.append(f"hub_deg={f['corroboration_degree']}")
         if f.get("tainted_by_conflicts"):
             meta_bits.append(f"TAINTED_BY:[{','.join(f'R{r}' for r in f['tainted_by_conflicts'])}]")
         meta_bits.append(f"turn={f['turn']}")
@@ -868,7 +841,6 @@ def _format_working_memory_catalog(
         if not facts_s:
             facts_s = "none"
         src_s = f" | src:{','.join(p['created_sources'][:4])}" if p.get("created_sources") else ""
-        hubs_s = f" | hubs:{p['corroborated_hubs']}" if int(p.get("corroborated_hubs") or 0) > 0 else ""
         reused_by = p.get("reused_by_steps") or []
         heat_tags: list[str] = []
         if p.get("has_unresolved_contradiction"):
@@ -884,7 +856,7 @@ def _format_working_memory_catalog(
         after_k = downstream_raw.get(s, 0) / 1000.0
         catalog_lines.append(
             f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok, downstream_raw ~{after_k:.1f}K) | "
-            f"{heat} | tools: {tools_s} | facts: {facts_s}{hubs_s}{src_s}{tasks_s}"
+            f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
         )
     return catalog_lines
 
@@ -998,14 +970,13 @@ def build_organizer_prompt(
         "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
         "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
         "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite at most the 3 to 5 strongest `[Bn]` IDs per deliverable in `evidence_ids`.",
-        "   - Keep individual-claim reliability orthogonal to deliverable coverage completeness: `high` confidence or `indep_src >= 2` proves the cited claims themselves are reliable, NOT that every requested sub-dimension of a broad deliverable has been covered.",
-        "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher` or multi-site corroborated `indep_src >= 2`) or solid empirical findings without active contradictions. Never require external citations for standard textbook definitions or consensus conceptual frameworks, and do NOT hold a deliverable `\"partial\"` merely because exhaustive cross-study prevalence counts are unavailable — BUT do NOT stamp a broad deliverable `\"strong\"` prematurely when only high-level overviews exist while major named frameworks, databases, agencies, or comparative sub-dimensions have not yet been investigated.",
+        "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher`) or solid empirical findings without active contradictions. Never require external citations for standard textbook definitions or consensus conceptual frameworks, and do NOT hold a deliverable `\"partial\"` merely because exhaustive cross-study prevalence counts are unavailable — BUT do NOT stamp a broad deliverable `\"strong\"` prematurely when only high-level overviews exist while major named frameworks, databases, agencies, or comparative sub-dimensions have not yet been investigated.",
         "   - Mark `\"partial\"` when high-level evidence exists (`high`-confidence overviews) yet concrete requested sub-dimensions, specific named entities/frameworks/databases/URLs, unread primary cached sources (`preview only — unread`), or core comparative mechanisms are still missing (`missing_detail` <= 120 chars naming ONE concrete actionable entity, framework, database, or unread `Sx` to search or read next). NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\" — `partial` points to concrete new entities/sources to broaden and deepen coverage without suppressing reasoned domain analysis.",
         "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflict to resolve). If that conflict depends solely on a source/roster that already failed or hit paywalls >= 3 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS, do NOT keep it `\"contested\"` — retire the unresolvable conflict via `resolved_conflict_ids` and note the scope/availability limitation instead.",
         "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 120 chars).",
         "   - Mark `\"blocked\"` (stop-loss) once RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows >= 3 failed/blocked attempts for the same paywalled roster, dataset, or document (or the same gap persisted unchanged across >= 2 stagnant cycles); objectively state what is unavailable so the report notes the limitation cleanly and the agent redirects effort to higher-value dimensions.",
         "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
-        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS — prioritizing multi-site star-hub anchors (`indep_src >= 2`) and `high`-confidence primary/scholarly facts distributed across distinct covered/partial deliverables (especially from earlier/compacted subgraphs) — that form a balanced cross-subgraph reasoning backbone for final synthesis.",
+        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or key cross-step analytical insights, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
         "4. `next_explore`: single concise actionable exploration target (<= 200 chars, same language as ROOT) naming the 1–2 highest-information-gain concrete search or deep-read actions while core deliverables remain `missing`/`partial`/`contested`, high-value `preview only — unread` primary `Sx` sources remain uninspected, or key frameworks/databases/agencies mentioned in snippets or low-confidence `[Bn]` leads have not yet been investigated. Return `\"\"` once core deliverables are substantively `strong` and primary sources are inspected. NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
         "5. `synthesis_angle`: single concise analytical synthesis spine (<= 220 chars, same language as ROOT) — ALWAYS populate once meaningful `high`-confidence findings exist (EVEN while `next_explore` is still active!), explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons connecting high-confidence evidence across steps so the agent always has clear analytical scaffolding whenever it writes. NEVER issue \"do not generalize / avoid concluding\" cautions.",
         "6. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have been settled by newer authoritative findings, superseded tentative guesses, or proved unresolvable due to >= 3 failed/blocked attempts on a paywalled source (return `[]` if none).",
@@ -1141,17 +1112,13 @@ def parse_and_validate_organized_state(
     )
     synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220)
 
-    epistemic_lookup: dict[int, dict[str, Any]] = dict(candidates.get("epistemic_summary") or {})
-    for fid, fmeta in finding_by_id.items():
-        epistemic_lookup.setdefault(fid, fmeta)
-
     raw_verify = parsed.get("verify_finding_ids")
     verify_finding_ids: list[int] = []
     if isinstance(raw_verify, list):
         seen_v: set[int] = set()
         for i in raw_verify:
             if type(i) is int and i in allowed_evidence and i not in seen_v:
-                fmeta = epistemic_lookup.get(i) or {}
+                fmeta = finding_by_id.get(i) or {}
                 # Guardrail: never raise verification alarms on untainted high-confidence findings.
                 if fmeta.get("tier") == "high" and not fmeta.get("tainted_by_conflicts"):
                     continue
@@ -1162,50 +1129,14 @@ def parse_and_validate_organized_state(
 
     raw_backbone = parsed.get("backbone_finding_ids")
     backbone_finding_ids: list[int] = []
-    seen_b: set[int] = set(verify_finding_ids)
     if isinstance(raw_backbone, list):
+        seen_b: set[int] = set(verify_finding_ids)
         for i in raw_backbone:
             if type(i) is int and i in allowed_evidence and i not in seen_b:
                 seen_b.add(i)
                 backbone_finding_ids.append(i)
                 if len(backbone_finding_ids) >= 8:
                     break
-
-    # Subgraph-balanced backbone safety net: ensure each strong/partial deliverable subgraph
-    # retains at least one untainted high-tier or multi-site hub anchor (up to 10 total slots).
-    for deliv in clean_deliverables:
-        if len(backbone_finding_ids) >= 10:
-            break
-        if deliv.get("status") not in {"strong", "partial"}:
-            continue
-        d_eids = deliv.get("evidence_ids") or []
-        if any(eid in seen_b for eid in d_eids):
-            continue
-        anchor_pool = [
-            eid
-            for eid in d_eids
-            if eid in allowed_evidence
-            and eid not in seen_b
-            and not (epistemic_lookup.get(eid) or {}).get("tainted_by_conflicts")
-            and (
-                (epistemic_lookup.get(eid) or {}).get("tier") == "high"
-                or int((epistemic_lookup.get(eid) or {}).get("independent_sources") or 0) >= 2
-            )
-        ]
-        if anchor_pool:
-            best_anchor = max(
-                anchor_pool,
-                key=lambda eid: (
-                    int((epistemic_lookup.get(eid) or {}).get("independent_sources") or 0) >= 2,
-                    (epistemic_lookup.get(eid) or {}).get("tier") == "high",
-                    int((epistemic_lookup.get(eid) or {}).get("independent_sources") or 0),
-                    int((epistemic_lookup.get(eid) or {}).get("corroboration_degree") or 0),
-                    float((epistemic_lookup.get(eid) or {}).get("confidence") or 0.0),
-                    eid,
-                ),
-            )
-            seen_b.add(best_anchor)
-            backbone_finding_ids.append(best_anchor)
 
     prev_resolved = {
         i for i in ((previous_organized or {}).get("resolved_conflict_ids") or ())
