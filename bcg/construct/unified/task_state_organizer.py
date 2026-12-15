@@ -50,7 +50,7 @@ DEFAULT_ORGANIZER_CONFIG: dict[str, Any] = {
     "enabled": False,
     "min_turns": 4,
     "interval_turns": 4,
-    "max_output_tokens": 2560,
+    "max_output_tokens": 3584,
     "reasoning_effort": None,
     "trigger_mode": "periodic",
     "memory_control": False,
@@ -60,6 +60,7 @@ DEFAULT_ORGANIZER_CONFIG: dict[str, Any] = {
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _BREF_RE = re.compile(r"\[B(\d+)\]")
+_RREF_RE = re.compile(r"\[?R(\d+)\]?")
 _REUSE_NOTE_RE = re.compile(r"^\[(?:reuses_source|same_source):(S\d{1,3})\]", re.I)
 # Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
 _CONCRETE_LEAD_RE = re.compile(
@@ -1012,12 +1013,13 @@ def build_organizer_prompt(
         "## INSTRUCTIONS & STRICT GROUNDING RULES",
         "Return ONLY one valid JSON object with these exact keys:",
         "1. `deliverables`: array of 3 to 7 research & analytical deliverables required by ROOT, in the SAME language as ROOT.",
-        "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"missing_detail\": \"...\"}`.",
+        "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
         "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
-        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite at most the 3 to 5 strongest `[Bn]` IDs per deliverable in `evidence_ids`.",
+        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite the 3 to 8 strongest anchor `[Bn]` IDs per deliverable in `evidence_ids` (the renderer automatically expands and indexes connected cross-step `[Bn]` details under each deliverable).",
+        "   - Populate `\"synthesis\"` (`<= 240` chars, same language as ROOT) for EVERY deliverable whose status is `\"strong\"`, `\"partial\"`, or `\"contested\"`: write the cross-step analytical takeaway connecting `[Bn]` findings across steps for THIS deliverable — highlighting concrete comparative differences, structural/temporal trends, or causal mechanisms (cite supporting `[Bn]` IDs explicitly; NEVER write generic filler, `[Rn]` edge codes, or \"do not generalize\" disclaimers; use `\"\"` only when status is `\"missing\"` or `\"blocked\"` without substantive evidence).",
         "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher`) or solid empirical findings without active contradictions. Never require external citations for standard textbook definitions or consensus conceptual frameworks, and do NOT hold a deliverable `\"partial\"` merely because exhaustive cross-study prevalence counts are unavailable — BUT do NOT stamp a broad deliverable `\"strong\"` prematurely when only high-level overviews exist while major named frameworks, databases, agencies, or comparative sub-dimensions have not yet been investigated.",
         "   - Mark `\"partial\"` when high-level evidence exists (`high`-confidence overviews) yet concrete requested sub-dimensions, specific named entities/frameworks/databases/URLs, unread primary cached sources (`preview only — unread`), or core comparative mechanisms are still missing (`missing_detail` <= 120 chars naming ONE concrete actionable entity, framework, database, or unread `Sx` to search or read next). NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\" — `partial` points to concrete new entities/sources to broaden and deepen coverage without suppressing reasoned domain analysis.",
-        "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflict to resolve). If that conflict depends solely on a source/roster that already failed or hit paywalls >= 3 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS, do NOT keep it `\"contested\"` — retire the unresolvable conflict via `resolved_conflict_ids` and note the scope/availability limitation instead.",
+        "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflicting `[Bn]` claims and what to verify — never write bare `R...` edge numbers). If that conflict depends solely on a source/roster that already failed or hit paywalls >= 3 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS, do NOT keep it `\"contested\"` — retire the unresolvable conflict via `resolved_conflict_ids` and note the scope/availability limitation instead.",
         "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 120 chars).",
         "   - Mark `\"blocked\"` (stop-loss) once RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows >= 3 failed/blocked attempts for the same paywalled roster, dataset, or document (or the same gap persisted unchanged across >= 2 stagnant cycles); objectively state what is unavailable so the report notes the limitation cleanly and the agent redirects effort to higher-value dimensions.",
         "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
@@ -1062,12 +1064,27 @@ def _extract_json_dict(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
-def _sanitize_note(value: Any, allowed_all_ids: set[int], max_chars: int) -> str:
+def _sanitize_note(
+    value: Any,
+    allowed_all_ids: set[int],
+    max_chars: int,
+    conflict_pair_by_id: dict[int, tuple[int, int]] | None = None,
+) -> str:
     if not isinstance(value, str):
         return ""
     text = " ".join(value.split()).strip()
     if not text or text.lower() in {"none", "null", "n/a"}:
         return ""
+
+    if conflict_pair_by_id:
+        def _replace_rref(match: re.Match[str]) -> str:
+            rid = int(match.group(1))
+            pair = conflict_pair_by_id.get(rid)
+            if pair is not None:
+                return f"[B{pair[0]}] vs [B{pair[1]}]"
+            return ""
+
+        text = _RREF_RE.sub(_replace_rref, text)
 
     def _check_ref(match: re.Match[str]) -> str:
         bid = int(match.group(1))
@@ -1103,13 +1120,23 @@ def parse_and_validate_organized_state(
         | {a["id"] for a in candidates.get("failed_attempts", ())}
     )
 
+    active_conflicts_all = candidates.get("conflicts") or []
+    conflict_pair_by_id: dict[int, tuple[int, int]] = {
+        int(c["id"]): (int(c["from_id"]), int(c["to_id"]))
+        for c in active_conflicts_all
+        if isinstance(c, dict)
+        and type(c.get("id")) is int
+        and type(c.get("from_id")) is int
+        and type(c.get("to_id")) is int
+    }
+
     clean_deliverables: list[dict[str, Any]] = []
     raw_deliverables = parsed.get("deliverables")
     if isinstance(raw_deliverables, list):
         for entry in raw_deliverables[:8]:
             if not isinstance(entry, dict):
                 continue
-            item = _sanitize_note(entry.get("item"), allowed_all, 140)
+            item = _sanitize_note(entry.get("item"), allowed_all, 140, conflict_pair_by_id)
             if not item:
                 continue
             raw_eids = entry.get("evidence_ids")
@@ -1117,8 +1144,8 @@ def parse_and_validate_organized_state(
                 i for i in (raw_eids if isinstance(raw_eids, list) else [])
                 if type(i) is int and i in allowed_evidence
             })
-            if len(eids) > 5:
-                eids = eids[-5:]
+            if len(eids) > 8:
+                eids = eids[-8:]
             status = str(entry.get("status") or "missing").strip().lower()
             if status == "covered":
                 status = "strong"
@@ -1133,14 +1160,19 @@ def parse_and_validate_organized_state(
             )
             if status == "blocked" and (assistant_turns < 6 or total_failed_calls < 3):
                 status = "missing"
+            synthesis = (
+                "" if status == "missing"
+                else _sanitize_note(entry.get("synthesis"), allowed_all, 260, conflict_pair_by_id)
+            )
             missing_detail = (
                 "" if status == "strong"
-                else _sanitize_note(entry.get("missing_detail"), allowed_all, 120)
+                else _sanitize_note(entry.get("missing_detail"), allowed_all, 120, conflict_pair_by_id)
             )
             clean_deliverables.append({
                 "item": item,
                 "status": status,
                 "evidence_ids": eids,
+                **({"synthesis": synthesis} if synthesis else {}),
                 **({"missing_detail": missing_detail} if missing_detail else {}),
             })
 
@@ -1154,8 +1186,9 @@ def parse_and_validate_organized_state(
         or parsed.get("strategy_note"),
         allowed_all,
         200,
+        conflict_pair_by_id,
     )
-    synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220)
+    synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220, conflict_pair_by_id)
 
     raw_verify = parsed.get("verify_finding_ids")
     verify_finding_ids: list[int] = []
@@ -1340,7 +1373,7 @@ def organize_task_state(
         context_state=context_state,
     )
     effort = organizer_cfg.get("reasoning_effort") or default_reasoning_effort
-    json_limit = int(organizer_cfg.get("max_output_tokens", 2560))
+    json_limit = int(organizer_cfg.get("max_output_tokens", 3584))
     token_cap = _extraction_token_limit(model, effort, max_tokens, json_limit)
     raw = llm.call_model(
         client,

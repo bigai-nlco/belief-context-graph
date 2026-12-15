@@ -717,9 +717,9 @@ _DISTILLED_TOOL_METHODS = frozenset({"compact_llm_body_result", "compact_llm_too
 
 
 _ORGANIZED_SECTIONS = (
-    "### Deliverables & evidence strength",
-    "### Verification & conflict radar",
-    "### High-confidence reasoning backbone",
+    "### Deliverables, analytical synthesis & evidence map",
+    "### Open contradictions & claims to verify",
+    "### Earlier findings outside current window",
     "### Cached sources (query with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
     "### Recent blocked / failed attempts (do not repeat as-is)",
 )
@@ -858,6 +858,15 @@ def is_meta_graph_chatter(text: str) -> bool:
     return bool(_SELF_META_CHATTER_RE.search(text or ""))
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_STANDALONE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+
+
+def _effective_token_count(text: str, own: frozenset[str]) -> int:
+    cjk_n = len(_CJK_CHAR_RE.findall(text))
+    return len(own) + (cjk_n // 3)
+
+
 def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
     """Keep conclusion-grade or multi-fact/quantitative syntheses, not scratchpad chatter."""
     raw_belief = str(node.get("belief") or "")
@@ -871,10 +880,13 @@ def _is_substantive_finding(node: dict[str, Any], text: str) -> bool:
     if node["task_role"] == "conclusion":
         return True
     own = _content_tokens(text, extra_stop=_INVENTORY_WORDS)
-    if re.search(r"\d+(?:\.\d+)?%|\$\d+", text) or len(re.findall(r"\b\d+(?:\.\d+)?\b", text)) >= 2:
-        return len(own) >= 4
+    eff_len = _effective_token_count(text, own)
+    if re.search(r"\d+(?:\.\d+)?%|\$\d+|[¥€£]\d+", text) or len(_STANDALONE_NUM_RE.findall(text)) >= 2:
+        return eff_len >= 4
     entities = node.get("entities") or ()
-    return len(own) >= 8 and (len(entities) >= 2 or ";" in text or text.count(",") >= 2)
+    clause_seps = sum(text.count(p) for p in (",", "，", "、"))
+    has_semi = ";" in text or "；" in text
+    return eff_len >= 8 and (len(entities) >= 2 or has_semi or clause_seps >= 2)
 
 
 def is_eligible_finding_node(node: dict[str, Any], text: str | None = None) -> bool:
@@ -897,7 +909,8 @@ def is_eligible_finding_node(node: dict[str, Any], text: str | None = None) -> b
         ):
             return False
         if node.get("extraction_method") in _DISTILLED_TOOL_METHODS:
-            return len(_content_tokens(display_text, extra_stop=_INVENTORY_WORDS)) >= 3
+            own = _content_tokens(display_text, extra_stop=_INVENTORY_WORDS)
+            return _effective_token_count(display_text, own) >= 3
         return _is_substantive_finding(node, display_text)
     if role == "assistant":
         return _is_substantive_finding(node, display_text)
@@ -1181,11 +1194,288 @@ def _format_cached_source_line(entry: dict[str, Any]) -> str:
     return f"- {escape(entry['source_id'], quote=False)}{meta_str}{suffix}"
 
 
+_STATE_INLINE_SOURCE_URL_RE = re.compile(r"\[(S[1-9]\d*)\s+https?://[^\]]*\]?")
+_STATE_RREF_RE = re.compile(r"\[?R(\d+)\]?")
+_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+
+def _compact_state_source_tags(text: str) -> str:
+    """Replace verbose `[Sx https://...]` tags with compact `[Sx]` (full URLs live in Cached sources)."""
+    return _STATE_INLINE_SOURCE_URL_RE.sub(r"[\1]", text or "")
+
+
+def _replace_edge_refs(text: str, edges: dict[int, dict[str, Any]]) -> str:
+    """Translate internal `Rn` / `[Rn]` relation codes into `[Bfrom] vs [Bto]` node pairs."""
+    if not text or "R" not in text:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        rid = int(match.group(1))
+        edge = edges.get(rid)
+        if isinstance(edge, dict) and type(edge.get("from_id")) is int and type(edge.get("to_id")) is int:
+            return f"[B{edge['from_id']}] vs [B{edge['to_id']}]"
+        return match.group(0)
+
+    return _STATE_RREF_RE.sub(_sub, text)
+
+
 def _clip_state_text(text: str, limit: int = 240) -> str:
-    cleaned = " ".join((text or "").split()).strip()
+    cleaned = " ".join(_compact_state_source_tags(text or "").split()).strip()
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(20, limit - 3)].rstrip() + "..."
+
+
+def _infer_node_steps(
+    nodes: dict[int, dict[str, Any]],
+    trajectory: list[dict[str, Any]] | None = None,
+) -> dict[int, int]:
+    """Infer 1-based chronological Step numbers for belief nodes when not supplied by caller."""
+    turn_to_step: dict[int, int] = {}
+    step = 0
+    if isinstance(trajectory, list) and trajectory:
+        for flat_idx, entry in enumerate(trajectory):
+            if not isinstance(entry, dict):
+                continue
+            role = str(entry.get("role") or "").strip().lower()
+            content = str(entry.get("content") or "")
+            if role == "assistant" and content.strip():
+                step += 1
+                turn_to_step[flat_idx] = step
+            elif role in {"tool", "function"} and step > 0:
+                turn_to_step[flat_idx] = step
+    else:
+        turns_by_idx: dict[int, set[str]] = {}
+        for n in nodes.values():
+            t = _turn(n)
+            if t is not None:
+                turns_by_idx.setdefault(t, set()).add(str(n.get("role") or "").lower())
+        for tidx in sorted(turns_by_idx):
+            roles = turns_by_idx[tidx]
+            if "assistant" in roles:
+                step += 1
+                turn_to_step[tidx] = step
+            elif "tool" in roles and step > 0:
+                turn_to_step[tidx] = step
+
+    out: dict[int, int] = {}
+    for nid, n in nodes.items():
+        t = _turn(n)
+        if t is not None and t in turn_to_step:
+            out[nid] = turn_to_step[t]
+    return out
+
+
+def _thematic_terms(text: str) -> set[str]:
+    """Extract bilingual matching terms (alphanumeric tokens + CJK character bigrams)."""
+    norm = unicodedata.normalize("NFKC", _compact_state_source_tags(text or "")).casefold()
+    terms: set[str] = set(_content_tokens(norm, extra_stop=_INVENTORY_WORDS))
+    for span in _CJK_SPAN_RE.findall(norm):
+        for idx in range(len(span) - 1):
+            terms.add(span[idx : idx + 2])
+    return terms
+
+
+def _node_cached_source_id(node: dict[str, Any]) -> str:
+    sc = node.get("source_cache")
+    if isinstance(sc, dict):
+        sid = str(sc.get("source_id") or "").strip()
+        if sid:
+            return sid
+    sid_top = str(node.get("source_id") or "").strip()
+    if re.match(r"^S[1-9]\d*$", sid_top):
+        return sid_top
+    return ""
+
+
+def _build_deliverable_evidence_map(
+    deliverables: Sequence[dict[str, Any]],
+    nodes: dict[int, dict[str, Any]],
+    edges: dict[int, dict[str, Any]],
+    epistemic: dict[int, dict[str, Any]],
+    *,
+    backbone_ids: Sequence[int] = (),
+    excluded_verify_ids: set[int] = frozenset(),
+    max_related_per_deliverable: int = 16,
+) -> list[dict[str, Any]]:
+    """Deterministically expand each deliverable's anchor IDs with connected cross-step findings."""
+    if not deliverables:
+        return []
+
+    sem_adj: dict[int, set[int]] = {}
+    for e in edges.values():
+        if e.get("type") not in {"depends_on", "supplements"}:
+            continue
+        if _REUSE_OR_SAME_NOTE_RE.match(str(e.get("note") or "").strip()):
+            continue
+        a, b = e.get("from_id"), e.get("to_id")
+        if a in nodes and b in nodes and a != b:
+            sem_adj.setdefault(a, set()).add(b)
+            sem_adj.setdefault(b, set()).add(a)
+
+    node_terms_cache: dict[int, set[str]] = {}
+    node_ents_cache: dict[int, set[str]] = {}
+
+    def _nterms(nid: int) -> set[str]:
+        cached = node_terms_cache.get(nid)
+        if cached is None:
+            cached = _thematic_terms(_display(nodes[nid]))
+            node_terms_cache[nid] = cached
+        return cached
+
+    def _nents(nid: int) -> set[str]:
+        cached = node_ents_cache.get(nid)
+        if cached is None:
+            raw_ents = nodes[nid].get("entities") or ()
+            cached = {
+                _text_key(str(ent))
+                for ent in raw_ents
+                if isinstance(ent, str) and len(ent.strip()) >= 2
+            }
+            node_ents_cache[nid] = cached
+        return cached
+
+    profiles: list[dict[str, Any]] = []
+    all_core_ids: set[int] = set()
+    for entry in deliverables:
+        cids = [eid for eid in entry.get("evidence_ids", ()) if type(eid) is int and eid in nodes]
+        seen_c: set[int] = set()
+        dedup_cids: list[int] = []
+        for cid in cids:
+            if cid not in seen_c:
+                seen_c.add(cid)
+                dedup_cids.append(cid)
+        all_core_ids.update(dedup_cids)
+        header_txt = " ".join(
+            str(entry.get(k) or "")
+            for k in ("item", "synthesis", "missing_detail")
+        )
+        h_terms = _thematic_terms(header_txt)
+        s_terms = set().union(*(_nterms(cid) for cid in dedup_cids), set())
+        s_ents = set().union(*(_nents(cid) for cid in dedup_cids), set())
+        for ent_candidate in re.findall(r"[A-Za-z][A-Za-z0-9_§.-]{2,}", header_txt):
+            s_ents.add(_text_key(ent_candidate))
+        s_sids = {_node_cached_source_id(nodes[cid]) for cid in dedup_cids} - {""}
+        hop1 = set().union(*(sem_adj.get(cid, set()) for cid in dedup_cids), set())
+        hop2 = set().union(*(sem_adj.get(mid, set()) for mid in hop1), set()) - hop1 - set(dedup_cids)
+        profiles.append({
+            "core_ids": dedup_cids,
+            "header_terms": h_terms,
+            "seed_terms": s_terms,
+            "seed_ents": s_ents,
+            "seed_sids": s_sids,
+            "hop1": hop1,
+            "hop2": hop2,
+            "related": [],
+        })
+
+    term_df: Counter[str] = Counter()
+    ent_df: Counter[str] = Counter()
+    sid_df: Counter[str] = Counter()
+    for p in profiles:
+        for t in (p["header_terms"] | p["seed_terms"]):
+            term_df[t] += 1
+        for ent in p["seed_ents"]:
+            ent_df[ent] += 1
+        for sid in p["seed_sids"]:
+            sid_df[sid] += 1
+
+    def _score_node_for_profile(nid: int, p: dict[str, Any]) -> float:
+        score = 0.0
+        cset = set(p["core_ids"])
+        direct_Core = len(sem_adj.get(nid, set()) & cset)
+        if direct_Core:
+            score += min(8.0, 4.0 * direct_Core)
+        elif nid in p["hop1"]:
+            score += 4.0
+        elif nid in p["hop2"]:
+            score += 1.5
+
+        ents = _nents(nid)
+        shared_ents = ents & p["seed_ents"]
+        if shared_ents:
+            score += min(5.0, sum(2.4 / max(1, ent_df[e]) for e in shared_ents))
+
+        nterms = _nterms(nid)
+        if nterms:
+            h_shared = nterms & p["header_terms"]
+            if h_shared and p["header_terms"]:
+                h_weight = sum(1.0 / max(1, term_df[t]) for t in h_shared)
+                h_norm = max(3.0, min(12.0, float(len(p["header_terms"]))))
+                score += min(4.5, 4.5 * (h_weight / h_norm))
+            s_shared = nterms & p["seed_terms"]
+            if s_shared and p["seed_terms"]:
+                s_weight = sum(1.0 / max(1, term_df[t]) for t in s_shared)
+                s_norm = max(5.0, min(20.0, float(len(p["seed_terms"]))))
+                score += min(2.5, 2.5 * (s_weight / s_norm))
+
+        nsid = _node_cached_source_id(nodes[nid])
+        if nsid and nsid in p["seed_sids"] and score >= 0.6:
+            score += 1.0 / max(1, sid_df[nsid])
+        return score
+
+    # Fold any unattached organizer backbone_finding_ids into their best-matching deliverable.
+    for bid in backbone_ids:
+        if type(bid) is not int or bid not in nodes or bid in all_core_ids or bid in excluded_verify_ids:
+            continue
+        best_idx = max(range(len(profiles)), key=lambda idx: _score_node_for_profile(bid, profiles[idx]))
+        if _score_node_for_profile(bid, profiles[best_idx]) >= 0.5:
+            profiles[best_idx]["core_ids"].append(bid)
+            all_core_ids.add(bid)
+
+    # Collect all substantive non-core findings in the graph and deduplicate near-identical paraphrases.
+    candidate_pool: list[int] = []
+    for nid, n in nodes.items():
+        if nid in all_core_ids or nid in excluded_verify_ids:
+            continue
+        sig = epistemic.get(nid) or {}
+        if sig.get("tier") == "low" and sig.get("independent_sources", 0) == 0:
+            continue
+        if not is_eligible_finding_node(n, _display(n)):
+            continue
+        candidate_pool.append(nid)
+
+    distinct_pool = _distinct(
+        candidate_pool,
+        nodes,
+        cover_threshold=0.75,
+        jaccard_threshold=0.65,
+        extra_stop=_INVENTORY_WORDS,
+    )
+
+    tier_rank = {"high": 3, "medium": 2, "low": 1, "": 0}
+    for nid in distinct_pool:
+        scored = [(idx, _score_node_for_profile(nid, profiles[idx])) for idx in range(len(profiles))]
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        best_idx, best_score = scored[0]
+        if best_score < 1.25:
+            continue
+        profiles[best_idx]["related"].append((nid, best_score))
+        if len(scored) > 1:
+            sec_idx, sec_score = scored[1]
+            if sec_score >= 2.8 and sec_score >= 0.82 * best_score:
+                profiles[sec_idx]["related"].append((nid, sec_score))
+
+    out: list[dict[str, Any]] = []
+    for p in profiles:
+        rel_sorted = sorted(
+            p["related"],
+            key=lambda pair: (
+                tier_rank.get((epistemic.get(pair[0]) or {}).get("tier", ""), 0),
+                round(pair[1], 3),
+                (epistemic.get(pair[0]) or {}).get("independent_sources", 0),
+                pair[0],
+            ),
+            reverse=True,
+        )[:max_related_per_deliverable]
+        related_ids = sorted(pair[0] for pair in rel_sorted)
+        all_ids = sorted(set(p["core_ids"]) | set(related_ids))
+        out.append({
+            "core_ids": list(p["core_ids"]),
+            "related_ids": related_ids,
+            "all_ids": all_ids,
+        })
+    return out
 
 
 def _render_organized_task_state(
@@ -1197,13 +1487,26 @@ def _render_organized_task_state(
     *,
     visible_elsewhere: set[int],
     current_step: int | None,
+    node_steps: dict[int, int] | None = None,
+    compacted_step_ids: Collection[int] | None = None,
 ) -> tuple[str, list[int], list[int], list[str]]:
-    """Render confidence-guided `<task_state>` reasoning dashboard from BCG + TSG Organizer."""
+    """Render confidence-guided `<task_state>` thematic index & analytical spine from BCG + TSG Organizer."""
     org_step = organized.get("assistant_turns")
     cur_step = (
         current_step
         if type(current_step) is int and current_step > 0
         else len({t for n in nodes.values() if n.get("role") == "assistant" and (t := _turn(n)) is not None})
+    )
+    guide_body = (
+        "IMPORTANT: Each deliverable below indexes the relevant `[Bn]` findings scattered across earlier "
+        "steps. Treat this block as your thematic navigation map and analytical spine — "
+        "always look up the cited `[Bn]` nodes in the `## Step K` blocks and raw turns above for exact "
+        "figures, conditions, quotes, and tables (and inspect `/sources/Sx.txt` via `find_in_source`, "
+        "`read_source`, `run_python_code`, or `bcg_recover` when finer raw detail is needed) rather than "
+        "relying solely on high-level summaries here. Continue targeted searching and reading while key "
+        "sub-dimensions, named frameworks/entities, or unread primary sources remain open; once core evidence "
+        "is well covered, synthesize clear causal mechanisms, structural trends, and comparative conclusions "
+        "from high-confidence findings, and cross-check only genuinely low-confidence or conflicted items."
     )
     if type(org_step) is int and org_step > 0:
         lag = max(0, cur_step - org_step) if cur_step >= org_step else 0
@@ -1213,113 +1516,20 @@ def _render_organized_task_state(
             freshness = "assessed before your latest turn — reconcile with your last turn above"
         else:
             freshness = f"assessed {lag} turns ago — reconcile with your last {lag} turns above"
-        header = (
-            "## Task state\n"
-            f"Live BCG reasoning state ({freshness}). "
-            "Confidence tiers reflect propagated source authority and graph relations. "
-            "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
-            "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
-            "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
-            "and cross-check only genuinely low-confidence or conflicted items."
-        )
+        header = f"## Task state\nLive BCG thematic index & reasoning state ({freshness}).\n{guide_body}"
     else:
-        header = (
-            "## Task state\n"
-            "Live BCG reasoning state. "
-            "Confidence tiers reflect propagated source authority and graph relations. "
-            "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, "
-            "or unread primary sources remain open; once core evidence is well covered, synthesize clear "
-            "causal mechanisms, structural trends, and comparative conclusions from high-confidence findings, "
-            "and cross-check only genuinely low-confidence or conflicted items."
-        )
+        header = f"## Task state\nLive BCG thematic index & reasoning state.\n{guide_body}"
 
     resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
     conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)
     epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
+    step_by_nid = dict(node_steps) if node_steps is not None else _infer_node_steps(nodes)
+    compacted_set = {int(s) for s in compacted_step_ids} if compacted_step_ids is not None else None
 
-    # (section, priority, order, lines, belief ids, edge ids)
-    items: list[tuple[int, int, int, list[str], set[int], set[int]]] = []
-
-    def add(section: int, priority: int, order: int, lines: list[str], ids: set[int],
-            edge_ids: set[int] = frozenset()) -> None:
-        items.append((section, priority, order, lines, set(ids), set(edge_ids)))
-
-    # 0. Deliverables & evidence strength (grounded in live BCG confidence)
-    deliv_lines: list[str] = []
-    deliv_refs: set[int] = set()
-    tier_rank = {"high": 3, "medium": 2, "low": 1, "": 0}
-    for entry in organized.get("deliverables") or ():
-        if not isinstance(entry, dict) or not entry.get("item"):
-            continue
-        d_status = str(entry.get("status") or "missing")
-        eids = [eid for eid in entry.get("evidence_ids", ()) if eid in nodes]
-        shown_eids = eids[-4:]
-        deliv_refs.update(shown_eids)
-        if shown_eids:
-            any_tainted = any(epistemic.get(eid, {}).get("tainted_by_conflicts") for eid in shown_eids)
-            best_tier = max(
-                (epistemic.get(eid, {}).get("tier", "") for eid in shown_eids),
-                key=lambda t: tier_rank.get(t, 0),
-                default="",
-            )
-            strength = "contested" if any_tainted else best_tier
-            id_part = ", ".join(f"B{eid}" for eid in shown_eids)
-            ref_suffix = f" [{id_part} | {strength}]" if strength else f" [{id_part}]"
-        else:
-            ref_suffix = ""
-        if d_status == "blocked":
-            detail_text = escape(str(entry.get("missing_detail") or "unavailable in environment"), quote=False)
-            missing_suffix = f" — unavailable ({detail_text}; note limitation in report)"
-        elif d_status == "contested" and entry.get("missing_detail"):
-            missing_suffix = f" — conflict: {escape(str(entry['missing_detail']), quote=False)}"
-        elif d_status not in {"strong", "covered"} and entry.get("missing_detail"):
-            missing_suffix = f" — missing: {escape(str(entry['missing_detail']), quote=False)}"
-        else:
-            missing_suffix = ""
-        deliv_lines.append(
-            f"- [{escape(d_status, quote=False)}] "
-            f"{escape(str(entry['item']), quote=False)}{ref_suffix}{missing_suffix}"
-        )
-    if deliv_lines:
-        add(0, 0, 0, deliv_lines, deliv_refs)
-    next_explore = str(
-        organized.get("next_explore")
-        or organized.get("focus")
-        or organized.get("readiness_reason")
-        or organized.get("strategy_note")
-        or ""
-    ).strip()
-    if next_explore:
-        add(0, 0, 1, [f"- Next explore: {escape(next_explore, quote=False)}"], set())
-    synthesis_angle = str(organized.get("synthesis_angle") or "").strip()
-    if synthesis_angle:
-        add(0, 0, 2, [f"- Synthesis angle: {escape(synthesis_angle, quote=False)}"], set())
-
-    # 1. Verification & conflict radar (live confidence-annotated conflicts + TSG-curated fragile claims)
-    def ref_with_conf(v: int) -> str:
-        sig = epistemic.get(v) or {}
-        tier = sig.get("tier") or ""
-        t_tag = f"({tier})" if tier else ""
-        if v in visible_elsewhere:
-            return f"[B{v}]{t_tag}"
-        return f'[B{v}]{t_tag} "{_clip_state_text(_display(nodes[v]), 140)}"'
-
-    for c in conflicts[-8:]:
-        note = f": {escape(c['note'], quote=False)}" if c["note"] else ""
-        tainted_ids = conflict_taints.get(c["id"]) or []
-        taint_suffix = (
-            f" (taints {', '.join(f'[B{tid}]' for tid in tainted_ids[:4])})"
-            if tainted_ids
-            else ""
-        )
-        add(
-            1,
-            1,
-            c["id"],
-            [f"- [R{c['id']}] {ref_with_conf(c['from_id'])} contradicts {ref_with_conf(c['to_id'])}{note}{taint_suffix}"],
-            {c["from_id"], c["to_id"]},
-            {c["id"]},
-        )
+    conflict_endpoints: set[int] = set()
+    for c in conflicts:
+        conflict_endpoints.add(c["from_id"])
+        conflict_endpoints.add(c["to_id"])
 
     verify_ids = [
         i for i in (organized.get("verify_finding_ids") or ())
@@ -1329,47 +1539,206 @@ def _render_organized_task_state(
             and not (epistemic.get(i) or {}).get("tainted_by_conflicts")
         )
     ][:3]
-    for order_idx, vid in enumerate(verify_ids):
-        sig = epistemic.get(vid) or {}
-        meta_bits: list[str] = []
-        if sig.get("tier") and sig.get("confidence") is not None:
-            meta_bits.append(f"{sig['tier']} {sig['confidence']:.2f}")
-        elif sig.get("tier"):
-            meta_bits.append(str(sig["tier"]))
-        if sig.get("tainted_by_conflicts"):
-            meta_bits.append(f"tainted by {', '.join(f'[R{rid}]' for rid in sig['tainted_by_conflicts'][:2])}")
-        elif sig.get("independent_sources", 0) == 0:
-            meta_bits.append("uncorroborated")
-        meta_str = f" ({', '.join(meta_bits)})" if meta_bits else ""
-        add(
-            1,
-            1,
-            10**6 + order_idx,
-            [f"- Verify [B{vid}]{meta_str}: {_clip_state_text(_display(nodes[vid]), 200)}"],
-            {vid},
-        )
-
-    # 2. High-confidence reasoning backbone (TSG-curated core findings + omitted-history safety net)
     backbone_ids = [
         i for i in (organized.get("backbone_finding_ids") or ())
         if type(i) is int and i in nodes and i not in verify_ids
     ][:8]
-    shown_backbone: set[int] = set()
-    for order_idx, bid in enumerate(backbone_ids):
-        sig = epistemic.get(bid) or {}
-        tier = sig.get("tier") or ""
-        t_tag = f" ({tier})" if tier else ""
-        add(2, 2, order_idx, [f"- [B{bid}]{t_tag} {_clip_state_text(_display(nodes[bid]), 240)}"], {bid})
-        shown_backbone.add(bid)
 
-    # Safety net: if older blocks were omitted from visible history, resurface their non-visible key findings.
+    valid_cached_sids = {
+        entry["source_id"]
+        for entry in collect_cached_sources(nodes, min_lines=10, max_items=50)
+    }
+
+    def _sid_sort_key(sid: str) -> tuple[int, str]:
+        m = re.match(r"^[A-Za-z]+(\d+)$", sid)
+        return (int(m.group(1)) if m else 10**9, sid)
+
+    def _node_conf_phrase(nid: int) -> str:
+        sig = epistemic.get(nid) or {}
+        if nid in conflict_endpoints or sig.get("tainted_by_conflicts"):
+            return "contested"
+        tier = sig.get("tier") or ""
+        return f"{tier} confidence" if tier else "unrated"
+
+    def _format_core_evidence(cids: list[int]) -> str:
+        if not cids:
+            return "(none yet)"
+        labels = [_node_conf_phrase(cid) for cid in cids]
+        unique_labels = set(labels)
+        if len(unique_labels) == 1:
+            only = labels[0]
+            id_str = ", ".join(f"B{cid}" for cid in cids)
+            return f"[{id_str}] ({only})" if only != "unrated" else f"[{id_str}]"
+        label_order = ("high confidence", "medium confidence", "low confidence", "contested", "unrated")
+        parts: list[str] = []
+        for lbl in label_order:
+            group = [cid for cid, l in zip(cids, labels) if l == lbl]
+            if not group:
+                continue
+            id_str = ", ".join(f"B{cid}" for cid in group)
+            parts.append(f"[{id_str}] ({lbl})" if lbl != "unrated" else f"[{id_str}]")
+        return ", ".join(parts)
+
+    def _format_step_directory(nids: list[int]) -> str:
+        by_step: dict[int, list[int]] = {}
+        for nid in sorted(set(nids)):
+            s = int(step_by_nid.get(nid) or 0)
+            by_step.setdefault(s, []).append(nid)
+        chunks: list[str] = []
+        for s in sorted(k for k in by_step if k > 0):
+            step_lbl = (
+                f"Step {s} (raw)"
+                if (compacted_set is not None and s not in compacted_set)
+                else f"Step {s}"
+            )
+            refs = [
+                f"B{nid} (contested)" if (nid in conflict_endpoints or (epistemic.get(nid) or {}).get("tainted_by_conflicts")) else f"B{nid}"
+                for nid in by_step[s]
+            ]
+            chunks.append(f"{step_lbl} [{', '.join(refs)}]")
+        if 0 in by_step:
+            refs0 = [f"B{nid}" for nid in by_step[0]]
+            chunks.append(f"[{', '.join(refs0)}]")
+        return "; ".join(chunks)
+
+    # (section, priority, order, lines, belief ids, edge ids)
+    items: list[tuple[int, int, int, list[str], set[int], set[int]]] = []
+
+    def add(section: int, priority: int, order: int, lines: list[str], ids: set[int],
+            edge_ids: set[int] = frozenset()) -> None:
+        items.append((section, priority, order, lines, set(ids), set(edge_ids)))
+
+    # 0. Deliverables, analytical synthesis & cross-step evidence map
+    raw_delivs = [
+        entry for entry in (organized.get("deliverables") or ())
+        if isinstance(entry, dict) and entry.get("item")
+    ]
+    pure_low_verify = {
+        vid for vid in verify_ids
+        if (epistemic.get(vid) or {}).get("tier") == "low"
+        and not (epistemic.get(vid) or {}).get("tainted_by_conflicts")
+    }
+    expanded_map = _build_deliverable_evidence_map(
+        raw_delivs,
+        nodes,
+        edges,
+        epistemic,
+        backbone_ids=backbone_ids,
+        excluded_verify_ids=pure_low_verify,
+    )
+
+    for idx, (entry, ev_map) in enumerate(zip(raw_delivs, expanded_map), start=1):
+        d_status = str(entry.get("status") or "missing")
+        core_ids = ev_map["core_ids"]
+        all_ids = ev_map["all_ids"]
+        deliv_sids = sorted(
+            {
+                sid
+                for nid in all_ids
+                if (sid := _node_cached_source_id(nodes[nid]))
+                and (not valid_cached_sids or sid in valid_cached_sids)
+            },
+            key=_sid_sort_key,
+        )
+        entry_lines = [
+            f"{idx}. [{escape(d_status, quote=False)}] {escape(_replace_edge_refs(str(entry['item']), edges), quote=False)}"
+        ]
+        if core_ids:
+            src_part = f" | Sources: {', '.join(deliv_sids)}" if deliv_sids else ""
+            entry_lines.append(f"   - Core evidence: {_format_core_evidence(core_ids)}{src_part}")
+        if all_ids:
+            step_dir = _format_step_directory(all_ids)
+            if step_dir:
+                entry_lines.append(f"   - Cross-step findings by step: {step_dir}")
+        synth_txt = _replace_edge_refs(str(entry.get("synthesis") or "").strip(), edges)
+        if synth_txt and d_status not in {"missing"}:
+            entry_lines.append(f"   - Cross-step synthesis: {escape(synth_txt, quote=False)}")
+        raw_missing = _replace_edge_refs(str(entry.get("missing_detail") or "").strip(), edges)
+        if d_status == "blocked":
+            detail_text = escape(raw_missing or "unavailable in environment", quote=False)
+            entry_lines.append(f"   - Scope / availability limitation: {detail_text} (note limitation clearly in report)")
+        elif d_status == "contested" and raw_missing:
+            entry_lines.append(f"   - Disputed point to resolve: {escape(raw_missing, quote=False)}")
+        elif d_status not in {"strong", "covered"} and raw_missing:
+            entry_lines.append(f"   - Open gap to investigate: {escape(raw_missing, quote=False)}")
+        add(0, 0, idx, entry_lines, set(all_ids))
+
+    next_explore = _replace_edge_refs(
+        str(
+            organized.get("next_explore")
+            or organized.get("focus")
+            or organized.get("readiness_reason")
+            or organized.get("strategy_note")
+            or ""
+        ).strip(),
+        edges,
+    )
+    if next_explore:
+        add(0, 0, 1000, [f"- Next explore: {escape(next_explore, quote=False)}"], set())
+    synthesis_angle = _replace_edge_refs(str(organized.get("synthesis_angle") or "").strip(), edges)
+    if synthesis_angle:
+        add(0, 0, 1001, [f"- Overall synthesis: {escape(synthesis_angle, quote=False)}"], set())
+
+    # 1. Open contradictions & claims to verify (plain language, zero cryptic [Rn] or decimal codes)
+    def _conflict_side_summary(nid: int) -> str:
+        sig = epistemic.get(nid) or {}
+        tier = sig.get("tier") or ""
+        tier_txt = f"{tier} confidence" if tier else "unrated"
+        s = step_by_nid.get(nid)
+        loc = f"Step {s} [B{nid}]" if s else f"[B{nid}]"
+        snippet = _clip_state_text(_display(nodes[nid]), 110)
+        return f'{loc} ({tier_txt}: "{snippet}")'
+
+    already_flagged_in_conflicts: set[int] = set()
+    for c in conflicts[-8:]:
+        a_id, b_id = c["from_id"], c["to_id"]
+        already_flagged_in_conflicts.update({a_id, b_id})
+        reason_part = f" — Reason: {escape(_replace_edge_refs(c['note'], edges), quote=False)}" if c["note"] else ""
+        tainted_ids = conflict_taints.get(c["id"]) or []
+        already_flagged_in_conflicts.update(tainted_ids[:4])
+        downstream_part = (
+            f" | Downstream conclusions relying on this disputed premise: {', '.join(f'[B{tid}]' for tid in tainted_ids[:4])}"
+            if tainted_ids
+            else ""
+        )
+        add(
+            1,
+            1,
+            c["id"],
+            [f"- Contradiction: {_conflict_side_summary(a_id)} conflicts with {_conflict_side_summary(b_id)}{reason_part}{downstream_part}"],
+            {a_id, b_id, *tainted_ids[:4]},
+            {c["id"]},
+        )
+
+    for order_idx, vid in enumerate(verify_ids):
+        if vid in already_flagged_in_conflicts:
+            continue
+        sig = epistemic.get(vid) or {}
+        tier = sig.get("tier") or ""
+        if sig.get("tainted_by_conflicts"):
+            why = "relies on an unresolved disputed premise"
+        elif sig.get("independent_sources", 0) == 0:
+            why = "assistant inference with no external source yet"
+        else:
+            why = "single or weak source needing corroboration"
+        qual = f"{tier} confidence; {why}" if tier else why
+        v_step = step_by_nid.get(vid)
+        v_loc = f"Step {v_step} [B{vid}]" if v_step else f"[B{vid}]"
+        add(
+            1,
+            1,
+            10**6 + order_idx,
+            [f"- Needs verification: {v_loc} ({qual}): {_clip_state_text(_display(nodes[vid]), 180)}"],
+            {vid},
+        )
+
+    # 2. Safety net ONLY for earlier findings whose step blocks were evicted outside the visible window.
     closed_gaps = {c.get("gap_id") for c in state.get("gap_closures", []) if isinstance(c, dict)}
     org_as_of = organized["as_of_node_id"]
     org_keep_findings = {i for i in organized.get("keep_finding_ids", ()) if type(i) is int}
     omitted_candidates = [
         i for i, n in nodes.items()
         if i not in visible_elsewhere
-        and i not in shown_backbone
         and i not in verify_ids
         and (not n.get("gap_quote") or i in closed_gaps)
         and not _ATTEMPT_FAILURE_RE.search(str(n.get("belief") or ""))
@@ -1378,7 +1747,7 @@ def _render_organized_task_state(
     if org_keep_findings:
         omitted_candidates = [
             i for i in omitted_candidates
-            if (i <= org_as_of and i in org_keep_findings) or i > org_as_of
+            if (i <= org_as_of and i in org_keep_findings) or i > org_as_of or i in backbone_ids
         ]
     omitted_kept = _distinct(
         omitted_candidates,
@@ -1387,21 +1756,25 @@ def _render_organized_task_state(
         jaccard_threshold=0.50,
         extra_stop=_INVENTORY_WORDS,
     )
-    if len(omitted_kept) > 10:
+    if len(omitted_kept) > 12:
+        backbone_set = set(backbone_ids)
         ranked = sorted(
             omitted_kept,
             key=lambda i: (
+                i in backbone_set,
                 epistemic.get(i, {}).get("confidence") or 0.0,
                 nodes[i].get("task_role") == "conclusion",
                 i,
             ),
         )
-        omitted_kept = sorted(ranked[-10:])
+        omitted_kept = sorted(ranked[-12:])
     for i in omitted_kept:
         sig = epistemic.get(i) or {}
         tier = sig.get("tier") or ""
-        t_tag = f" ({tier})" if tier else ""
-        add(2, 4, 10**6 + i, [f"- [B{i}]{t_tag} {_clip_state_text(_display(nodes[i]), 240)}"], {i})
+        t_tag = f" ({tier} confidence)" if tier else ""
+        s_i = step_by_nid.get(i)
+        loc_i = f"Step {s_i} [B{i}]" if s_i else f"[B{i}]"
+        add(2, 4, 10**6 + i, [f"- {loc_i}{t_tag}: {_clip_state_text(_display(nodes[i]), 220)}"], {i})
 
     # 3. Cached sources (live deterministic registry, filtered & compacted)
     for order_idx, entry in enumerate(collect_cached_sources(nodes, min_lines=10, max_items=20)):
@@ -1453,13 +1826,16 @@ def render_task_state(
     *,
     already_visible_node_ids: Collection[int] = (),
     current_step: int | None = None,
+    node_steps: dict[int, int] | None = None,
+    compacted_step_ids: Collection[int] | None = None,
 ) -> tuple[str, list[int], list[int], list[str]]:
     """Render the workspace task state.
 
     When TSG Organizer output is available (with deliverables or focus), renders the
-    compact non-overlapping dashboard (Deliverables + Focus, Unresolved conflicts,
-    omitted Earlier key findings, Cached sources, Recent blocked attempts). Otherwise
-    falls back to the deterministic five-section graph projection.
+    thematic navigation map & analytical synthesis dashboard (Deliverables + cross-step
+    evidence map, Open contradictions & claims to verify, evicted-window safety net,
+    Cached sources, Recent blocked attempts). Otherwise falls back to the deterministic
+    five-section graph projection.
     """
     state = snapshot.get("task_state") or {}
     if state.get("version") not in READABLE_VERSIONS:
@@ -1468,7 +1844,10 @@ def render_task_state(
         hops = state.get("max_hops", 3)
         state = build_task_state(snapshot, max_hops=hops if type(hops) is int and hops >= 0 else 3)
     visible_elsewhere = {i for i in already_visible_node_ids if type(i) is int}
-    nodes = _task_node_view(snapshot.get("nodes", []))
+    raw_node_list = snapshot.get("nodes")
+    if not isinstance(raw_node_list, list):
+        raw_node_list = snapshot.get("beliefs") or []
+    nodes = _task_node_view(raw_node_list)
     edges = {r["id"]: r for r in snapshot.get("relations", []) if type(r.get("id")) is int}
     root = state.get("root") or {}
     raw_org = state.get("organized")
@@ -1485,6 +1864,11 @@ def render_task_state(
         or organized.get("synthesis_angle")
         or organized.get("focus")
     ):
+        resolved_node_steps = (
+            node_steps
+            if node_steps is not None
+            else _infer_node_steps(nodes, snapshot.get("trajectory"))
+        )
         return _render_organized_task_state(
             state,
             nodes,
@@ -1493,6 +1877,8 @@ def render_task_state(
             budget,
             visible_elsewhere=visible_elsewhere,
             current_step=current_step,
+            node_steps=resolved_node_steps,
+            compacted_step_ids=compacted_step_ids,
         )
     org_as_of = organized["as_of_node_id"] if organized else -1
     org_done_subtasks = set(organized.get("completed_subtask_ids", ())) if organized else set()

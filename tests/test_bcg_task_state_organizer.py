@@ -200,9 +200,11 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
         json.dumps({
             "deliverables": [
                 {"item": "VIX & GVZ definitions and daily series", "status": "strong",
-                 "evidence_ids": [10, 15, 20, 40, 41]},
-                {"item": "OVX series & correlation statistics", "status": "partial", "evidence_ids": [41],
-                 "missing_detail": "Inspect S1 and compute summary stats"},
+                 "evidence_ids": [10, 15, 20, 40, 41],
+                 "synthesis": "Official CBOE VIX/GVZ methodology [B15] aligns with OVX start date [B41], whereas [B20] row count diverges."},
+                {"item": "OVX series & correlation statistics", "status": "contested", "evidence_ids": [41],
+                 "synthesis": "OVX daily series starts in 2007 [B41], enabling joint stress-window comparison.",
+                 "missing_detail": "Resolve R9 row-count discrepancy and inspect S1"},
             ],
             "verify_finding_ids": [40, 41, 99999],  # 41 is untainted high-confidence -> guardrail drops it!
             "backbone_finding_ids": [15, 41, 40],  # 40 already in verify_finding_ids -> deduplicated
@@ -217,6 +219,8 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert organized is not None
     assert organized["verify_finding_ids"] == [40]
     assert organized["backbone_finding_ids"] == [15, 41]
+    assert "[B20] vs [B15]" in organized["deliverables"][1]["missing_detail"]
+    assert "R9" not in organized["deliverables"][1]["missing_detail"]
     snap["task_state"]["organized"] = organized
 
     # Lag == 0 (just assessed): up to date
@@ -224,23 +228,33 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
     assert "up to date through your latest turn" in org_fresh
     assert "synthesize clear causal mechanisms" in org_fresh
-    assert "### Deliverables & evidence strength" in org_fresh
-    assert "### Verification & conflict radar" in org_fresh and "[R9]" in org_fresh and "taints [B40]" in org_fresh
-    assert "Verify [B40] (low 0.48, tainted by [R9])" in org_fresh
-    assert "### High-confidence reasoning backbone" in org_fresh and "- [B15] (high)" in org_fresh
+    assert "### Deliverables, analytical synthesis & evidence map" in org_fresh
+    assert "Core evidence:" in org_fresh and "(high confidence)" in org_fresh and "(contested)" in org_fresh
+    assert "Cross-step findings by step:" in org_fresh
+    assert "Cross-step synthesis: Official CBOE VIX/GVZ methodology [B15]" in org_fresh
+    assert "### Open contradictions & claims to verify" in org_fresh
+    assert "Contradiction:" in org_fresh and "[B20]" in org_fresh and "[B15]" in org_fresh
+    assert "Downstream conclusions relying on this disputed premise: [B40]" in org_fresh
+    # No cryptic [R9] codes, no `| high` pipe shorthands, and no duplicate Verify [B40] when B40 is already shown above
+    assert "[R9]" not in org_fresh and "| high]" not in org_fresh
+    assert "Needs verification: Step" not in org_fresh  # B40 already listed under downstream conclusions of conflict!
+    # All nodes are in `all_vis`, so evicted-window safety net is NOT redundantly pasted
+    assert "### Earlier findings outside current window" not in org_fresh
     assert "### Cached sources" in org_fresh and "S1 (/sources/S1.txt, 120 lines, preview only — unread)" in org_fresh
     assert "https://cdn.cboe.com/data/OVX_History.csv" in org_fresh  # Full official URL preserved in registry
     assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
     assert "token=abc" not in org_fresh  # Sensitive auth token query stripped
     assert "`next_explore`" in prompt and "`synthesis_angle`" in prompt
     assert "- Next explore: Inspect S1 (/sources/S1.txt)" in org_fresh
-    assert "- Synthesis angle: Contrast equity (VIX) vs commodity (GVZ, OVX)" in org_fresh
+    assert "- Overall synthesis: Contrast equity (VIX) vs commodity (GVZ, OVX)" in org_fresh
     assert "Continue targeted searching and reading" in org_fresh
     assert "### Recent blocked / failed attempts" in org_fresh and "[B30]" in org_fresh
     assert "Subtasks:" not in org_fresh and "Open gaps" not in org_fresh and "Latest plan" not in org_fresh
     assert "Readiness:" not in org_fresh
-    # Deliverable citations capped to at most 4 most recent IDs in rendering (no 30-ID waterfalls)
-    assert "B15, B20, B40, B41" in org_fresh and "B10, B15" not in org_fresh
+
+    # When an older node (e.g., B15) is evicted outside the visible window, safety net surfaces it cleanly
+    org_evicted, *_ = render_task_state(snap, None, already_visible_node_ids={20, 40, 41, 42}, current_step=4)
+    assert "### Earlier findings outside current window" in org_evicted and "[B15]" in org_evicted
 
     # Lag == 2 (two turns later before next organizer call): relative turn lag shown cleanly
     org_lag, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
@@ -249,7 +263,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     # Once Organizer resolves conflict [R9], it disappears from <task_state> and prompt carries previous focus/missing_detail
     prompt2 = build_organizer_prompt("Compare VIX, GVZ, OVX.", candidates, organized, assistant_turns=6)
     assert "## PREVIOUS ORGANIZED STATE" in prompt2
-    assert "Inspect S1 and compute summary stats" in prompt2
+    assert "inspect S1" in prompt2
     assert "Inspect S1 (/sources/S1.txt)" in prompt2
     assert "Contrast equity (VIX) vs commodity (GVZ, OVX)" in prompt2
 
@@ -269,7 +283,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert organized2 is not None and organized2["resolved_conflict_ids"] == [9]
     snap["task_state"]["organized"] = organized2
     org_resolved, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=6)
-    assert "### Verification & conflict radar" not in org_resolved
+    assert "### Open contradictions & claims to verify" not in org_resolved
 
 
 def test_trigger_cadence_and_session_batch_accounting(tmp_path: Any, monkeypatch: Any) -> None:
@@ -1006,3 +1020,111 @@ def test_half_empty_window_fetch_spike_does_not_trigger_false_pressure_and_marks
     )
     assert "typical median pace: ~2.4K tok/step -> ~15.6 typical steps" in prompt
     assert "DATA-DENSE(raw>>graph)" in prompt
+
+
+def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_path: Any) -> None:
+    from workflows.stateful_react_agent.bcg.runtime import BCGMemory, BCGSettings
+
+    snap = {
+        "nodes": [
+            {"id": 0, "role": "user", "belief": "比较上海与重庆房产税试点税率及财政收入占比。", "source": {"turn_id": 0}},
+            {"id": 1, "role": "assistant", "task_role": "plan", "belief": "Search Shanghai property tax.", "source": {"turn_id": 1}},
+            {
+                "id": 2, "role": "tool", "task_role": "evidence", "extraction_method": "compact_llm_body_result",
+                "confidence": 0.85, "source_category": "primary_official", "source_host": "shanghai.gov.cn",
+                "source_cache": {"source_id": "S1", "url": "https://shanghai.gov.cn/tax/2011", "total_lines": 60},
+                "entities": ["上海", "房产税"],
+                "belief": "上海2011年试点适用0.6%与0.4%两档税率 [S1 https://shanghai.gov.cn/tax/2011]。",
+                "source": {"turn_id": 2},
+            },
+            {
+                "id": 3, "role": "tool", "task_role": "evidence", "extraction_method": "compact_llm_body_result",
+                "confidence": 0.84, "source_category": "primary_official", "source_host": "shanghai.gov.cn",
+                "source_cache": {"source_id": "S1", "url": "https://shanghai.gov.cn/tax/2011", "total_lines": 60},
+                "entities": ["上海", "人均60平方米"],
+                "belief": "上海本市居民家庭新购住房给予人均60平方米免税面积扣除 [S1 https://shanghai.gov.cn/tax/2011]。",
+                "source": {"turn_id": 2},
+            },
+            {"id": 4, "role": "assistant", "task_role": "plan", "belief": "Search Chongqing property tax.", "source": {"turn_id": 3}},
+            {
+                "id": 5, "role": "tool", "task_role": "evidence", "extraction_method": "compact_llm_body_result",
+                "confidence": 0.83, "source_category": "primary_official", "source_host": "cq.gov.cn",
+                "source_cache": {"source_id": "S2", "url": "https://cq.gov.cn/tax/2011", "total_lines": 55},
+                "entities": ["重庆", "独栋商品住宅"],
+                "belief": "重庆试点针对独栋商品住宅及高档住房实行0.5%、1%、1.2%累进税率 [S2 https://cq.gov.cn/tax/2011]。",
+                "source": {"turn_id": 4},
+            },
+            {
+                "id": 6, "role": "tool", "task_role": "evidence", "extraction_method": "compact_llm_body_result",
+                "confidence": 0.56, "source_category": "general_web", "source_host": "finance.example.com",
+                "entities": ["重庆", "免税面积"],
+                "belief": "重庆存量独栋住宅免税面积为180平方米，新购为100平方米。",
+                "source": {"turn_id": 4},
+            },
+            {
+                "id": 7, "role": "assistant", "task_role": "conclusion",
+                "confidence": 0.42, "source_category": "assistant",
+                "belief": "推测2023年两地个人住房房产税占一般公共预算收入均不足1%。",
+                "source": {"turn_id": 5},
+            },
+        ],
+        "relations": [
+            {"id": 1, "from_id": 3, "to_id": 2, "type": "supplements", "note": "Adds per-capita exemption rule"},
+            {"id": 2, "from_id": 6, "to_id": 5, "type": "supplements", "note": "Adds Chongqing area deduction"},
+        ],
+    }
+    snap["task_state"] = build_task_state(snap)
+    snap["task_state"]["organized"] = {
+        "version": 1,
+        "as_of_node_id": 7,
+        "assistant_turns": 3,
+        "deliverables": [
+            {
+                "item": "上海试点税率与免税面积规则",
+                "status": "strong",
+                "evidence_ids": [2],  # Organizer only cited B2; B3 must be auto-indexed via edge & CJK bigrams!
+                "synthesis": "上海按交易价格分设0.4%/0.6%税率 [B2]，并配人均60平方米免税扣除保护刚需 [B3]。",
+            },
+            {
+                "item": "重庆试点税率与免税面积规则",
+                "status": "partial",
+                "evidence_ids": [5],  # Organizer only cited B5; B6 must be auto-indexed in Step 2 (raw)!
+                "synthesis": "重庆聚焦高端独栋住宅实行0.5%–1.2%三档累进税率 [B5]，按存量与新购区分免税面积 [B6]。",
+                "missing_detail": "核实两地财政占比官方决算数据",
+            },
+        ],
+        "verify_finding_ids": [7],
+        "backbone_finding_ids": [2, 5],
+        "next_explore": "查询上海与重庆财政局决算表核实房产税收入占比。",
+        "synthesis_angle": "上海侧重增量普惠宽税基低税率，重庆侧重高端存量+增量累进调节。",
+        "resolved_conflict_ids": [],
+    }
+    rendered, r_nids, *_ = render_task_state(
+        snap,
+        None,
+        already_visible_node_ids={2, 3, 5, 6, 7},
+        current_step=3,
+        node_steps={2: 1, 3: 1, 5: 2, 6: 2, 7: 3},
+        compacted_step_ids={1},  # Step 1 is folded into <belief_graph>, Step 2 & 3 remain raw!
+    )
+    assert "Step 1 [B2, B3]" in rendered
+    assert "Step 2 (raw) [B5, B6]" in rendered
+    assert "Sources: S1" in rendered and "Sources: S2" in rendered
+    assert "Cross-step synthesis: 上海按交易价格分设0.4%/0.6%税率 [B2]" in rendered
+    assert "Needs verification: Step 3 [B7] (low confidence; assistant inference with no external source yet):" in rendered
+    # Inline URLs stripped from snippets; full URLs appear only in Cached sources
+    assert "shanghai.gov.cn/tax/2011]。" not in rendered
+    assert "https://shanghai.gov.cn/tax/2011" in rendered
+    assert {2, 3, 5, 6, 7} <= set(r_nids)
+
+    settings = BCGSettings(
+        url="http://127.0.0.1:8000",
+        retrieval="compaction",
+        compaction_route="semantic_targeted",
+        task_state_enabled=True,
+    )
+    mem = BCGMemory(settings, tmp_path, "scope-guide", render_style="v1")
+    assert "high confidence: authoritative official/scholarly source" in mem.context_guide
+    assert "medium confidence: single general-web source" in mem.context_guide
+    assert "low confidence / contested:" in mem.context_guide
+    assert "Step K [Bn, ...]" in mem.context_guide

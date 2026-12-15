@@ -456,6 +456,42 @@ def _build_compaction_context_guide(
             "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
             "</context_blocks_guide>"
         )
+    def _make_task_state_guide(*, has_graph_blocks: bool) -> str:
+        loc_desc = (
+            "(Step K [Bn, ...] in <belief_graph> blocks above, or Step K (raw) in uncompacted verbatim steps)"
+            if has_graph_blocks
+            else "(Step K [Bn, ...] pointing to your earlier research interactions)"
+        )
+        lookup_desc = (
+            "always look up the indexed [Bn] entries in the corresponding Step K blocks above when writing "
+            "figures, tables, citations, and detailed arguments."
+            if has_graph_blocks
+            else "always check the corresponding earlier raw interactions and cached Sx files when writing "
+            "figures, tables, citations, and detailed arguments."
+        )
+        return (
+            "The trailing <task_state> developer message organizes global progress into: "
+            "(1) Deliverables, analytical synthesis & evidence map — each deliverable carries a coverage status "
+            "([strong] = substantively covered, [partial] = key sub-dimensions still open, [contested] = affected by "
+            "an active contradiction, [missing] = not yet investigated, [blocked] = unavailable after repeated failures), "
+            "core anchor [Bn] nodes with explicit confidence tiers, a step-indexed directory of related findings "
+            f"{loc_desc}, and a cross-step analytical synthesis takeaway; "
+            "(2) Open contradictions & claims to verify; "
+            "(3) Cached sources full-URL registry (/sources/Sx.txt); and "
+            "(4) Recent blocked / failed attempts.\n"
+            "Confidence tiers in <task_state> reflect claim reliability propagated from source authority and graph "
+            "relations (depends_on, supplements, contradicts) — distinct from deliverable coverage status:\n"
+            "  - high confidence: authoritative official/scholarly source or corroborated across independent external sites; "
+            "rely on directly and connect across steps into causal and comparative analysis.\n"
+            "  - medium confidence: single general-web source or derived inference; cross-check pivotal figures against Sx or "
+            "complementary sources when central to the conclusion.\n"
+            "  - low confidence / contested: unverified assistant inference without external source yet, weak source, or "
+            "affected by an unresolved contradiction; verify against primary sources before relying on it, or state the "
+            "uncertainty/scope boundary explicitly.\n"
+            "Treat <task_state> as your thematic navigation map and analytical scaffold, never a substitute for full node "
+            f"details: {lookup_desc}\n"
+        )
+
     if route == "task_state_only":
         thought_line = (
             "Before issuing tool calls on EVERY research step, first write 1–2 concise sentences of "
@@ -468,9 +504,7 @@ def _build_compaction_context_guide(
             "<context_blocks_guide>\n"
             "All user inputs and prior research interactions remain verbatim in your conversation history.\n"
             f"{thought_line}"
-            "The trailing <task_state> developer message provides live propagated confidence tiers, "
-            "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
-            "backbone, the Cached sources full-URL registry (/sources/Sx.txt), and deduplicated failed attempts.\n"
+            f"{_make_task_state_guide(has_graph_blocks=False)}"
             "When a cached source is marked 'preview only — unread' or you need exact methodology, "
             "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
             "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
@@ -520,9 +554,7 @@ def _build_compaction_context_guide(
             "<context_blocks_guide>\n"
             f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
             f"{thought_line}"
-            "The trailing <task_state> developer message provides live propagated confidence tiers, "
-            "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
-            "backbone, the Cached sources full-URL registry (/sources/Sx.txt), and deduplicated failed attempts.\n"
+            f"{_make_task_state_guide(has_graph_blocks=True)}"
             "When a cached source is marked 'preview only — unread' or you need exact methodology, "
             "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
             "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "

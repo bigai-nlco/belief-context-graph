@@ -309,6 +309,8 @@ def _ensure_task_state_text(
     *,
     already_visible_node_ids: Collection[int] = (),
     current_step: int | None = None,
+    node_steps: dict[int, int] | None = None,
+    compacted_step_ids: Collection[int] | None = None,
 ) -> tuple[str, list[int], list[int], list[str]]:
     state = snapshot.get("task_state")
     if not isinstance(state, dict) or state.get("version") not in READABLE_VERSIONS:
@@ -318,6 +320,8 @@ def _ensure_task_state_text(
         budget,
         already_visible_node_ids=already_visible_node_ids,
         current_step=current_step,
+        node_steps=node_steps,
+        compacted_step_ids=compacted_step_ids,
     )
 
 
@@ -497,7 +501,11 @@ def project_delta_stream(
         task_ids = cached_task_msg.get("task_ids", [])
     else:
         task_text, task_nodes, task_edges, task_ids = _ensure_task_state_text(
-            snapshot, task_state_budget, already_visible_node_ids=visible_nodes,
+            snapshot,
+            task_state_budget,
+            already_visible_node_ids=visible_nodes,
+            node_steps=node_steps,
+            compacted_step_ids=set(range(1, plan.evicted_steps + 1)),
         )
         task_msg = (
             {"role": "user", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
@@ -821,6 +829,8 @@ def project_semantic_targeted(
         task_state_budget,
         already_visible_node_ids=visible_all_nodes,
         current_step=current_step,
+        node_steps=owners,
+        compacted_step_ids=evicted_set if route_name == "semantic_targeted" else None,
     )
     task_msg: Message | None = (
         {"role": "developer", "content": "<task_state>\n" + task_text + "\n</task_state>"} if task_text else None
