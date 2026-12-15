@@ -842,7 +842,15 @@ def project_semantic_targeted(
         else list(plan.retained)
     )
     if task_msg is not None:
-        result.append(task_msg)
+        if (
+            result
+            and isinstance(result[-1], dict)
+            and result[-1].get("role") == "user"
+            and result[-1].get("bcg_origin") == "runtime_nudge"
+        ):
+            result.insert(len(result) - 1, task_msg)
+        else:
+            result.append(task_msg)
 
     return result, {
         "context_mode": "bcg_compaction",

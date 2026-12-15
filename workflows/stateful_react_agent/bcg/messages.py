@@ -138,6 +138,79 @@ def tool_calls(message: Message) -> dict[str, dict[str, Any]]:
     return calls
 
 
+_THINKING_TAG_RE = re.compile(r"<thinking>\s*(.*?)\s*</thinking>", flags=re.S)
+_TRUNCATION_REMINDER_PREFIX = (
+    "[system reminder] Your previous reply hit the output token limit and was cut off mid-sentence."
+)
+
+
+def _stitched_assistant_text(segments: list[Message]) -> str:
+    """Stitch a truncation-continued assistant reply into one coherent graph turn."""
+    if len(segments) == 1:
+        return assistant_text(segments[0])
+    thinking_parts: list[str] = []
+    body_parts: list[str] = []
+    for seg in segments:
+        rendered = assistant_text(seg)
+        for m in _THINKING_TAG_RE.finditer(rendered):
+            inner = m.group(1).strip()
+            if inner:
+                thinking_parts.append(inner)
+        visible = _THINKING_TAG_RE.sub("", rendered).strip("\n")
+        if visible:
+            body_parts.append(visible)
+    out: list[str] = []
+    if thinking_parts:
+        out.append("<thinking>\n" + "\n\n".join(thinking_parts) + "\n</thinking>")
+    stitched_body = "".join(body_parts).strip()
+    if stitched_body:
+        out.append(stitched_body)
+    return "\n\n".join(out)
+
+
+def is_truncation_continuation_nudge(message: Message) -> bool:
+    """True when ``message`` is the loop's mid-turn output-length continuation reminder."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    if message.get("bcg_origin") == "user":
+        return False
+    try:
+        txt = text_content(message.get("content")).lstrip()
+    except UnsupportedHistory:
+        return False
+    return txt.startswith(_TRUNCATION_REMINDER_PREFIX)
+
+
+def split_truncation_continuation_tail(
+    messages: list[Message],
+) -> tuple[list[Message], list[Message], list[int]]:
+    """Split an active in-flight truncation-continuation suffix off ``messages``.
+
+    While the loop is still mid-continuation (``messages`` ends with one or more
+    ``(tool-free assistant partial, truncation continuation reminder)`` pairs),
+    graph ingestion and step compaction must stay frozen at ``messages[:cut]``
+    so raw working sources do not vanish mid-sentence and ``<task_state>`` is not
+    re-injected after the continuation prompt.
+    """
+    cut = len(messages)
+    while cut >= 2:
+        m_nudge = messages[cut - 1]
+        m_asst = messages[cut - 2]
+        if (
+            is_truncation_continuation_nudge(m_nudge)
+            and isinstance(m_asst, dict)
+            and m_asst.get("role") == "assistant"
+            and not tool_calls(m_asst)
+        ):
+            m_nudge.setdefault("bcg_origin", "runtime_nudge")
+            cut -= 2
+        else:
+            break
+    if 0 < cut < len(messages):
+        return messages[:cut], messages[cut:], list(range(cut, len(messages)))
+    return messages, [], []
+
+
 @dataclass
 class Step:
     start: int
@@ -145,13 +218,14 @@ class Step:
     calls: dict[str, dict[str, Any]]
     indices: list[int] = field(default_factory=list)
     results: list[Message] = field(default_factory=list)
+    continuations: list[Message] = field(default_factory=list)
 
     @property
     def complete(self) -> bool:
         return set(self.calls) == {result.get("tool_call_id") for result in self.results}
 
     def graph_turns(self) -> list[dict[str, str]]:
-        parts = [assistant_text(self.assistant)]
+        parts = [_stitched_assistant_text([self.assistant, *self.continuations])]
         parts.extend(xml_json("tool_call", call) for call in self.calls.values())
         turns = [{"role": "assistant", "content": "\n\n".join(p for p in parts if p)}]
         if self.results:
@@ -205,6 +279,8 @@ def is_human_user_message(message: Message, *, explicit_provenance: bool = False
     origin = message.get("bcg_origin")
     if origin in {"agent_report", "runtime_nudge"} or message.get("transient"):
         return False
+    if is_truncation_continuation_nudge(message):
+        return False
     return origin == "user" if explicit_provenance else True
 
 
@@ -219,11 +295,13 @@ def _parse_history(
     reports: list[tuple[int, str]] = []
     nudges: list[int] = []
     seen_calls: set[str] = set()
+    pending_cont_nudge_idx: int | None = None
     for index, message in enumerate(messages):
         role = message.get("role")
         if role in {"system", "developer"}:
             continue
         if role == "tool":
+            pending_cont_nudge_idx = None
             call_id = message.get("tool_call_id")
             if active is None or call_id not in active.calls:
                 raise UnsupportedHistory("orphan_tool_result")
@@ -245,10 +323,20 @@ def _parse_history(
             # loop/observer control nudges without inspecting user-supplied text.
             text = text_content(message.get("content"))
             if message.get("bcg_origin") == "agent_report":
+                pending_cont_nudge_idx = None
                 reports.append((index, text))
             elif is_human_user_message(message, explicit_provenance=explicit_prov):
+                pending_cont_nudge_idx = None
                 users.append((index, text))
             else:
+                if (
+                    is_truncation_continuation_nudge(message)
+                    and steps
+                    and not steps[-1].calls
+                ):
+                    pending_cont_nudge_idx = index
+                else:
+                    pending_cont_nudge_idx = None
                 nudges.append(index)
         else:
             assistant_text(message)  # validate without touching provider blocks
@@ -256,7 +344,18 @@ def _parse_history(
             if seen_calls.intersection(calls):
                 raise UnsupportedHistory("reused_tool_call_id")
             seen_calls.update(calls)
-            active = Step(index, message, calls, [index])
+            if pending_cont_nudge_idx is not None and steps and not steps[-1].calls:
+                if nudges and nudges[-1] == pending_cont_nudge_idx:
+                    nudges.pop()
+                prev_step = steps.pop()
+                prev_step.continuations.append(message)
+                prev_step.calls = calls
+                prev_step.indices.extend([pending_cont_nudge_idx, index])
+                active = prev_step
+                pending_cont_nudge_idx = None
+            else:
+                pending_cont_nudge_idx = None
+                active = Step(index, message, calls, [index])
     if active is not None and active.complete:
         steps.append(active)
         active = None

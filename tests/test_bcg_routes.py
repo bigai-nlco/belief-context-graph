@@ -869,3 +869,80 @@ async def test_task_state_only_route_preserves_full_raw_history_and_hides_bcg_re
     ]
     await client.chat(h6, tools=wire_tools)
     assert [t["function"]["name"] for t in (inner.seen_tools or [])] == ["web_search", "read_source"]
+
+
+@pytest.mark.asyncio
+async def test_truncation_continuation_freezes_compaction_preserves_prefix_and_stitches_on_followup(tmp_path) -> None:
+    from frontier_agent.core.runtime.loop.llm_client import TRUNCATION_CONTINUATION_GUIDANCE
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=49152)
+    orig_push = mem.backend.push
+    push_calls = 0
+    requested_compacted = [1, 2]
+
+    async def push_with_dynamic_compact(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        nonlocal push_calls
+        push_calls += 1
+        snap = await orig_push(problem_id, turns)
+        tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
+        snap.setdefault("task_state", {})["organized"] = {
+            "version": 1,
+            "as_of_node_id": 999,
+            "assistant_turns": 5,
+            "deliverables": [{"item": "Contact wire specs", "status": "strong", "evidence_ids": tool_nids[-2:]}],
+            "next_explore": "",
+            "synthesis_angle": "Compare CuCrZr vs CuSn thermal limits.",
+            "resolved_conflict_ids": [],
+            "memory_action": {
+                "decision": "compact",
+                "newly_compacted_step_ids": list(requested_compacted),
+                "compacted_step_ids": list(requested_compacted),
+                "reason": "Fold old steps",
+            },
+        }
+        return snap
+
+    mem.backend.push = push_with_dynamic_compact
+    h5 = history(5)
+    h5[1]["bcg_origin"] = "user"
+    proj_before = await mem.prepare(h5)
+    assert mem.last_event["compacted_step_nums"] == [1, 2]
+    assert proj_before[-1]["role"] == "developer" and "<task_state>" in str(proj_before[-1]["content"])
+    pushes_before = push_calls
+    ack_before = len(mem.acknowledged)
+
+    # Simulate T108: even if organizer WOULD compact [1, 2, 3, 4] on a new push, an active
+    # mid-sentence truncation continuation must NOT push to graph, must NOT fold Steps 3-4,
+    # and must keep <task_state> BEFORE the partial text + continuation reminder (100% prefix match!).
+    requested_compacted = [1, 2, 3, 4]
+    part1 = {"role": "assistant", "content": "# Technical Review\nSection 1-9...\n10. Wu et al. "}
+    cont_nudge = {"role": "user", "content": TRUNCATION_CONTINUATION_GUIDANCE}
+    h_cont = [*h5, part1, cont_nudge]
+
+    proj_cont = await mem.prepare(h_cont)
+    assert push_calls == pushes_before
+    assert len(mem.acknowledged) == ack_before
+    assert mem.last_event["continuation_frozen"] is True
+    assert mem.last_event["graph_turns_written"] == 0
+    assert mem.last_event["compacted_step_nums"] == [1, 2]
+    # Exact prefix-cache invariant: everything up to <task_state> is byte-for-byte identical,
+    # followed immediately by [part1, cont_nudge] with NO <task_state> slammed after cont_nudge!
+    assert proj_cont[:-2] == proj_before
+    assert proj_cont[-2]["content"] == part1["content"]
+    assert proj_cont[-1]["content"] == TRUNCATION_CONTINUATION_GUIDANCE
+
+    # Once the reply finishes (`part2`) and a genuine multi-turn follow-up user turn arrives,
+    # BCG unfreezes, excludes `cont_nudge` from the graph, and ingests `part1 + part2` as ONE unified assistant turn!
+    part2 = {"role": "assistant", "content": "(2019), Springer. https://doi.org/10.1007/978-981-13-6589-8_2."}
+    followup_user = {"role": "user", "content": "Now provide a cost comparison table.", "bcg_origin": "user"}
+    h_followup = [*h_cont, part2, followup_user]
+
+    proj_followup = await mem.prepare(h_followup)
+    assert push_calls > pushes_before
+    assert all(TRUNCATION_CONTINUATION_GUIDANCE not in t["content"] for t in mem.acknowledged)
+    asst_turns = [t["content"] for t in mem.acknowledged if t["role"] == "assistant"]
+    assert any(
+        "# Technical Review" in c and "https://doi.org/10.1007/978-981-13-6589-8_2." in c
+        for c in asst_turns
+    )
+    assert any(m.get("content") == "Now provide a cost comparison table." for m in proj_followup)

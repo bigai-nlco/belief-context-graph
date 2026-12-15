@@ -23,7 +23,13 @@ from frontier_agent.core.messages import Message, system_msg
 from frontier_agent.core.tool import Tool, tool
 
 from .client import DecisionGraphError, GraphBackend, GraphError, HttpGraphBackend
-from .messages import Projection, UnsupportedHistory, partition, xml_json
+from .messages import (
+    Projection,
+    UnsupportedHistory,
+    partition,
+    split_truncation_continuation_tail,
+    xml_json,
+)
 from .recent import (
     CompactionTurns,
     parse_bool_flag,
@@ -710,6 +716,9 @@ class BCGMemory:
         self._last_task_state_tokens = 0
         self._token_calibration_offset = 0
         self._last_compaction_step = 0
+        self._pre_cont_key = ""
+        self._pre_cont_projection: list[Message] | None = None
+        self._pre_cont_event: dict[str, Any] = {}
         self._load()
 
     def _load(self) -> None:
@@ -1145,13 +1154,25 @@ class BCGMemory:
             # Graph unavailable: raw, unacknowledged history is not eligible for eviction.
             await self._audit_request(event)
             return [*projected, *tail], None
+        base_msgs, cont_tail, cont_indices = split_truncation_continuation_tail(messages)
         plan: Projection | None = None
 
         def render_after(floor: int) -> tuple[list[Message], dict[str, Any]]:
             nonlocal plan
             if plan is None:
-                plan = self._plan_for_route(messages, update_state=False)
-            return self._compact_after(messages, plan, floor)
+                plan = self._plan_for_route(base_msgs, update_state=False)
+            proj_base, details = self._compact_after(base_msgs, plan, floor)
+            if cont_tail:
+                proj_full = [*proj_base, *copy.deepcopy(cont_tail)]
+                details = {
+                    **details,
+                    "continuation_frozen": True,
+                    "continuation_messages": len(cont_tail),
+                    "retained_indices": [*details.get("retained_indices", []), *cont_indices],
+                    "messages_after": len(proj_full),
+                }
+                return proj_full, details
+            return proj_base, details
 
         reserve = limits.default_output if max_tokens is None else max_tokens
         window = await asyncio.to_thread(
@@ -1201,6 +1222,7 @@ class BCGMemory:
     async def prepare(self, messages: list[Message], *, record: bool = True) -> list[Message]:
         async with self.lock:
             self._tag_untracked_loop_nudges(messages)
+            base_msgs, cont_tail, cont_indices = split_truncation_continuation_tail(messages)
             key = _digest(messages)
             if key == self._cached_key and self._cached_projection is not None:
                 return copy.deepcopy(self._cached_projection)
@@ -1220,6 +1242,69 @@ class BCGMemory:
                 "render_style": self.render_style,
                 "fallback": None,
             }
+            if cont_tail:
+                base_key = _digest(base_msgs)
+                if base_key == self._pre_cont_key and self._pre_cont_projection is not None:
+                    base_proj = self._pre_cont_projection
+                    base_ev = self._pre_cont_event
+                else:
+                    # Cold-start continuation fallback: project base_msgs without folding new steps
+                    # or ingesting the unfinished partial reply.
+                    base_proj = list(base_msgs)
+                    base_ev = {}
+                    try:
+                        b_plan = self._plan_for_route(base_msgs, update_state=False)
+                        if not self.snapshot and b_plan.turns:
+                            event["graph_turns_written"] = await self._ingest(b_plan.turns)
+                        if self.settings.retrieval == "compaction" and self.snapshot:
+                            base_proj, b_details = self._compact_after(base_msgs, b_plan, self.compaction_omit_through)
+                            base_ev = {**b_details, "system_memory": self.context_guide}
+                    except (GraphError, UnsupportedHistory) as exc:
+                        event["fallback"] = str(exc)
+                    self._pre_cont_key = base_key
+                    self._pre_cont_projection = copy.deepcopy(base_proj)
+                    self._pre_cont_event = copy.deepcopy(base_ev)
+
+                result = [*copy.deepcopy(base_proj), *copy.deepcopy(cont_tail)]
+                for carry_k in (
+                    "context_mode",
+                    "compaction_route",
+                    "compacted_step_nums",
+                    "evicted_steps",
+                    "selected_node_ids",
+                    "selected_relation_ids",
+                    "graph_chars",
+                    "compacted_messages",
+                    "task_state_message",
+                    "task_state",
+                    "system_memory",
+                ):
+                    if carry_k in base_ev:
+                        event[carry_k] = copy.deepcopy(base_ev[carry_k])
+                event.update(
+                    problem_id=self.problem_id,
+                    graph_n_turns_ingested=self.snapshot.get("n_turns_ingested"),
+                    graph_chars_budget=self.settings.graph_budget,
+                    continuation_frozen=True,
+                    continuation_messages=len(cont_tail),
+                    retained_indices=[*base_ev.get("retained_indices", list(range(len(base_msgs)))), *cont_indices],
+                    messages_after=len(result),
+                )
+                if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
+                    event["memory_decision"] = {
+                        "tsg_decision": "hold_continuation",
+                        "tsg_reason": "Active truncation continuation — graph ingestion and step compaction frozen until reply completes.",
+                        "tsg_added_steps": [],
+                        "safety_valve_added_steps": [],
+                    }
+                self._cached_key, self._cached_projection = key, copy.deepcopy(result)
+                event["graph_usage_cumulative"] = self.snapshot.get("token_usage", {})
+                event["duration_ms"] = round((time.monotonic() - started) * 1_000)
+                self.last_event = self._cached_event = event
+                if record:
+                    await self._audit_request(event)
+                return result
+
             result = messages
             try:
                 plan = self._plan_for_route(messages, update_state=True)
@@ -1326,6 +1411,9 @@ class BCGMemory:
                 # Full original input is the fallback, not a stale graph plus
                 # already-trimmed history. No model call is retried here.
             self._cached_key, self._cached_projection = key, copy.deepcopy(result)
+            self._pre_cont_key = key
+            self._pre_cont_projection = copy.deepcopy(result)
+            self._pre_cont_event = copy.deepcopy(event)
             if self.settings.compaction_route in {"semantic_targeted", "task_state_only"} and self.settings.retrieval == "compaction":
                 from .routes import _tokens_of
 
