@@ -1128,3 +1128,82 @@ def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_p
     assert "medium confidence: single general-web source" in mem.context_guide
     assert "low confidence / contested:" in mem.context_guide
     assert "Step K [Bn, ...]" in mem.context_guide
+
+
+def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules() -> None:
+    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+
+    snap = {
+        "nodes": [
+            {"id": 0, "role": "user", "belief": "Compare international tourist arrivals 2015-2022.", "source": {"turn_id": 0}},
+            {"id": 1, "role": "assistant", "task_role": "plan", "belief": "Fetch OWID tourism page.", "source": {"turn_id": 1}},
+            {
+                "id": 2,
+                "role": "tool",
+                "task_role": "evidence",
+                "tool_name": "web_fetch",
+                "extraction_method": "compact_llm_body_result",
+                "confidence": 0.78,
+                "source_category": "scholarly_publisher",
+                "source_host": "ourworldindata.org",
+                "source_cache": {
+                    "source_id": "S1",
+                    "url": "https://ourworldindata.org/tourism",
+                    "total_lines": 240,
+                    "preview_truncated": True,
+                },
+                "belief": "France recorded 89.4 million overnight international tourists in 2018 [S1 https://ourworldindata.org/tourism].",
+                "source": {"turn_id": 2},
+            },
+        ],
+        "relations": [],
+    }
+    snap["task_state"] = build_task_state(snap)
+    cands = collect_organizer_candidates(snap)
+    assert cands["candidate_findings"][0]["source_host"] == "ourworldindata.org"
+    assert cands["candidate_findings"][0]["source_id"] == "S1"
+    assert cands["candidate_findings"][0]["source_unread"] is True
+
+    prompt_unread = build_organizer_prompt("Compare international tourist arrivals 2015-2022.", cands, None, assistant_turns=2)
+    assert "host=ourworldindata.org, indep_src=1, src=S1[unread]" in prompt_unread
+    assert "Quantitative / statistical definition cross-check" in prompt_unread
+    assert "Unread primary cached-source check" in prompt_unread
+
+    # Once read_source inspects S1, `src=S1[unread]` transitions cleanly to `src=S1`
+    snap["nodes"].append({
+        "id": 3,
+        "role": "tool",
+        "task_role": "evidence",
+        "tool_name": "read_source",
+        "extraction_method": "compact_llm_body_result",
+        "confidence": 0.80,
+        "source_category": "scholarly_publisher",
+        "source_host": "ourworldindata.org",
+        "source_cache": {
+            "source_id": "S1",
+            "tool_name": "read_source",
+            "url": "https://ourworldindata.org/tourism",
+            "total_lines": 240,
+            "preview_truncated": False,
+        },
+        "belief": "Footnote notes OWID series excludes same-day excursionists included in World Bank WDI ST.INT.ARVL [S1].",
+        "source": {"turn_id": 4},
+    })
+    snap["task_state"] = build_task_state(snap)
+    cands_read = collect_organizer_candidates(snap)
+    assert all(f["source_unread"] is False for f in cands_read["candidate_findings"])
+    prev_org = {
+        "deliverables": [
+            {
+                "item": "2015-2022 arrivals series",
+                "status": "partial",
+                "evidence_ids": [2, 3],
+                "synthesis": "OWID covers overnight tourists only [B2, B3].",
+                "missing_detail": "Cross-check World Bank WDI ST.INT.ARVL total arrivals",
+            }
+        ]
+    }
+    prompt_read = build_organizer_prompt("Compare international tourist arrivals 2015-2022.", cands_read, prev_org, assistant_turns=3)
+    assert "src=S1[unread]" not in prompt_read
+    assert "src=S1," in prompt_read
+    assert "OWID covers overnight tourists only [B2, B3]." in prompt_read

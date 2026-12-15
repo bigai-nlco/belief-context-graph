@@ -24,6 +24,7 @@ import re
 from collections import Counter
 from collections.abc import Collection
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import llm
 from .extract import _extraction_token_limit
@@ -61,6 +62,33 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S | re.I)
 _BREF_RE = re.compile(r"\[B(\d+)\]")
 _RREF_RE = re.compile(r"\[?R(\d+)\]?")
+_INLINE_SRC_URL_RE = re.compile(r"\[(S[1-9]\d*)\s+https?://[^\]]*\]?")
+
+
+def _node_host_and_sid(node: dict[str, Any]) -> tuple[str, str]:
+    host = str(node.get("source_host") or "").strip().lower()
+    sid = str(node.get("source_id") or "").strip()
+    if not re.match(r"^S[1-9]\d*$", sid):
+        sid = ""
+    sc = node.get("source_cache")
+    if isinstance(sc, dict):
+        if not sid:
+            raw_sid = str(sc.get("source_id") or "").strip()
+            if re.match(r"^S[1-9]\d*$", raw_sid):
+                sid = raw_sid
+        if not host and sc.get("url"):
+            try:
+                host = (urlsplit(str(sc["url"])).hostname or "").lower()
+            except ValueError:
+                host = ""
+    if not host and node.get("source_url"):
+        try:
+            host = (urlsplit(str(node["source_url"])).hostname or "").lower()
+        except ValueError:
+            host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host, sid
 _REUSE_NOTE_RE = re.compile(r"^\[(?:reuses_source|same_source):(S\d{1,3})\]", re.I)
 # Never drop findings carrying concrete downloadable file/URL/source-index leads unless superseded.
 _CONCRETE_LEAD_RE = re.compile(
@@ -434,7 +462,7 @@ def collect_organizer_candidates(
         new_ids = [i for i in dedup_findings if i > prev_as_of][-32:]
         tainted_ids = [i for i in dedup_findings if epistemic.get(i, {}).get("tainted_by_conflicts")][-8:]
         keep_set = set(new_ids) | set(tainted_ids)
-        remaining = max(0, 56 - len(keep_set))
+        remaining = max(0, 96 - len(keep_set))
         if remaining > 0:
             older = [i for i in dedup_findings if i not in keep_set]
             ranked_older = sorted(
@@ -451,23 +479,33 @@ def collect_organizer_candidates(
             keep_set.update(ranked_older[-remaining:])
         dedup_findings = sorted(keep_set)
 
-    candidate_findings = [
-        {
-            "id": i,
-            "turn": _turn(nodes[i]),
-            "role": nodes[i]["task_role"],
-            "source_role": nodes[i].get("role") or "assistant",
-            "text": _display(nodes[i]),
-            "is_new": i > prev_as_of,
-            "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
-            "confidence": epistemic.get(i, {}).get("confidence"),
-            "tier": epistemic.get(i, {}).get("tier", ""),
-            "source_category": epistemic.get(i, {}).get("source_category", ""),
-            "independent_sources": epistemic.get(i, {}).get("independent_sources", 0),
-            "tainted_by_conflicts": epistemic.get(i, {}).get("tainted_by_conflicts", []),
-        }
-        for i in dedup_findings
-    ]
+    cached_sources = collect_cached_sources(nodes, min_lines=10, max_items=24)
+    cached_by_sid = {s["source_id"]: s for s in cached_sources}
+
+    candidate_findings = []
+    for i in dedup_findings:
+        host_i, sid_i = _node_host_and_sid(nodes[i])
+        cs_i = cached_by_sid.get(sid_i) if sid_i else None
+        unread_i = bool(cs_i and cs_i.get("preview_truncated") and not cs_i.get("inspected"))
+        candidate_findings.append(
+            {
+                "id": i,
+                "turn": _turn(nodes[i]),
+                "role": nodes[i]["task_role"],
+                "source_role": nodes[i].get("role") or "assistant",
+                "text": _display(nodes[i]),
+                "is_new": i > prev_as_of,
+                "has_concrete_lead": bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
+                "confidence": epistemic.get(i, {}).get("confidence"),
+                "tier": epistemic.get(i, {}).get("tier", ""),
+                "source_category": epistemic.get(i, {}).get("source_category", ""),
+                "source_host": host_i,
+                "source_id": sid_i,
+                "source_unread": unread_i,
+                "independent_sources": epistemic.get(i, {}).get("independent_sources", 0),
+                "tainted_by_conflicts": epistemic.get(i, {}).get("tainted_by_conflicts", []),
+            }
+        )
 
     for c in conflicts:
         sf = epistemic.get(c["from_id"]) or {}
@@ -480,7 +518,6 @@ def collect_organizer_candidates(
         c["to_source_category"] = st.get("source_category", "")
         c["tainted_downstream_ids"] = conflict_taints.get(c["id"], [])
 
-    cached_sources = collect_cached_sources(nodes, min_lines=10, max_items=20)
     failed_attempts, raw_attempt_ids = collect_failed_attempts(nodes, max_items=8, target_limit=180)
 
     all_tool_actions = [
@@ -750,6 +787,8 @@ def _extract_previous_state_summary(
                 "status": d.get("status"),
                 "evidence_ids": d.get("evidence_ids", []),
             }
+            if d.get("synthesis"):
+                entry["synthesis"] = d["synthesis"]
             if d.get("missing_detail"):
                 entry["missing_detail"] = d["missing_detail"]
             prev_deliverables.append(entry)
@@ -791,8 +830,13 @@ def _format_finding_candidate_lines(
         src_cat = f.get("source_category") or f.get("source_role") or ""
         if src_cat:
             meta_bits.append(str(src_cat))
+        if f.get("source_host"):
+            meta_bits.append(f"host={f['source_host']}")
         if f.get("independent_sources") is not None:
             meta_bits.append(f"indep_src={f['independent_sources']}")
+        if f.get("source_id"):
+            sid_lbl = f"{f['source_id']}[unread]" if f.get("source_unread") else str(f["source_id"])
+            meta_bits.append(f"src={sid_lbl}")
         if f.get("tainted_by_conflicts"):
             meta_bits.append(f"TAINTED_BY:[{','.join(f'R{r}' for r in f['tainted_by_conflicts'])}]")
         meta_bits.append(f"turn={f['turn']}")
@@ -1017,14 +1061,16 @@ def build_organizer_prompt(
         "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
         "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite the 3 to 8 strongest anchor `[Bn]` IDs per deliverable in `evidence_ids` (the renderer automatically expands and indexes connected cross-step `[Bn]` details under each deliverable).",
         "   - Populate `\"synthesis\"` (`<= 240` chars, same language as ROOT) for EVERY deliverable whose status is `\"strong\"`, `\"partial\"`, or `\"contested\"`: write the cross-step analytical takeaway connecting `[Bn]` findings across steps for THIS deliverable — highlighting concrete comparative differences, structural/temporal trends, or causal mechanisms (cite supporting `[Bn]` IDs explicitly; NEVER write generic filler, `[Rn]` edge codes, or \"do not generalize\" disclaimers; use `\"\"` only when status is `\"missing\"` or `\"blocked\"` without substantive evidence).",
-        "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher`) or solid empirical findings without active contradictions. Never require external citations for standard textbook definitions or consensus conceptual frameworks, and do NOT hold a deliverable `\"partial\"` merely because exhaustive cross-study prevalence counts are unavailable — BUT do NOT stamp a broad deliverable `\"strong\"` prematurely when only high-level overviews exist while major named frameworks, databases, agencies, or comparative sub-dimensions have not yet been investigated.",
-        "   - Mark `\"partial\"` when high-level evidence exists (`high`-confidence overviews) yet concrete requested sub-dimensions, specific named entities/frameworks/databases/URLs, unread primary cached sources (`preview only — unread`), or core comparative mechanisms are still missing (`missing_detail` <= 120 chars naming ONE concrete actionable entity, framework, database, or unread `Sx` to search or read next). NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\" — `partial` points to concrete new entities/sources to broaden and deepen coverage without suppressing reasoned domain analysis.",
+        "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher`) or solid empirical findings without active contradictions, AND both anti-premature-closure checks pass:",
+        "     (a) **Quantitative / statistical definition cross-check (`indep_src` & `host`)**: For deliverables centered on macro/industry statistics, multi-year quantitative series, market/fiscal figures, or cross-country/cross-institution comparisons, do NOT mark `\"strong\"` when figures rely solely on a single secondary aggregator/compilation portal (e.g., `ourworldindata.org`, `statista.com`, `macrotrends.net`, news/blog summaries) or a single uncross-checked measurement definition (`indep_src=1` from one `host`) without checking the primary official statistical agency/yearbook/database (e.g., World Bank WDI, UN/OECD/IMF, National Bureau of Statistics, ministry communiqués/filings) for definition alignment (such as total arrivals vs overnight visitors, consolidated vs parent-only, full-scope vs above-scale). Keep `\"partial\"` until cross-checked against a primary official source or until RECENT TOOL CALLS / FAILED ATTEMPTS confirms a targeted cross-check search was already tried and no alternative official series exists. (A specific single study, statute, or primary filing explicitly asked for by ROOT, or standard textbook/consensus definitions, may be marked `\"strong\"` directly without artificial multi-source padding.)",
+        "     (b) **Unread primary cached-source check (`src=Sx[unread]` / `preview only — unread`)**: Do NOT mark `\"strong\"` while a high-value primary official report, statute, filing, or long data table `Sx` directly serving this deliverable remains `preview only — unread` (meaning only the truncated `web_fetch` preview was seen and `read_source` / `find_in_source` has not yet inspected its full tables, methodology notes, or later sections). Keep `\"partial\"` and point `missing_detail` to inspecting `Sx`.",
+        "   - Mark `\"partial\"` when high-level or single-portal evidence exists yet concrete requested sub-dimensions, primary official statistical definition cross-checks, specific named entities/frameworks/databases, unread primary cached sources (`preview only — unread` / `src=Sx[unread]`), or core comparative mechanisms are still open (`missing_detail` <= 120 chars naming ONE concrete primary official source/definition check, entity, or unread `Sx` section to search or read next). NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\" — `partial` points to concrete new primary sources/checks to deepen coverage without suppressing reasoned domain analysis.",
         "   - Mark `\"contested\"` when an active unresolved conflict or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflicting `[Bn]` claims and what to verify — never write bare `R...` edge numbers). If that conflict depends solely on a source/roster that already failed or hit paywalls >= 3 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS, do NOT keep it `\"contested\"` — retire the unresolvable conflict via `resolved_conflict_ids` and note the scope/availability limitation instead.",
         "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 120 chars).",
         "   - Mark `\"blocked\"` (stop-loss) once RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows >= 3 failed/blocked attempts for the same paywalled roster, dataset, or document (or the same gap persisted unchanged across >= 2 stagnant cycles); objectively state what is unavailable so the report notes the limitation cleanly and the agent redirects effort to higher-value dimensions.",
         "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
         "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts or key cross-step analytical insights, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
-        "4. `next_explore`: single concise actionable exploration target (<= 200 chars, same language as ROOT) naming the 1–2 highest-information-gain concrete search or deep-read actions while core deliverables remain `missing`/`partial`/`contested`, high-value `preview only — unread` primary `Sx` sources remain uninspected, or key frameworks/databases/agencies mentioned in snippets or low-confidence `[Bn]` leads have not yet been investigated. Return `\"\"` once core deliverables are substantively `strong` and primary sources are inspected. NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
+        "4. `next_explore`: single concise actionable exploration target (<= 200 chars, same language as ROOT) naming the 1–2 highest-information-gain concrete search or deep-read actions while any core deliverable remains `missing`/`partial`/`contested`, quantitative series still rely on a single uncross-checked aggregator/definition without primary official verification, high-value `preview only — unread` primary `Sx` sources remain uninspected (specify `find_in_source` / `read_source` on `Sx`), or key frameworks/databases/agencies mentioned in snippets have not yet been investigated. Return `\"\"` ONLY once core deliverables genuinely pass all `strong` checks and key primary `Sx` sources are inspected. NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
         "5. `synthesis_angle`: single concise analytical synthesis spine (<= 220 chars, same language as ROOT) — ALWAYS populate once meaningful `high`-confidence findings exist (EVEN while `next_explore` is still active!), explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons connecting high-confidence evidence across steps so the agent always has clear analytical scaffolding whenever it writes. NEVER issue \"do not generalize / avoid concluding\" cautions.",
         "6. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have been settled by newer authoritative findings, superseded tentative guesses, or proved unresolvable due to >= 3 failed/blocked attempts on a paywalled source (return `[]` if none).",
     ])
