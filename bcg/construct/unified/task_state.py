@@ -980,7 +980,22 @@ def collect_cached_sources(
 ) -> list[dict[str, Any]]:
     """Collect deduplicated cached sources, filtering uninspected stub/challenge pages."""
     cached_sources: dict[str, dict[str, Any]] = {}
+    action_inspect_counts: Counter[str] = Counter()
+    result_inspect_keys: dict[str, set[tuple[Any, Any]]] = {}
+
     for nid, n in sorted(nodes.items()):
+        if n.get("extraction_method") == "rule_tool_call" and n.get("tool_name") in {"read_source", "find_in_source"}:
+            args = n.get("tool_arguments")
+            arg_sid = ""
+            if isinstance(args, dict) and isinstance(args.get("source_id"), str):
+                arg_sid = args["source_id"].strip()
+            if not arg_sid:
+                m_sid = re.search(r'"source_id"\s*:\s*"(S[1-9]\d*)"', str(n.get("belief") or ""))
+                if m_sid:
+                    arg_sid = m_sid.group(1)
+            if arg_sid:
+                action_inspect_counts[arg_sid] += 1
+
         sc = n.get("source_cache")
         if not isinstance(sc, dict):
             continue
@@ -996,6 +1011,7 @@ def collect_cached_sources(
                 "python_path": "",
                 "total_lines": None,
                 "inspected": False,
+                "inspect_calls": 0,
                 "preview_truncated": False,
                 "first_nid": nid,
             },
@@ -1011,8 +1027,16 @@ def collect_cached_sources(
         tname = str(sc.get("tool_name") or n.get("tool_name") or "")
         if tname in {"read_source", "find_in_source"}:
             entry["inspected"] = True
+            call_key = (_turn(n), n.get("tool_call_id") or f"res:{_turn(n)}:{n.get('tool_result_index', 0)}")
+            result_inspect_keys.setdefault(sid, set()).add(call_key)
         if sc.get("preview_truncated"):
             entry["preview_truncated"] = True
+
+    for sid, entry in cached_sources.items():
+        calls_n = max(action_inspect_counts.get(sid, 0), len(result_inspect_keys.get(sid, ())))
+        entry["inspect_calls"] = calls_n
+        if calls_n > 0:
+            entry["inspected"] = True
 
     def _sid_key(sid: str) -> tuple[int, str]:
         m = re.match(r"^[A-Za-z]+(\d+)$", sid)

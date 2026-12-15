@@ -1207,3 +1207,23 @@ def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules()
     assert "src=S1[unread]" not in prompt_read
     assert "src=S1," in prompt_read
     assert "OWID covers overnight tourists only [B2, B3]." in prompt_read
+
+    # After >= 4 inspection calls on S1, organizer prompt marks S1 thoroughly searched so it stops dead-ending on S1
+    for k in range(5):
+        snap["nodes"].append({
+            "id": 10 + k,
+            "role": "assistant",
+            "extraction_method": "rule_tool_call",
+            "tool_name": "find_in_source" if k % 2 == 0 else "read_source",
+            "tool_arguments": {"source_id": "S1", "start_line": 1 + k * 20},
+            "belief": f'read_source S1 chunk {k}',
+            "source": {"turn_id": 5 + k * 2},
+        })
+    snap["task_state"] = build_task_state(snap)
+    cands_exhausted = collect_organizer_candidates(snap)
+    assert cands_exhausted["cached_sources"][0]["inspect_calls"] == 5
+    prompt_exhausted = build_organizer_prompt(
+        "Compare international tourist arrivals 2015-2022.", cands_exhausted, prev_org, assistant_turns=8
+    )
+    assert "S1 (240 lines, inspected 5 calls — thoroughly searched)" in prompt_exhausted
+    assert "Exhausted-source & blocked-query pivot rule" in prompt_exhausted
