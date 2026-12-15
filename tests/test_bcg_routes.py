@@ -787,3 +787,71 @@ def test_flat_step_block_style_renders_compact_factual_deltas():
             "context_mode": "bcg_compaction",
             "bcg": {"compaction_route": "semantic_targeted", "step_block_style": "bogus"},
         })
+
+
+@pytest.mark.asyncio
+async def test_task_state_only_route_preserves_full_raw_history_and_hides_bcg_recover(tmp_path) -> None:
+    from workflows.stateful_react_agent.bcg.llm import BCGClient
+
+    cfg = BCGSettings.from_react_agent({
+        "context_mode": "bcg_compaction",
+        "max_input_tokens": 57344,
+        "bcg": {"compaction_route": "task_state_only"},
+    })
+    assert cfg.compaction_route == "task_state_only"
+    assert cfg.expose_recover_tool is False
+
+    mem = _make_memory(tmp_path, "task_state_only", input_limit=100)  # even tiny limit must NOT fold BCG steps!
+    assert "bcg_recover" not in mem.context_guide
+    assert "<belief_graph>" not in mem.context_guide
+
+    orig_push = mem.backend.push
+
+    async def push_with_compact_request(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await orig_push(problem_id, turns)
+        tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
+        snap.setdefault("task_state", {})["organized"] = {
+            "version": 1,
+            "as_of_node_id": 999,
+            "assistant_turns": 6,
+            "deliverables": [{"item": "Metric A", "status": "partial", "evidence_ids": tool_nids[-2:]}],
+            "focus": "Read S2 in detail.",
+            "resolved_conflict_ids": [],
+            "memory_action": {
+                "decision": "compact",
+                "newly_compacted_step_ids": [1, 2, 3, 4],
+                "compacted_step_ids": [1, 2, 3, 4],
+                "reason": "Simulated compact request must be ignored in task_state_only",
+            },
+        }
+        return snap
+
+    mem.backend.push = push_with_compact_request
+    h6 = history(6)
+    res = await mem.prepare(h6)
+    ev = mem.last_event
+    assert ev["compaction_route"] == "task_state_only"
+    assert ev["compacted_step_nums"] == []
+    assert ev["evicted_steps"] == 0
+    assert not any("<belief_graph>" in str(m.get("content") or "") for m in res)
+    assert sum(1 for m in res if m.get("role") == "assistant") == 6
+    assert res[-1].get("role") == "developer"
+    assert str(res[-1].get("content") or "").startswith("<task_state>")
+
+    class _DummyInner:
+        model = "gpt-test"
+        seen_tools: list[dict] | None = None
+
+        async def chat(self, messages, *, tools=None, **kwargs):
+            self.seen_tools = tools
+            return {"ok": True}
+
+    inner = _DummyInner()
+    client = BCGClient(inner, mem)  # type: ignore[arg-type]
+    wire_tools = [
+        {"type": "function", "function": {"name": "web_search"}},
+        {"type": "function", "function": {"name": "bcg_recover"}},
+        {"type": "function", "function": {"name": "read_source"}},
+    ]
+    await client.chat(h6, tools=wire_tools)
+    assert [t["function"]["name"] for t in (inner.seen_tools or [])] == ["web_search", "read_source"]

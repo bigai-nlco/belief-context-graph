@@ -32,6 +32,22 @@ class BCGClient:
             return await self.memory.prepare_window(durable, tail, tools, self.limits, max_tokens)
         return [*(await self.memory.prepare(durable)), *tail], None
 
+    def _filter_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        if not tools or self.memory.settings.expose_recover_tool:
+            return tools
+        filtered = [
+            t
+            for t in tools
+            if not (
+                isinstance(t, dict)
+                and (
+                    t.get("name") == "bcg_recover"
+                    or (isinstance(t.get("function"), dict) and t["function"].get("name") == "bcg_recover")
+                )
+            )
+        ]
+        return filtered
+
     async def chat(
         self,
         messages: list[Message],
@@ -42,11 +58,12 @@ class BCGClient:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> LLMResponse:
-        projected, window = await self._project(messages, tools, max_tokens)
+        eff_tools = self._filter_tools(tools)
+        projected, window = await self._project(messages, eff_tools, max_tokens)
         try:
             while True:
                 try:
-                    return await self.inner.chat(projected, tools=tools, temperature=temperature,
+                    return await self.inner.chat(projected, tools=eff_tools, temperature=temperature,
                                                  max_tokens=max_tokens, extra_headers=extra_headers, timeout=timeout)
                 except Exception as exc:
                     if window is None or not window.retry_overflow(exc):
@@ -66,13 +83,14 @@ class BCGClient:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> AsyncIterator[StreamDelta]:
-        projected, window = await self._project(messages, tools, max_tokens)
+        eff_tools = self._filter_tools(tools)
+        projected, window = await self._project(messages, eff_tools, max_tokens)
         audited = False
         try:
             while True:
                 emitted = False
                 try:
-                    stream = self.inner.stream(projected, tools=tools, temperature=temperature,
+                    stream = self.inner.stream(projected, tools=eff_tools, temperature=temperature,
                                                max_tokens=max_tokens, extra_headers=extra_headers, timeout=timeout)
                     try:
                         async for delta in stream:

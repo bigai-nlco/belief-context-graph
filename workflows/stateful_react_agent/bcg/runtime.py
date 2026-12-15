@@ -202,6 +202,7 @@ class BCGSettings:
     input_limit_tokens: int = 0
     workspace_interval: int = 4
     ingest_chunk_turns: int = 0
+    expose_recover_tool: bool = True
 
     @property
     def graph_budget(self) -> int | None:
@@ -244,6 +245,14 @@ class BCGSettings:
         cfg = agent.get("bcg") or {}
         if not isinstance(cfg, dict):
             raise ValueError("agent.bcg must be a mapping")
+        raw_route = str(
+            cfg.get("compaction_route", os.environ.get("BCG_COMPACTION_ROUTE", "legacy"))
+        ).strip().lower()
+        default_expose_recover = raw_route != "task_state_only"
+        raw_expose_recover = cfg.get(
+            "expose_recover_tool",
+            os.environ.get("BCG_EXPOSE_RECOVER_TOOL", default_expose_recover),
+        )
         value = cls(
             url=str(cfg.get("url") or os.environ.get("BCG_GRAPH_URL") or cls.url).rstrip("/"),
             recent_turns=int(cfg.get("recent_turns", os.environ.get("BCG_RECENT_TURNS", 2))),
@@ -282,9 +291,7 @@ class BCGSettings:
             compaction_task_state_hops=parse_compaction_task_state_hops(
                 cfg.get("compaction_task_state_hops", os.environ.get("BCG_COMPACTION_TASK_STATE_HOPS", 2)),
             ),
-            compaction_route=str(
-                cfg.get("compaction_route", os.environ.get("BCG_COMPACTION_ROUTE", "legacy"))
-            ).strip().lower(),
+            compaction_route=raw_route,
             step_block_style=str(
                 cfg.get("step_block_style", os.environ.get("BCG_STEP_BLOCK_STYLE", cls.step_block_style))
             ).strip().lower(),
@@ -295,6 +302,10 @@ class BCGSettings:
             input_limit_tokens=int(cfg.get("input_limit_tokens") or agent.get("max_input_tokens") or 0),
             workspace_interval=max(1, int(cfg.get("workspace_interval", os.environ.get("BCG_WORKSPACE_INTERVAL", 4)))),
             ingest_chunk_turns=max(0, int(cfg.get("ingest_chunk_turns", os.environ.get("BCG_INGEST_CHUNK_TURNS", 0)))),
+            expose_recover_tool=parse_bool_flag(
+                raw_expose_recover,
+                name="BCG_EXPOSE_RECOVER_TOOL",
+            ),
         )
         url = urlsplit(value.url)
         if (
@@ -445,6 +456,28 @@ def _build_compaction_context_guide(
             "gaps, and failed attempts across the whole graph, followed by recent raw interactions.\n"
             "</context_blocks_guide>"
         )
+    if route == "task_state_only":
+        thought_line = (
+            "Before issuing tool calls on EVERY research step, first write 1–2 concise sentences of "
+            "visible reasoning stating the key finding, conflict, or gap you just noticed and the "
+            "exact goal of your next tool call(s).\n"
+            if settings.explicit_step_thought
+            else ""
+        )
+        return (
+            "<context_blocks_guide>\n"
+            "All user inputs and prior research interactions remain verbatim in your conversation history.\n"
+            f"{thought_line}"
+            "The trailing <task_state> developer message provides live propagated confidence tiers, "
+            "deliverable evidence strength, verification & conflict radar, high-confidence reasoning "
+            "backbone, the Cached sources full-URL registry (/sources/Sx.txt), and deduplicated failed attempts.\n"
+            "When a cached source is marked 'preview only — unread' or you need exact methodology, "
+            "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
+            "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
+            "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
+            "repeating broad web searches.\n"
+            "</context_blocks_guide>"
+        )
     if route in {"delta_stream", "watermark", "semantic_targeted"}:
         if route == "semantic_targeted":
             mode_desc = (
@@ -494,8 +527,13 @@ def _build_compaction_context_guide(
             "mechanisms, tables, or quantitative details before synthesizing, actively inspect it "
             "using find_in_source(source_id='Sx', ...), read_source(source_id='Sx', ...), or "
             "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
-            "repeating broad web searches. Call bcg_recover(node_id) if you need verbatim raw text "
-            "for an archived [Bn] node.\n"
+            "repeating broad web searches."
+            + (
+                " Call bcg_recover(node_id) if you need verbatim raw text for an archived [Bn] node."
+                if settings.expose_recover_tool
+                else ""
+            )
+            + "\n"
             "</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
@@ -911,10 +949,11 @@ class BCGMemory:
 
     def _plan_for_route(self, messages: list[Message], *, update_state: bool = True) -> Projection:
         route = self.settings.compaction_route if self.settings.retrieval == "compaction" else "legacy"
-        if route == "semantic_targeted":
+        if route in {"semantic_targeted", "task_state_only"}:
             from .messages import partition_targeted
 
-            return partition_targeted(messages, self._targeted_compacted_steps, include_trailing_users=True)
+            comp_set = set() if route == "task_state_only" else self._targeted_compacted_steps
+            return partition_targeted(messages, comp_set, include_trailing_users=True)
         if route == "watermark":
             from .routes import compute_watermark_evict_steps, count_completed_steps
 
@@ -971,7 +1010,7 @@ class BCGMemory:
                 step_block_style=self.settings.step_block_style,
             )
             return _with_system_memory(projected, self.context_guide), details
-        if route == "semantic_targeted":
+        if route in {"semantic_targeted", "task_state_only"}:
             from .routes import project_semantic_targeted
 
             projected, details = project_semantic_targeted(
@@ -980,8 +1019,9 @@ class BCGMemory:
                 cached_task_msg=self._cached_watermark_ts,
                 task_state_budget=self.settings.task_state_budget,
                 omit_through=floor,
-                decision_meta=self._targeted_decision_meta,
+                decision_meta=self._targeted_decision_meta if route == "semantic_targeted" else None,
                 step_block_style=self.settings.step_block_style,
+                route_name=route,
             )
             return _with_system_memory(projected, self.context_guide), details
         if route == "watermark":
@@ -1083,6 +1123,11 @@ class BCGMemory:
             ctx_state = self._build_client_context_state(messages, plan)
             event["client_context_state"] = ctx_state
             event["graph_turns_written"] = await self._ingest(plan.turns, context_state=ctx_state)
+        if self.settings.compaction_route == "task_state_only":
+            self._targeted_compacted_steps = set()
+            self._targeted_decision_meta = {"tsg_decision": "disabled_task_state_only"}
+            return self._plan_for_route(messages, update_state=False)
+
         from .routes import resolve_semantic_targeted_steps
 
         prev_compacted = set(self._targeted_compacted_steps)
@@ -1128,7 +1173,7 @@ class BCGMemory:
                     raise UnsupportedHistory("no_user_task")
                 if self.calls < self.retry_at:
                     raise GraphError("graph_retry_cooldown")
-                if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
+                if self.settings.compaction_route in {"semantic_targeted", "task_state_only"} and self.settings.retrieval == "compaction":
                     plan = await self._prepare_semantic_targeted_plan(messages, plan, event)
                 elif self.settings.compaction_route == "legacy" or (plan.turns and plan.evicted_steps > 0):
                     event["graph_turns_written"] = await self._ingest(plan.turns)
@@ -1227,7 +1272,7 @@ class BCGMemory:
                 # Full original input is the fallback, not a stale graph plus
                 # already-trimmed history. No model call is retried here.
             self._cached_key, self._cached_projection = key, copy.deepcopy(result)
-            if self.settings.compaction_route == "semantic_targeted" and self.settings.retrieval == "compaction":
+            if self.settings.compaction_route in {"semantic_targeted", "task_state_only"} and self.settings.retrieval == "compaction":
                 from .routes import _tokens_of
 
                 self._last_estimated_tokens = _tokens_of(result)

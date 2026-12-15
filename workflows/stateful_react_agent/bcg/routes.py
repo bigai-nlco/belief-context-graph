@@ -43,6 +43,7 @@ COMPACTION_ROUTES = (
     "legacy",
     "watermark",
     "semantic_targeted",
+    "task_state_only",
     "graph_workspace",
     "subgraph_retrieval",
     "delta_stream",
@@ -746,6 +747,7 @@ def project_semantic_targeted(
     omit_through: int = 0,
     decision_meta: dict[str, Any] | None = None,
     step_block_style: str = "v1",
+    route_name: str = "semantic_targeted",
 ) -> tuple[list[Message], dict[str, Any]]:
     """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with immutable blocks.
 
@@ -764,7 +766,7 @@ def project_semantic_targeted(
     if not step_nums and not has_organized_ts:
         return list(plan.retained), {
             "context_mode": "bcg_compaction",
-            "compaction_route": "semantic_targeted",
+            "compaction_route": route_name,
             "compacted_step_nums": [],
             "retained_indices": plan.retained_indices,
             "evicted_steps": 0,
@@ -833,7 +835,7 @@ def project_semantic_targeted(
 
     return result, {
         "context_mode": "bcg_compaction",
-        "compaction_route": "semantic_targeted",
+        "compaction_route": route_name,
         "compacted_step_nums": step_nums,
         "retained_indices": plan.retained_indices,
         "evicted_steps": len(step_nums),
