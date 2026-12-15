@@ -312,10 +312,23 @@ def _collect_step_profiles(
         is_dead_end = bool(tool_counts) and not fact_ids and (
             (tool_result_nodes > 0 and bad_tool_results == tool_result_nodes) or tool_result_nodes == 0
         )
+        est_tok = max(60, step_raw_chars.get(s, 0) // 4 + 16)
+        graph_chars = sum(
+            len(str(n.get("belief") or n.get("decision") or ""))
+            for n in snodes
+            if n.get("extraction_method") != "rule_tool_call"
+        )
+        graph_tok = max(20, graph_chars // 4 + 8) if fact_ids else 20
+        has_code_tool = any(t in {"run_python_code", "bash"} for t in tool_counts)
+        is_data_dense = (not is_dead_end) and (
+            has_code_tool or (est_tok >= 1800 and est_tok >= 4 * graph_tok and bool(fact_ids))
+        )
         profiles.append({
             "step": s,
             "turn_ids": list(step_turn_ids[s]),
-            "est_tokens": max(60, step_raw_chars.get(s, 0) // 4 + 16),
+            "est_tokens": est_tok,
+            "graph_tokens": graph_tok,
+            "is_data_dense": is_data_dense,
             "tools": dict(sorted(tool_counts.items())),
             "fact_ids": sorted(fact_ids),
             "created_sources": sorted(created_sids),
@@ -572,14 +585,32 @@ def _summarize_working_memory(
         recent_samples = [int(p.get("est_tokens") or 0) for p in profiles[-3:] if int(p.get("est_tokens") or 0) > 0]
         recent_step_tokens = max(500, round(sum(recent_samples) / len(recent_samples))) if recent_samples else 2000
 
+    if type(cs.get("median_step_tokens")) is int and cs["median_step_tokens"] > 0:
+        median_step_tokens = int(cs["median_step_tokens"])
+    else:
+        all_samples = sorted(int(p.get("est_tokens") or 0) for p in profiles if int(p.get("est_tokens") or 0) > 0)
+        median_step_tokens = max(500, all_samples[len(all_samples) // 2]) if all_samples else recent_step_tokens
+
     remaining_tokens = max(0, limit_tokens - current_tokens) if limit_tokens > 0 else 0
     hs_raw = cs.get("headroom_steps")
     if limit_tokens > 0 and isinstance(hs_raw, (int, float)) and not isinstance(hs_raw, bool) and hs_raw >= 0:
         headroom_steps: float | None = round(float(hs_raw), 1)
     elif limit_tokens > 0:
-        headroom_steps = round(remaining_tokens / max(500, recent_step_tokens), 1)
+        eff_pace = max(
+            500,
+            round(0.55 * median_step_tokens + 0.45 * min(recent_step_tokens, round(2.2 * median_step_tokens))),
+        )
+        headroom_steps = round(remaining_tokens / eff_pace, 1)
     else:
         headroom_steps = None
+
+    ths_raw = cs.get("typical_headroom_steps")
+    if limit_tokens > 0 and isinstance(ths_raw, (int, float)) and not isinstance(ths_raw, bool) and ths_raw >= 0:
+        typical_headroom_steps: float | None = round(float(ths_raw), 1)
+    elif limit_tokens > 0:
+        typical_headroom_steps = round(remaining_tokens / max(500, median_step_tokens), 1)
+    else:
+        typical_headroom_steps = None
 
     steps_since_compaction = (
         int(cs["steps_since_last_compaction"])
@@ -599,7 +630,9 @@ def _summarize_working_memory(
         "limit_tokens": limit_tokens,
         "remaining_tokens": remaining_tokens,
         "recent_step_tokens": recent_step_tokens,
+        "median_step_tokens": median_step_tokens,
         "headroom_steps": headroom_steps,
+        "typical_headroom_steps": typical_headroom_steps,
         "steps_since_last_compaction": steps_since_compaction,
         "telemetry_source": telemetry_source,
     }
@@ -660,7 +693,11 @@ def should_organize_task_state(
     eff_limit = wm["limit_tokens"]
     headroom_steps = wm["headroom_steps"]
     if eff_limit > 0 and (
-        (headroom_steps is not None and headroom_steps <= 3.0)
+        (
+            headroom_steps is not None
+            and headroom_steps <= 3.0
+            and wm["current_tokens"] >= int(eff_limit * 0.55)
+        )
         or wm["current_tokens"] >= int(eff_limit * 0.85)
     ):
         return True, "pressure_event"
@@ -810,9 +847,14 @@ def _format_working_memory_catalog(
         pct = round(wm["current_tokens"] / lim_tok * 100)
         rem_k = wm["remaining_tokens"] / 1000.0
         window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
+        typ_part = (
+            f" (typical median pace: ~{wm['median_step_tokens'] / 1000.0:.1f}K tok/step -> ~{wm['typical_headroom_steps']:.1f} typical steps)"
+            if wm.get("typical_headroom_steps") is not None
+            else ""
+        )
         pace_line = (
             f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step -> "
-            f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit"
+            f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit{typ_part}"
         )
     else:
         window_line = f"Context window: ~{cur_k:.1f}K tok"
@@ -851,11 +893,14 @@ def _format_working_memory_catalog(
             heat_tags.append(f"reused@Step {','.join(str(x) for x in reused_by[-3:])}")
         elif p.get("is_dead_end"):
             heat_tags.append("DEAD-END")
+        if p.get("is_data_dense"):
+            heat_tags.append("DATA-DENSE(raw>>graph)")
         heat = "+".join(heat_tags) if heat_tags else "cold"
         tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
         after_k = downstream_raw.get(s, 0) / 1000.0
+        g_tok_k = int(p.get("graph_tokens") or 20) / 1000.0
         catalog_lines.append(
-            f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K tok, downstream_raw ~{after_k:.1f}K) | "
+            f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K raw -> ~{g_tok_k:.1f}K graph, downstream_raw ~{after_k:.1f}K) | "
             f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
         )
     return catalog_lines
@@ -984,12 +1029,12 @@ def build_organizer_prompt(
     if memory_control:
         sections.extend([
             "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
-            "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active raw steps stay verbatim in place.",
-            "   Weigh `estimated headroom`, BCG step heat, and prefix-cache cost:",
-            "   - Raw fidelity & prefix-cache principle: verbatim history preserves maximum recall and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces full prose/tables with concise belief nodes (cached `/sources/Sx.txt` files stay readable via `find_in_source`/`read_source`).",
-            "   - Prefer `\"hold\"` (`compact_step_ids: []`) whenever `estimated headroom` is still comfortable (>= 4 steps left before the window limit) — even if several cold or settled steps exist, keeping raw history avoids unnecessary detail loss and cache resets. Choosing `\"hold\"` still refreshes the live `<task_state>` delivered to the agent immediately.",
-            "   - Choose `\"compact\"` when `estimated headroom` is genuinely tight (<= 3.5 steps) or at a clear phase boundary where space must be reclaimed. **Batch decisively — avoid 1-2 step dribbles**: because every compaction invalidates prefix cache for all later turns, folding only 1-2 steps while headroom stays <= 3 steps pays full cache-reset cost only to trigger another compaction 2 turns later. Once you decide to compact, consolidate ALL currently cold/`DEAD-END` steps PLUS enough earliest settled `HOT` steps in ONE sweep to restore comfortable headroom (target >= 5-6 steps remaining, keeping cached `/sources/Sx.txt` handles readable via `find_in_source`/`read_source`) so subsequent turns run undisturbed with high prefix-cache reuse.",
-            "   - Retention priority: ALWAYS exclude the latest step and avoid compacting `CONFLICT` steps with unresolved contradictions (unless you also settle them via `resolved_conflict_ids`). Among non-conflict older steps, keep at most the 1-2 most recent active `HOT` steps raw if headroom allows, and fold earlier settled `HOT` steps rather than dripping 1-2 steps per cycle.",
+            "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active or data-dense raw steps stay verbatim in place.",
+            "   Judge compaction timing by balancing **remaining research workload against actual remaining window capacity**, step data density, and prefix-cache cost (do NOT follow a blind fixed step-count rule):",
+            "   - Raw fidelity & prefix-cache principle: verbatim history preserves full tables/nuances and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces raw text with distilled belief nodes (cached `/sources/Sx.txt` files remain accessible via `find_in_source`/`read_source` and `bcg_recover`).",
+            "   - When to `\"hold\"` (`compact_step_ids: []`): choose `\"hold\"` whenever (a) real window usage (`% used` / `remaining` tokens and `typical steps`) is still comfortable and a transient spike in `Recent step growth` came from a large page fetch rather than genuine saturation, OR (b) most `deliverables` are already `strong` and the remaining `missing`/`partial`/`contested` gaps likely require fewer exploration steps than the available headroom (never fold right before convergence just to pad extra empty headroom — doing so discards verbatim data and resets prefix cache for zero gain). Choosing `\"hold\"` still refreshes `<task_state>` immediately.",
+            "   - When to `\"compact\"`: choose `\"compact\"` only when open deliverables still require substantial multi-step exploration that will genuinely exceed the remaining token budget. Once compaction is genuinely needed, batch decisively in ONE sweep (avoid 1-2 step dribbles that repeatedly reset prefix cache) so subsequent research turns run undisturbed.",
+            "   - Step selection by information-loss priority: ALWAYS exclude the latest step and unresolved `CONFLICT` steps (unless settled via `resolved_conflict_ids`). Fold lowest-loss steps first: (1) `DEAD-END` / zero-fact steps, (2) older `cold` search or overview steps whose claims are already captured in `[Bn]` nodes (`~raw` close to `~graph`), and (3) older settled narrative steps backed by cached `Sx`. Preferentially keep `DATA-DENSE(raw>>graph)` steps (carrying rich raw tables, multi-year series, or `run_python_code` calculations) verbatim in place unless space remains critically tight after folding low-loss steps.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` or `[Rn]` IDs outside the lists above. Output raw JSON only.")
@@ -1247,6 +1292,8 @@ def parse_and_validate_organized_state(
             {
                 "step": p["step"],
                 "est_tokens": p["est_tokens"],
+                "graph_tokens": p.get("graph_tokens", 20),
+                "is_data_dense": bool(p.get("is_data_dense", False)),
                 "is_dead_end": p["is_dead_end"],
                 "last_reused_step": p["last_reused_step"],
                 "has_unresolved_contradiction": p["step"] in conflict_steps,

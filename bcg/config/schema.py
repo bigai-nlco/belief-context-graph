@@ -149,13 +149,13 @@ class ToolResultSettings(_ForbidExtra):
     max_search_results: int = Field(default=10, ge=1)
     max_snippet_chars: int = Field(default=240, ge=40)
     semantic_extraction: bool = True
-    max_facts: int = Field(default=3, ge=1)
-    max_semantic_calls: int = Field(default=12, ge=0)
+    max_facts: int = Field(default=5, ge=1)
+    max_semantic_calls: int = Field(default=250, ge=0)
     # Reading-tool bodies (default web_fetch / read_source / find_in_source;
     # override with body_tools) have their own quota; 0 keeps the rule node.
     max_body_calls: int = Field(default=0, ge=0)
-    body_chars: int = Field(default=12000, ge=1000)
-    body_max_facts: int = Field(default=5, ge=1)
+    body_chars: int = Field(default=20000, ge=1000)
+    body_max_facts: int = Field(default=10, ge=1)
     body_tools: list[str] | None = None
 
 

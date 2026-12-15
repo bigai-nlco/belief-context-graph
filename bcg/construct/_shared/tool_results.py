@@ -15,6 +15,52 @@ _RESULT_START_RE = re.compile(r"(?m)^\[(\d+)\]\s+")
 _TOOL_RESULT_RE = re.compile(
     r"<tool_result>\s*(.*?)\s*</tool_result>", re.DOTALL | re.IGNORECASE
 )
+_MULTI_SEARCH_SPLIT_RE = re.compile(r"\n{2,}(?=## Search Results\s*\n)")
+_MULTI_FETCH_SPLIT_RE = re.compile(
+    r"\n{2,}(?=Source:\s+\S[^\n]*\nSource ID:\s+S\d+\b)"
+)
+
+_NON_SEARCH_LIST_TOOLS = frozenset(
+    {
+        "web_fetch",
+        "read_source",
+        "find_in_source",
+        "run_python_code",
+        "bash",
+        "bcg_recover",
+        "recover_result",
+        "download_file",
+        "read_file",
+        "read",
+        "grep_search",
+        "grep",
+        "glob_search",
+        "find",
+    }
+)
+VERBATIM_STRUCTURED_TOOLS = frozenset(
+    {"run_python_code", "bash", "bcg_recover", "recover_result"}
+)
+_VERBATIM_RULE_LIMIT = 3200
+
+
+def is_search_list_tool(tool_name: str) -> bool:
+    """True only for web/SERP search tools whose output is a ranked ``[n]`` hit list."""
+    low = (tool_name or "").strip().lower()
+    if not low or low in _NON_SEARCH_LIST_TOOLS:
+        return False
+    return low in {"web_search", "search", "google_search", "bing_search", "serper_search"} or "search" in low
+
+
+def format_verbatim_structured_body(text: str, limit: int = _VERBATIM_RULE_LIMIT) -> str:
+    """Preserve line breaks and tabular structure for code/recovery outputs within a bounded cap."""
+    lines = [ln.rstrip() for ln in (text or "").strip().splitlines()]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if not cleaned or len(cleaned) <= limit:
+        return cleaned
+    head_budget = int(limit * 0.72)
+    tail_budget = max(200, limit - head_budget - 9)
+    return cleaned[:head_budget].rstrip() + "\n...\n" + cleaned[-tail_budget:].lstrip()
 
 
 @dataclass(frozen=True)
@@ -35,6 +81,7 @@ class ToolResult:
     tool_call_id: str | None = None
     is_error: bool = False
     source_block: str | None = None
+    sub_index: int = 0
 
 
 def _field(block: str, name: str) -> str | None:
@@ -55,8 +102,9 @@ def _parse_body(
     tool_call_id: str | None = None,
     is_error: bool = False,
     source_block: str | None = None,
+    sub_index: int = 0,
 ) -> ToolResult:
-    starts = list(_RESULT_START_RE.finditer(body))
+    starts = list(_RESULT_START_RE.finditer(body)) if is_search_list_tool(tool_name) else []
     results: list[SearchResult] = []
     for position, start in enumerate(starts):
         end = starts[position + 1].start() if position + 1 < len(starts) else len(body)
@@ -85,7 +133,22 @@ def _parse_body(
         tool_call_id=tool_call_id,
         is_error=is_error,
         source_block=source_block,
+        sub_index=sub_index,
     )
+
+
+def _split_multi_payload_bodies(tool_name: str, body: str, is_error: bool) -> list[str]:
+    """Split concatenated multi-query ``web_search`` or multi-URL ``web_fetch`` payloads."""
+    if is_error or not body:
+        return [body]
+    low = tool_name.strip().lower()
+    if low == "web_search":
+        parts = [p.strip() for p in _MULTI_SEARCH_SPLIT_RE.split(body) if p.strip()]
+        return parts if len(parts) > 1 else [body]
+    if low == "web_fetch":
+        parts = [p.strip() for p in _MULTI_FETCH_SPLIT_RE.split(body) if p.strip()]
+        return parts if len(parts) > 1 else [body]
+    return [body]
 
 
 def extract_tool_results(content: str) -> list[ToolResult]:
@@ -102,21 +165,49 @@ def extract_tool_results(content: str) -> list[ToolResult]:
         raw_name = payload.get("name", payload.get("tool_name"))
         raw_id = payload.get("tool_call_id", payload.get("id"))
         raw_content = payload.get("content")
-        parsed.append(
-            _parse_body(
-                raw_name.strip()
-                if isinstance(raw_name, str) and raw_name.strip()
-                else "tool",
-                raw_content if isinstance(raw_content, str) else str(raw_content or ""),
-                tool_call_id=(
-                    raw_id.strip()
-                    if isinstance(raw_id, str) and raw_id.strip()
-                    else None
-                ),
-                is_error=bool(payload.get("is_error", False)),
-                source_block=match.group(0),
-            )
+        clean_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else "tool"
         )
+        clean_id = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else None
+        )
+        body_str = raw_content if isinstance(raw_content, str) else str(raw_content or "")
+        is_err = bool(payload.get("is_error", False))
+        sub_bodies = _split_multi_payload_bodies(clean_name, body_str, is_err)
+        if len(sub_bodies) == 1:
+            parsed.append(
+                _parse_body(
+                    clean_name,
+                    body_str,
+                    tool_call_id=clean_id,
+                    is_error=is_err,
+                    source_block=match.group(0),
+                    sub_index=0,
+                )
+            )
+        else:
+            for sub_idx, sub_body in enumerate(sub_bodies):
+                sub_payload = dict(payload)
+                sub_payload["content"] = sub_body
+                sub_wire = (
+                    "<tool_result>"
+                    + json.dumps(sub_payload, ensure_ascii=False)
+                    + "</tool_result>"
+                )
+                parsed.append(
+                    _parse_body(
+                        clean_name,
+                        sub_body,
+                        tool_call_id=clean_id,
+                        is_error=is_err,
+                        source_block=sub_wire,
+                        sub_index=sub_idx,
+                    )
+                )
     return parsed
 
 
@@ -194,18 +285,29 @@ def compact_tool_result(
     else:
         source = parse_source_body(parsed.body)
         limit = max_results * max_snippet_chars
+        is_verbatim_tool = parsed.tool_name.strip().lower() in VERBATIM_STRUCTURED_TOOLS
         if source.has_header:
             # Spend the bounded character budget on page text, not on the
             # cache-tool header; provenance is kept as a compact [Sx url] tag.
-            compact = " ".join(source.text.split())
             tag = " ".join(part for part in (source.source_id, source.url) if part)
             prefix = f"[{tag}] " if tag else ""
-            if len(compact) > limit:
-                compact = compact[: limit - 1].rstrip() + "…"
+            if is_verbatim_tool:
+                compact = format_verbatim_structured_body(
+                    source.text, limit=max(limit, _VERBATIM_RULE_LIMIT)
+                )
+            else:
+                compact = " ".join(source.text.split())
+                if len(compact) > limit:
+                    compact = compact[: limit - 1].rstrip() + "…"
             belief = (
                 f"The {parsed.tool_name} tool returned: "
                 f"{prefix}{compact or '(no readable text)'}"
             )
+        elif is_verbatim_tool:
+            compact = format_verbatim_structured_body(
+                parsed.body, limit=max(limit, _VERBATIM_RULE_LIMIT)
+            )
+            belief = f"The {parsed.tool_name} tool returned:\n{compact}" if "\n" in compact else f"The {parsed.tool_name} tool returned: {compact or '(empty result)'}"
         else:
             compact = " ".join(parsed.body.split())
             if len(compact) > limit:

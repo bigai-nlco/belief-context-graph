@@ -935,3 +935,74 @@ def test_directed_epistemic_signals_and_registrable_site_dedup() -> None:
     assert signals[3]["independent_sources"] == 1 and signals[4]["independent_sources"] == 1
     # Two-part public suffix (.gov.cn) keeps distinct ministries separate on target 5
     assert signals[5]["independent_sources"] == 2 and signals[6]["independent_sources"] == 1
+
+
+def test_half_empty_window_fetch_spike_does_not_trigger_false_pressure_and_marks_data_dense() -> None:
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        collect_organizer_candidates,
+        normalize_organizer_config,
+        should_organize_task_state,
+    )
+    from bcg.construct.unified.task_state import build_task_state
+
+    cfg = normalize_organizer_config({
+        "enabled": True,
+        "min_turns": 3,
+        "trigger_mode": "event",
+        "memory_control": True,
+        "context_limit_tokens": 57344,
+    })
+    snap = {
+        "nodes": [
+            {"id": 0, "role": "user", "belief": "Compile 2015-2023 rail table.", "source": {"turn_id": 0}},
+            {"id": 1, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch", "belief": "web_fetch", "source": {"turn_id": 1}},
+            {"id": 2, "role": "tool", "task_role": "evidence", "belief": "2023 total mileage was 11,224.54 km [S1].", "source_cache": {"source_id": "S1", "url": "https://camet.org.cn/2023"}, "source": {"turn_id": 2}},
+            {"id": 3, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search", "belief": "web_search", "source": {"turn_id": 3}},
+            {"id": 4, "role": "tool", "task_role": "evidence", "belief": "59 cities operated rail transit.", "source": {"turn_id": 4}},
+        ],
+        "relations": [],
+    }
+    trajectory = [
+        {"role": "user", "content": "Compile 2015-2023 rail table."},
+        {"role": "assistant", "content": "<tool_call>fetch</tool_call>"},
+        {"role": "tool", "content": "row " * 4000},  # ~4K tokens raw vs short 1-sentence belief -> DATA-DENSE!
+        {"role": "assistant", "content": "<tool_call>search</tool_call>"},
+        {"role": "tool", "content": "short result"},
+    ]
+    snap["task_state"] = build_task_state(snap)
+    cands = collect_organizer_candidates(snap, trajectory=trajectory)
+    assert cands["step_profiles"][0]["is_data_dense"] is True
+
+    # At only 35% window usage (20K / 57.3K), even if a transient spike pushed headroom_steps to 2.7,
+    # pressure_event MUST NOT fire prematurely on a 65%-empty window!
+    spike_ctx = {
+        "current_tokens": 20_000,
+        "input_limit_tokens": 57_344,
+        "remaining_tokens": 37_344,
+        "recent_step_tokens": 13_800,
+        "median_step_tokens": 2_400,
+        "headroom_steps": 2.7,
+        "typical_headroom_steps": 15.6,
+        "compacted_step_ids": [],
+    }
+    assert should_organize_task_state(
+        cfg,
+        assistant_turns=5,
+        last_organized_assistant_turn=3,
+        last_organized_node_id=1,
+        candidates=cands,
+        context_state=spike_ctx,
+    ) == (False, "no_bcg_event")
+
+    prompt = build_organizer_prompt(
+        "Compile 2015-2023 rail table.",
+        cands,
+        None,
+        assistant_turns=5,
+        memory_control=True,
+        context_limit_tokens=57344,
+        context_state=spike_ctx,
+    )
+    assert "typical median pace: ~2.4K tok/step -> ~15.6 typical steps" in prompt
+    assert "DATA-DENSE(raw>>graph)" in prompt

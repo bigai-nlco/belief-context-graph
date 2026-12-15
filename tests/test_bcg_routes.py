@@ -711,6 +711,20 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     assert "bounded graph summary contains" not in rule_block
     assert "..." in rule_block
 
+    # Verbatim calculation & recovery tools (run_python_code / bcg_recover) preserve multiline tables > 320 chars!
+    py_table = "\n".join(f"20{15+i} | city_{i} | {3600 + i * 845}.5 km | {12.4 + i * 0.8:.1f}%" for i in range(18))
+    py_nodes = {
+        42: {"id": 42, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "run_python_code",
+             "tool_call_id": "tc_py", "tool_arguments": {"code": "print_table()"}, "belief": 'run_python_code "print_table()"', "source": {"turn_id": 10}},
+        43: {"id": 43, "role": "tool", "task_role": "evidence", "extraction_method": "rule_tool_result",
+             "tool_name": "run_python_code", "tool_call_id": "tc_py",
+             "belief": "The run_python_code tool returned:\n" + py_table,
+             "source": {"turn_id": 11}},
+    }
+    py_block, _, _ = _render_immutable_step_delta(5, [42, 43], py_nodes, [], node_steps={42: 5, 43: 5})
+    assert "2015 | city_0 |" in py_block and "2032 | city_17 |" in py_block
+    assert py_block.count("\n") >= 17  # newlines & full >800-char table preserved intact!
+
     # Cache-safe cross-step duplicate pruning skips repeated findings from earlier frozen steps
     dup_nodes = {
         50: {"id": 50, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search",

@@ -64,6 +64,17 @@ def tool_source_metadata(
     # source_id and URL identify the same page that web_fetch previewed; a
     # numbered match in the body is not a new web_search result.
     if tool_name in {"read_source", "find_in_source"}:
+        sc = node.get("source_cache")
+        if isinstance(sc, dict):
+            sc_url = str(sc.get("url") or "").strip()
+            sc_sid = str(sc.get("source_id") or "").strip()
+            if sc_url and sc_sid:
+                category, host = classify_url(sc_url, config)
+                if host:
+                    return {"source_category": category,
+                            "source_coefficient": coefficients[category],
+                            "source_url": sc_url, "source_host": host,
+                            "source_id": sc_sid}
         parsed_results = extract_tool_results(raw_content)
         index = node.get("tool_result_index", 0)
         if parsed_results:
@@ -92,30 +103,49 @@ def tool_source_metadata(
         # A web_fetch result can state its own single fetched page. This is
         # stronger attribution than an arbitrary URL in the body of a page.
         source_urls: set[str] = set()
+        source_ids: set[str] = set()
         if node.get("tool_name") == "web_fetch":
-            parsed_results = extract_tool_results(raw_content)
-            index = node.get("tool_result_index", 0)
-            if parsed_results and isinstance(index, int) and 0 <= index < len(parsed_results):
-                bodies = [parsed_results[index].body]
-            elif parsed_results:
-                bodies = []  # never attribute a mixed batch to an arbitrary page
-            else:
-                bodies = [raw_content]
-            for record in evidence or []:
-                text = str(record.get("text") or "")
-                if not parsed_results:
-                    bodies.append(text)
-            for body in bodies:
-                source_urls.update(
-                    re.findall(r"(?m)^Source:\s*(https?://[^\s]+)", body)
-                )
+            sc = node.get("source_cache")
+            if isinstance(sc, dict):
+                sc_url = str(sc.get("url") or "").strip()
+                sc_sid = str(sc.get("source_id") or "").strip()
+                if sc_url:
+                    source_urls.add(sc_url)
+                if sc_sid:
+                    source_ids.add(sc_sid)
+            if not source_urls:
+                parsed_results = extract_tool_results(raw_content)
+                index = node.get("tool_result_index", 0)
+                if parsed_results and isinstance(index, int) and 0 <= index < len(parsed_results):
+                    bodies = [parsed_results[index].body]
+                elif parsed_results:
+                    bodies = []  # never attribute a mixed batch to an arbitrary page
+                else:
+                    bodies = [raw_content]
+                for record in evidence or []:
+                    text = str(record.get("text") or "")
+                    if not parsed_results:
+                        bodies.append(text)
+                for body in bodies:
+                    source_urls.update(
+                        re.findall(r"(?m)^Source:\s*(https?://[^\s]+)", body)
+                    )
+                    source_ids.update(
+                        re.findall(r"(?m)^Source ID:\s*(S[1-9]\d*)\b", body)
+                    )
         if len(source_urls) == 1:
             url = next(iter(source_urls))
             category, host = classify_url(url, config)
             if host:
-                return {"source_category": category,
-                        "source_coefficient": coefficients[category],
-                        "source_url": url, "source_host": host}
+                out: dict[str, Any] = {
+                    "source_category": category,
+                    "source_coefficient": coefficients[category],
+                    "source_url": url,
+                    "source_host": host,
+                }
+                if len(source_ids) == 1:
+                    out["source_id"] = next(iter(source_ids))
+                return out
         return {"source_category": "mixed_or_unattributed",
                 "source_coefficient": coefficients["mixed_or_unattributed"]}
     url = matches[0].get("url")

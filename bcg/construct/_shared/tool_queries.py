@@ -32,6 +32,21 @@ class ToolCall:
 QueryToolCall = ToolCall
 
 
+def tool_call_queries(arguments: dict[str, Any] | None) -> list[str]:
+    """Return all non-empty query strings from ``query`` / ``q`` (str or list[str])."""
+    if not isinstance(arguments, dict):
+        return []
+    raw_query = arguments.get("query")
+    if raw_query is None or (not isinstance(raw_query, (str, list))):
+        raw_query = arguments.get("q")
+    if isinstance(raw_query, str):
+        cleaned = raw_query.strip()
+        return [cleaned] if cleaned else []
+    if isinstance(raw_query, list):
+        return [s.strip() for s in raw_query if isinstance(s, str) and s.strip()]
+    return []
+
+
 def extract_tool_calls(content: str) -> list[ToolCall]:
     """Return valid tool calls in source order, preserving exact arguments."""
 
@@ -46,10 +61,8 @@ def extract_tool_calls(content: str) -> list[ToolCall]:
         arguments = payload.get("arguments")
         if not isinstance(arguments, dict):
             arguments = {}
-        raw_query = arguments.get("query")
-        if not isinstance(raw_query, str):
-            raw_query = arguments.get("q")
-        query = raw_query if isinstance(raw_query, str) and raw_query.strip() else None
+        queries = tool_call_queries(arguments)
+        query = "; ".join(queries) if queries else None
         name = payload.get("name")
         raw_id = payload.get("id", payload.get("tool_call_id"))
         calls.append(

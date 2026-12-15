@@ -829,11 +829,12 @@ class BCGMemory:
         overhead = self._token_calibration_offset if self._last_prompt_tokens > 0 else 2200
         current_tokens = retained_toks + archived_toks + ts_toks + overhead
 
-        # Estimate recent per-step growth from the last up to 3 completed raw interactions.
+        # Estimate both recent per-step growth (last 3 steps) and steady median pace
+        # across the full trajectory so a single multi-page fetch spike does not
+        # falsely report imminent overflow on a half-empty window.
+        step_msg_toks: list[int] = []
         step_tok_samples: list[int] = []
         if plan.all_step_turn_indices:
-            # Map each step's raw messages by walking assistant + tool spans.
-            step_msg_toks: list[int] = []
             cur_step_msgs: list[Message] = []
             for msg in messages:
                 role = msg.get("role")
@@ -851,18 +852,39 @@ class BCGMemory:
             if step_tok_samples
             else max(500, current_tokens // max(1, plan.total_steps))
         )
+        if step_msg_toks:
+            sorted_all = sorted(step_msg_toks)
+            median_step_tokens = max(500, int(sorted_all[len(sorted_all) // 2]))
+        else:
+            median_step_tokens = recent_step_tokens
+        effective_step_tokens = max(
+            500,
+            round(
+                0.55 * median_step_tokens
+                + 0.45 * min(recent_step_tokens, round(2.2 * median_step_tokens))
+            ),
+        )
 
         input_limit = int(self.settings.input_limit_tokens or 0)
         remaining_tokens = max(0, input_limit - current_tokens) if input_limit > 0 else 0
         headroom_steps = (
-            round(remaining_tokens / recent_step_tokens, 1) if input_limit > 0 else None
+            round(remaining_tokens / effective_step_tokens, 1) if input_limit > 0 else None
+        )
+        typical_headroom_steps = (
+            round(remaining_tokens / median_step_tokens, 1) if input_limit > 0 else None
         )
         return {
             "current_tokens": int(current_tokens),
             "input_limit_tokens": input_limit,
             "remaining_tokens": int(remaining_tokens),
             "recent_step_tokens": int(recent_step_tokens),
+            "median_step_tokens": int(median_step_tokens),
             **({"headroom_steps": headroom_steps} if headroom_steps is not None else {}),
+            **(
+                {"typical_headroom_steps": typical_headroom_steps}
+                if typical_headroom_steps is not None
+                else {}
+            ),
             "compacted_step_ids": compacted,
             "steps_since_last_compaction": max(0, plan.total_steps - self._last_compaction_step),
             "calibrated": self._last_prompt_tokens > 0,

@@ -407,7 +407,7 @@ def extract_compact_tool_result_nodes(
     sentences: list[str] | None = None,
     max_results: int = 10,
     max_snippet_chars: int = 240,
-    max_facts: int = 3,
+    max_facts: int = 5,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     classifier: DecisionClassifier | None = None,
@@ -445,6 +445,7 @@ def extract_compact_tool_result_nodes(
 {query or "(query unavailable)"}
 
 Rules:
+- Treat {max(1, int(max_facts))} as an upper ceiling (0 to {max(1, int(max_facts))}), NOT a target: emit [] if nothing is relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
 - Use only these results; preserve exact names, dates, quantities, and versions.
 - Every fact must name its specific subject or source title. Never emit a generic
   claim such as "a tower" or combine claims from different results.
@@ -537,7 +538,7 @@ def extract_compact_tool_result_nodes_batch(
     mode: str,
     max_results: int = 10,
     max_snippet_chars: int = 240,
-    max_facts: int = 3,
+    max_facts: int = 5,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     classifier: DecisionClassifier | None = None,
@@ -601,6 +602,7 @@ def extract_compact_tool_result_nodes_batch(
 Rules:
 - Treat every item independently. Never combine, compare, or transfer information
   between different item_index values.
+- Treat {fact_limit} as an upper ceiling (0 to {fact_limit}), NOT a target: emit [] if an item has nothing relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
 - Use only that item's results and query; preserve exact names, dates, quantities,
   and versions.
 - Every fact must name its specific subject or source title. Never emit a generic
@@ -615,6 +617,8 @@ Rules:
 Items:
 {json.dumps(candidates, ensure_ascii=False)}
 """
+    raw = ""
+    output_by_index: dict[int, dict[str, Any]] = {}
     try:
         raw = llm.call_model(
             client,
@@ -624,22 +628,60 @@ Items:
                 model, reasoning_effort, max_tokens or 4096, max(768, 256 * len(candidates))),
             reasoning_effort=reasoning_effort,
         )
+        parsed = llm.parse_json_response(raw)
+        raw_items = parsed.get("items") if isinstance(parsed, dict) else None
+        if isinstance(raw_items, list):
+            for raw_item in raw_items:
+                if not isinstance(raw_item, dict):
+                    continue
+                item_index = raw_item.get("item_index")
+                if type(item_index) is not int or item_index in output_by_index:
+                    continue
+                if 0 <= item_index < len(items):
+                    output_by_index[item_index] = raw_item
     except Exception:
-        return results
+        output_by_index = {}
 
-    parsed = llm.parse_json_response(raw)
-    raw_items = parsed.get("items") if isinstance(parsed, dict) else None
-    if not isinstance(raw_items, list):
+    if len(candidates) > 1 and len(output_by_index) < len(candidates):
+        for candidate in candidates:
+            idx_c = int(candidate["item_index"])
+            if idx_c in output_by_index:
+                continue
+            single_res = extract_compact_tool_result_nodes(
+                client,
+                model,
+                role="tool",
+                content=str(items[idx_c].get("content") or ""),
+                mode=mode,
+                query=items[idx_c].get("query"),
+                sentences=items[idx_c].get("sentences") if isinstance(items[idx_c].get("sentences"), list) else None,
+                max_results=max_results,
+                max_snippet_chars=max_snippet_chars,
+                max_facts=max_facts,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                classifier=None,
+            )
+            if single_res is not None and single_res.get("extraction_method") == "compact_llm_tool_result":
+                results[idx_c] = {
+                    **single_res,
+                    "batch_item_index": idx_c,
+                    "batch_size": len(items),
+                }
+
+    if not output_by_index:
+        if classifier:
+            _classify_tool_stances(
+                classifier,
+                [
+                    node
+                    for result in results
+                    if result
+                    for node in result["nodes"]
+                    if node.get("extraction_method") == "compact_llm_tool_result"
+                ],
+            )
         return results
-    output_by_index: dict[int, dict[str, Any]] = {}
-    for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
-            continue
-        item_index = raw_item.get("item_index")
-        if not isinstance(item_index, int) or item_index in output_by_index:
-            continue
-        if 0 <= item_index < len(items):
-            output_by_index[item_index] = raw_item
 
     for candidate in candidates:
         item_index = int(candidate["item_index"])
@@ -765,12 +807,13 @@ def extract_body_tool_result_nodes_batch(
     items: list[dict[str, Any]],
     mode: str,
     task: str | None = None,
-    max_facts: int = 5,
-    body_chars: int = 12000,
+    max_facts: int = 10,
+    body_chars: int = 20000,
     tools: tuple[str, ...] | list[str] | None = None,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     classifier: DecisionClassifier | None = None,
+    _allow_single_retry: bool = True,
 ) -> list[dict[str, Any] | None]:
     """Distill reading-tool outputs (page text, code output) into facts.
 
@@ -824,6 +867,16 @@ Extract at most {fact_limit} self-contained facts for EACH item below.
 Rules:
 - Treat every item independently. Never combine, compare, or transfer information
   between different item_index values.
+- Scale fact count naturally to actual information density (0 to {fact_limit}): if an item
+  has nothing relevant, return `[]`; if it is an ordinary narrative article with only 1-3
+  key takeaways, emit just 1-3 concise facts and NEVER split synonymous sentences or pad
+  with background filler to reach {fact_limit}.
+- Structured table & series aggregation: when an item contains a multi-row statistical
+  table, multi-year time series, or multi-entity/category/method comparison table relevant
+  to the task, pack each coherent table column/series or comparison dimension into 1-3
+  compact structured key-value/series facts (e.g., "China urban rail operating mileage
+  2015-2023: 2015=3,618 km; 2016=4,153 km; ...; 2023=11,224.54 km") so ALL exact numbers
+  and row entries survive intact instead of dropping rows.
 - Use only that item's text. Copy exact numbers with their units and qualifiers:
   means, percentages, ratios, counts, sample sizes, effect sizes, confidence
   intervals, p-values, years, dates, money amounts, names, and versions. Never
@@ -843,6 +896,8 @@ Rules:
 Items:
 {json.dumps(candidates, ensure_ascii=False)}
 """
+    raw = ""
+    output_by_index: dict[int, dict[str, Any]] = {}
     try:
         raw = llm.call_model(
             client,
@@ -852,26 +907,48 @@ Items:
                 model,
                 reasoning_effort,
                 max_tokens or 4096,
-                max(1024, 160 * fact_limit * len(candidates)),
+                max(1024, 180 * fact_limit * len(candidates)),
             ),
             reasoning_effort=reasoning_effort,
         )
+        parsed_json = llm.parse_json_response(raw)
+        raw_items = parsed_json.get("items") if isinstance(parsed_json, dict) else None
+        if isinstance(raw_items, list):
+            for raw_item in raw_items:
+                if not isinstance(raw_item, dict):
+                    continue
+                item_index = raw_item.get("item_index")
+                if type(item_index) is not int or item_index in output_by_index:
+                    continue
+                if item_index in sources:
+                    output_by_index[item_index] = raw_item
     except Exception:
-        return results
+        output_by_index = {}
 
-    parsed_json = llm.parse_json_response(raw)
-    raw_items = parsed_json.get("items") if isinstance(parsed_json, dict) else None
-    if not isinstance(raw_items, list):
+    if _allow_single_retry and len(candidates) > 1 and len(output_by_index) < len(candidates):
+        for candidate in candidates:
+            idx_c = int(candidate["item_index"])
+            if idx_c in output_by_index:
+                continue
+            retry_res = extract_body_tool_result_nodes_batch(
+                client,
+                model,
+                items=[items[idx_c]],
+                mode=mode,
+                task=task,
+                max_facts=max_facts,
+                body_chars=body_chars,
+                tools=tools,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+                classifier=classifier,
+                _allow_single_retry=False,
+            )
+            if retry_res and retry_res[0] is not None:
+                results[idx_c] = retry_res[0]
+
+    if not output_by_index:
         return results
-    output_by_index: dict[int, dict[str, Any]] = {}
-    for raw_item in raw_items:
-        if not isinstance(raw_item, dict):
-            continue
-        item_index = raw_item.get("item_index")
-        if type(item_index) is not int or item_index in output_by_index:
-            continue
-        if item_index in sources:
-            output_by_index[item_index] = raw_item
 
     classified: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     for item_index, (parsed, source) in sources.items():
@@ -950,7 +1027,7 @@ def extract_assistant_tool_result_nodes_batch(
     mode: str,
     max_results: int = 10,
     max_snippet_chars: int = 240,
-    max_facts: int = 3,
+    max_facts: int = 5,
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any] | None]]:

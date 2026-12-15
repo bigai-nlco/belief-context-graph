@@ -682,6 +682,7 @@ def resolve_semantic_targeted_steps(
             key=lambda s: (
                 not bool(p_by_step.get(s, {}).get("is_dead_end", False)),
                 bool(p_by_step.get(s, {}).get("has_unresolved_contradiction", False)),
+                bool(p_by_step.get(s, {}).get("is_data_dense", False)),
                 int(p_by_step.get(s, {}).get("last_reused_step", s)),
                 s,
             )

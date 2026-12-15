@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .._shared.roles import normalize_role
-from .._shared.tool_queries import extract_tool_calls
+from .._shared.tool_queries import extract_tool_calls, tool_call_queries
 from .._shared.tool_results import extract_tool_results
 from .._shared.writers import ArtifactWriter, EventRecorder
 from ..hybrid.named_entities import normalize_entity_config
@@ -161,13 +161,13 @@ class StreamOptions:
     tool_result_max_search_results: int = 10
     tool_result_max_snippet_chars: int = 240
     tool_result_semantic_extraction: bool = True
-    tool_result_max_facts: int = 3
-    tool_result_max_semantic_calls: int = 12
+    tool_result_max_facts: int = 5
+    tool_result_max_semantic_calls: int = 250
     # Separate opt-in quota for reading-tool bodies (web_fetch / read_source /
     # find_in_source by default). Zero keeps every body on the rule node.
     tool_result_max_body_calls: int = 0
-    tool_result_body_chars: int = 12000
-    tool_result_body_max_facts: int = 5
+    tool_result_body_chars: int = 20000
+    tool_result_body_max_facts: int = 10
     tool_result_body_tools: tuple[str, ...] = BODY_RESULT_TOOLS
     # Retained for configuration compatibility with the hybrid backend. Unified
     # extraction asks the graph model to emit stance and entities with each node.
@@ -943,6 +943,11 @@ class StreamingBeliefBuilder:
             for call in calls
             if call.tool_call_id is not None and call.query is not None
         }
+        queries_list_by_call_id = {
+            str(call.tool_call_id): tool_call_queries(call.arguments)
+            for call in calls
+            if call.tool_call_id is not None
+        }
 
         flat_items: list[dict[str, Any]] = []
         flat_sources: list[dict[str, Any]] = []
@@ -956,11 +961,13 @@ class StreamingBeliefBuilder:
             if parsed_results:
                 for result_index, parsed in enumerate(parsed_results):
                     flat_index = len(flat_items)
-                    query = (
-                        query_by_call_id.get(str(parsed.tool_call_id))
-                        if parsed.tool_call_id is not None
-                        else None
-                    )
+                    query: str | None = None
+                    if parsed.tool_call_id is not None:
+                        q_list = queries_list_by_call_id.get(str(parsed.tool_call_id)) or []
+                        if q_list and 0 <= parsed.sub_index < len(q_list):
+                            query = q_list[parsed.sub_index]
+                        else:
+                            query = query_by_call_id.get(str(parsed.tool_call_id))
                     if query is None and calls:
                         query = calls[min(flat_index, len(calls) - 1)].query
                     flat_items.append(
@@ -1226,13 +1233,21 @@ class StreamingBeliefBuilder:
             and isinstance(node.get("tool_call_id"), str)
             and isinstance(node.get("query"), str)
         }
+        queries_list_by_call_id = {
+            str(node["tool_call_id"]): tool_call_queries(node.get("tool_arguments"))
+            for node in active_nodes
+            if node.get("extraction_method") == "rule_tool_call"
+            and isinstance(node.get("tool_call_id"), str)
+        }
         items: list[dict[str, Any]] = []
         for result_index, parsed in enumerate(parsed_results):
-            query = (
-                query_by_call_id.get(parsed.tool_call_id)
-                if parsed.tool_call_id is not None
-                else None
-            )
+            query: str | None = None
+            if parsed.tool_call_id is not None:
+                q_list = queries_list_by_call_id.get(parsed.tool_call_id) or []
+                if q_list and 0 <= parsed.sub_index < len(q_list):
+                    query = q_list[parsed.sub_index]
+                else:
+                    query = query_by_call_id.get(parsed.tool_call_id)
             if query is None:
                 query = self._tool_result_query_text(
                     active_nodes,

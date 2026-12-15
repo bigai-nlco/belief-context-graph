@@ -198,6 +198,10 @@ _RULE_WRAPPER_PREFIX_RE = re.compile(
     re.I,
 )
 _RULE_RESULT_MAX_CHARS = 320
+_VERBATIM_RULE_RESULT_MAX_CHARS = 3200
+_VERBATIM_RULE_TOOLS = frozenset(
+    {"run_python_code", "bash", "bcg_recover", "recover_result"}
+)
 
 
 def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str | None:
@@ -247,10 +251,23 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
 
 
 def _clean_rule_result_body(node: dict[str, Any], raw_body: str) -> str:
-    """Strip noisy rule-fallback tool-wrapper boilerplate and cap un-distilled dumps."""
+    """Strip noisy rule-fallback tool-wrapper boilerplate and cap un-distilled dumps.
+
+    Verbatim computation & evidence-recovery tools (``run_python_code``, ``bash``,
+    ``bcg_recover``) retain their multiline tabular layout up to 3,200 chars.
+    """
     cleaned = _RULE_WRAPPER_PREFIX_RE.sub("", raw_body).strip() or raw_body
     if node.get("extraction_method") != "rule_tool_result":
         return cleaned
+    tool_low = str(node.get("tool_name") or "").strip().lower()
+    if tool_low in _VERBATIM_RULE_TOOLS:
+        lines = [ln.rstrip() for ln in cleaned.splitlines()]
+        verbatim = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        if len(verbatim) <= _VERBATIM_RULE_RESULT_MAX_CHARS:
+            return verbatim
+        head_b = int(_VERBATIM_RULE_RESULT_MAX_CHARS * 0.72)
+        tail_b = max(200, _VERBATIM_RULE_RESULT_MAX_CHARS - head_b - 9)
+        return verbatim[:head_b].rstrip() + "\n...\n" + verbatim[-tail_b:].lstrip()
     compact = " ".join(cleaned.split()).strip()
     if len(compact) <= _RULE_RESULT_MAX_CHARS:
         return compact
