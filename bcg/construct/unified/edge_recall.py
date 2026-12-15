@@ -117,6 +117,12 @@ class ModularEdgePolicy:
     reranker_max_length: int = 1024
     reranker_threshold: float = 0.50
     dense_fallback_threshold: float = 0.55
+    dynamic_candidate_caps: bool = True
+    preselect_max_cap: int = 96
+    tool_dynamic_max_candidates: int = 36
+    assistant_dynamic_max_candidates: int = 28
+    assistant_dynamic_max_prev_tool: int = 14
+    high_conf_guarantee_threshold: float = 0.70
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any] | None) -> "ModularEdgePolicy":
@@ -178,6 +184,33 @@ class ModularEdgePolicy:
                     else 0.55,
                 ),
             ),
+            dynamic_candidate_caps=bool(
+                cfg["dynamic_candidate_caps"]
+                if cfg.get("dynamic_candidate_caps") is not None
+                else True
+            ),
+            preselect_max_cap=max(8, int(cfg.get("preselect_max_cap") or 96)),
+            tool_dynamic_max_candidates=max(
+                8, int(cfg.get("tool_dynamic_max_candidates") or 36)
+            ),
+            assistant_dynamic_max_candidates=max(
+                8, int(cfg.get("assistant_dynamic_max_candidates") or 28)
+            ),
+            assistant_dynamic_max_prev_tool=max(
+                0,
+                int(cfg["assistant_dynamic_max_prev_tool"])
+                if cfg.get("assistant_dynamic_max_prev_tool") is not None
+                else 14,
+            ),
+            high_conf_guarantee_threshold=min(
+                1.0,
+                max(
+                    0.0,
+                    float(cfg["high_conf_guarantee_threshold"])
+                    if cfg.get("high_conf_guarantee_threshold") is not None
+                    else 0.70,
+                ),
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -203,6 +236,12 @@ class ModularEdgePolicy:
             "reranker_max_length": self.reranker_max_length,
             "reranker_threshold": self.reranker_threshold,
             "dense_fallback_threshold": self.dense_fallback_threshold,
+            "dynamic_candidate_caps": self.dynamic_candidate_caps,
+            "preselect_max_cap": self.preselect_max_cap,
+            "tool_dynamic_max_candidates": self.tool_dynamic_max_candidates,
+            "assistant_dynamic_max_candidates": self.assistant_dynamic_max_candidates,
+            "assistant_dynamic_max_prev_tool": self.assistant_dynamic_max_prev_tool,
+            "high_conf_guarantee_threshold": self.high_conf_guarantee_threshold,
         }
 
 
@@ -686,6 +725,33 @@ def _anchor_boost(
     return boost
 
 
+def _new_node_priority(
+    node: dict[str, Any],
+    ents: set[str],
+    nums: set[str],
+) -> float:
+    """Intrinsic epistemic priority of a new node when competing for recall slots."""
+    conf = min(
+        0.95,
+        max(
+            0.30,
+            float(
+                node.get("confidence")
+                or node.get("initial_confidence")
+                or 0.55
+            ),
+        ),
+    )
+    role_w = 1.08 if node.get("task_role") in {"conclusion", "decision"} else 1.0
+    quant_w = 1.0 + 0.04 * min(len(nums), 2) + 0.03 * min(len(ents), 2)
+    return (0.65 + 0.55 * conf) * role_w * quant_w
+
+
+def _host_bucket_key(node: dict[str, Any]) -> str:
+    h = node_source_host(node)
+    return registrable_site(h) or h
+
+
 # ---------------------------------------------------------------------------
 # Candidate Pool Builders
 # ---------------------------------------------------------------------------
@@ -724,6 +790,23 @@ def build_tool_candidate_pool(
     q_ents = [_entities(n) for n in new_facts]
     q_nums = [_numbers(t) for t in q_texts]
     q_hosts = [node_source_host(n) for n in new_facts]
+    q_prios = [
+        _new_node_priority(new_facts[i], q_ents[i], q_nums[i])
+        for i in range(len(new_facts))
+    ]
+    n_new = len(new_facts)
+    if policy.dynamic_candidate_caps:
+        eff_preselect = min(
+            max(policy.preselect_top_k, policy.preselect_max_cap),
+            max(policy.preselect_top_k, 6 * n_new),
+        )
+        eff_tool_max_cands = min(
+            max(policy.tool_max_candidates, policy.tool_dynamic_max_candidates),
+            max(policy.tool_max_candidates, 8 + 2 * n_new),
+        )
+    else:
+        eff_preselect = policy.preselect_top_k
+        eff_tool_max_cands = policy.tool_max_candidates
 
     # 1. Current-step substantive thinking bucket (filter out plan/progress/other)
     thinking_candidates = [
@@ -828,10 +911,12 @@ def build_tool_candidate_pool(
     already_selected = set(selected_thinking) | set(selected_recent)
 
     # 3. Cross-source historical anchor recall + GPU cross-encoder rerank
-    # Stage A: per-fact preselection (excluding same-host echoes), fair round-robin to Top-K
+    # Stage A: per-fact preselection (excluding same-site echoes), followed by
+    # priority-ordered top-1 sub-query coverage + global priority-weighted selection.
     per_fact_pre: list[list[tuple[float, int, float, bool]]] = []
     for qi, qn in enumerate(new_facts):
         qh = q_hosts[qi]
+        q_prio = q_prios[qi]
         scored_h: list[tuple[float, int, float, bool]] = []
         for hi, hn in enumerate(hist_facts):
             hid = int(hn["id"])
@@ -848,38 +933,64 @@ def build_tool_candidate_pool(
                 # Quick pre-filter so completely orthogonal nodes do not waste rerank slots
                 if cos_v < 0.25 and not lex_hit:
                     continue
-                pre_score = (cos_v + lex_v) * _anchor_boost(
+                pre_score = (cos_v + lex_v) * q_prio * _anchor_boost(
                     hn, priority_anchor_ids=priority_ids
                 )
             else:
                 if not lex_hit:
                     continue
-                pre_score = lex_v * _anchor_boost(hn, priority_anchor_ids=priority_ids)
+                pre_score = lex_v * q_prio * _anchor_boost(
+                    hn, priority_anchor_ids=priority_ids
+                )
             scored_h.append((pre_score, hid, cos_v, lex_hit))
         scored_h.sort(reverse=True)
         per_fact_pre.append(scored_h)
 
-    # Round-robin across new facts to assemble up to preselect_top_k (30) unique (qi, hid) pairs
+    # Precompute each historical candidate's strongest cross-site query match + multi-query hit count
+    best_for_hid: dict[int, tuple[float, int, float, bool]] = {}
+    hit_count_for_hid: Counter[int] = Counter()
+    for qi, lst in enumerate(per_fact_pre):
+        for pre_score, hid, cos_v, lex_hit in lst:
+            hit_count_for_hid[hid] += 1
+            prev = best_for_hid.get(hid)
+            if prev is None or pre_score > prev[0]:
+                best_for_hid[hid] = (pre_score, qi, cos_v, lex_hit)
+
     preselected: list[tuple[int, int, float, bool, float]] = []  # (qi, hid, cos, lex_hit, pre_score)
     seen_pre_hids: set[int] = set()
-    depth = 0
-    while len(preselected) < policy.preselect_top_k:
-        progressed = False
-        for qi, lst in enumerate(per_fact_pre):
-            while depth < len(lst) and lst[depth][1] in seen_pre_hids:
-                depth_item = lst[depth]
-                # Skip duplicates already claimed by another fact's higher rank
-                lst.pop(depth)
-            if depth < len(lst):
-                pre_score, hid, cos_v, lex_hit = lst[depth]
-                seen_pre_hids.add(hid)
-                preselected.append((qi, hid, cos_v, lex_hit, pre_score))
-                progressed = True
-                if len(preselected) >= policy.preselect_top_k:
-                    break
-        if not progressed:
+    # Pass 1: priority-ordered top-1 per active new fact with plausible match so distinct sub-queries
+    # reach the reranker, always pairing `hid` with its strongest cross-site query `best_qi`.
+    active_qis = sorted(
+        [qi for qi, lst in enumerate(per_fact_pre) if lst],
+        key=lambda qi: (-per_fact_pre[qi][0][0], qi),
+    )
+    for qi in active_qis:
+        if len(preselected) >= eff_preselect:
             break
-        depth += 1
+        for _pre_score, hid, cos_v, lex_hit in per_fact_pre[qi]:
+            if cos_mat is not None and cos_v < 0.38 and not lex_hit:
+                continue
+            if hid not in seen_pre_hids:
+                seen_pre_hids.add(hid)
+                b_score, b_qi, b_cos, b_lh = best_for_hid[hid]
+                hub_mult = 1.0 + 0.04 * min(hit_count_for_hid[hid] - 1, 3)
+                preselected.append((b_qi, hid, b_cos, b_lh, b_score * hub_mult))
+                break
+    # Pass 2: fill all remaining preselect slots by global joint priority score
+    if len(preselected) < eff_preselect:
+        global_pre: list[tuple[float, int, int, float, bool]] = []
+        for hid, (b_score, b_qi, b_cos, b_lh) in best_for_hid.items():
+            if hid not in seen_pre_hids:
+                hub_mult = 1.0 + 0.04 * min(hit_count_for_hid[hid] - 1, 3)
+                global_pre.append((b_score * hub_mult, b_qi, hid, b_cos, b_lh))
+        global_pre.sort(reverse=True)
+        for adj_score, b_qi, hid, b_cos, b_lh in global_pre:
+            if len(preselected) >= eff_preselect:
+                break
+            if hid in seen_pre_hids:
+                continue
+            seen_pre_hids.add(hid)
+            preselected.append((b_qi, hid, b_cos, b_lh, adj_score))
 
     # Stage B: cross-encoder rerank (or dense/lexical fallback gate)
     t_rer0 = time.perf_counter()
@@ -896,8 +1007,11 @@ def build_tool_candidate_pool(
             for (qi, hid, _cos, _lh, _ps), rscore in zip(preselected, rscores):
                 if rscore < policy.reranker_threshold:
                     continue
-                final_score = rscore * _anchor_boost(
-                    nodes_by_id[hid], priority_anchor_ids=priority_ids
+                hub_mult = 1.0 + 0.04 * min(hit_count_for_hid[hid] - 1, 3)
+                final_score = (
+                    rscore
+                    * hub_mult
+                    * _anchor_boost(nodes_by_id[hid], priority_anchor_ids=priority_ids)
                 )
                 reranked_by_fact[qi].append((final_score, hid, rscore))
         except Exception as exc:
@@ -914,62 +1028,90 @@ def build_tool_candidate_pool(
                     continue
             elif not lex_hit:
                 continue
-            reranked_by_fact[qi].append((pre_score, hid, cos_v))
+            base_match = pre_score / max(q_prios[qi], 1e-6)
+            reranked_by_fact[qi].append((base_match, hid, cos_v))
     rerank_ms = (time.perf_counter() - t_rer0) * 1000.0
 
     for qi in reranked_by_fact:
         reranked_by_fact[qi].sort(reverse=True)
 
-    # Stage C: per-fact round-robin selection with source diversity (max_per_host)
-    remaining_budget = max(0, policy.tool_max_candidates - len(already_selected))
+    # Stage C: high-confidence top-1 sub-query guarantee + global priority competition
+    extra_k_slots = max(0, eff_tool_max_cands - policy.tool_max_candidates)
+    remaining_budget = max(0, eff_tool_max_cands - len(already_selected))
     recalled_cap = min(
         remaining_budget,
         policy.tool_max_recalled
-        + (4 if not selected_thinking else 0),
+        + extra_k_slots
+        + (4 if (not selected_thinking and policy.tool_max_thinking > 0) else 0),
     )
     selected_recalled: list[int] = []
     host_counts: Counter[str] = Counter()
     for nid in already_selected:
-        h = node_source_host(nodes_by_id[nid])
+        h = _host_bucket_key(nodes_by_id[nid])
         if h:
             host_counts[h] += 1
 
-    # Round-robin order: prioritize facts with highest top rerank score first
+    selected_set = set(already_selected)
+    # Pass 1: reserve at most 1 top anchor per new fact ONLY when its match is genuinely
+    # strong (raw score >= high_conf_guarantee_threshold, or >= dense_fallback_threshold),
+    # ordered by joint priority (match_score * new_node_priority).
     fact_order = sorted(
         reranked_by_fact.keys(),
-        key=lambda qi: -reranked_by_fact[qi][0][0],
+        key=lambda qi: -(reranked_by_fact[qi][0][0] * q_prios[qi]),
     )
-    cursors = {qi: 0 for qi in fact_order}
-    selected_set = set(already_selected)
-    while len(selected_recalled) < recalled_cap:
-        progressed = False
-        for qi in fact_order:
-            lst = reranked_by_fact[qi]
-            idx = cursors[qi]
-            picked = False
-            while idx < len(lst):
-                _score, hid, _raw = lst[idx]
-                idx += 1
-                if hid in selected_set:
-                    continue
-                h = node_source_host(nodes_by_id[hid])
-                if h and host_counts[h] >= policy.max_per_host:
-                    continue
-                selected_recalled.append(hid)
-                selected_set.add(hid)
-                if h:
-                    host_counts[h] += 1
-                picked = True
-                progressed = True
+    guar_floor = (
+        policy.high_conf_guarantee_threshold
+        if used_reranker
+        else policy.dense_fallback_threshold
+    )
+    for qi in fact_order:
+        if len(selected_recalled) >= recalled_cap:
+            break
+        for final_sc, hid, raw_sc in reranked_by_fact[qi]:
+            if raw_sc < guar_floor:
                 break
-            cursors[qi] = idx
-            if picked and len(selected_recalled) >= recalled_cap:
-                break
-        if not progressed:
+            if hid in selected_set:
+                continue
+            h = _host_bucket_key(nodes_by_id[hid])
+            if h and host_counts[h] >= policy.max_per_host:
+                continue
+            selected_recalled.append(hid)
+            selected_set.add(hid)
+            if h:
+                host_counts[h] += 1
             break
 
+    # Pass 2: allocate all remaining recalled slots globally by joint priority score
+    # (final_score * new_node_priority) so high-confidence multi-anchor matches are never
+    # crowded out by marginal 0.51 hits from low-priority peripheral snippets.
+    if len(selected_recalled) < recalled_cap:
+        best_post_by_hid: dict[int, float] = {}
+        for qi, lst in reranked_by_fact.items():
+            qp = q_prios[qi]
+            for final_sc, hid, _raw_sc in lst:
+                if hid not in selected_set:
+                    joint_sc = final_sc * qp
+                    if joint_sc > best_post_by_hid.get(hid, -1.0):
+                        best_post_by_hid[hid] = joint_sc
+        global_post = sorted(
+            ((sc, hid) for hid, sc in best_post_by_hid.items()),
+            reverse=True,
+        )
+        for _joint_sc, hid in global_post:
+            if len(selected_recalled) >= recalled_cap:
+                break
+            if hid in selected_set:
+                continue
+            h = _host_bucket_key(nodes_by_id[hid])
+            if h and host_counts[h] >= policy.max_per_host:
+                continue
+            selected_recalled.append(hid)
+            selected_set.add(hid)
+            if h:
+                host_counts[h] += 1
+
     final_ids = (selected_thinking + selected_recent + selected_recalled)[
-        : policy.tool_max_candidates
+        :eff_tool_max_cands
     ]
     diagnostics = {
         "thinking_candidates": len(selected_thinking),
@@ -977,6 +1119,8 @@ def build_tool_candidate_pool(
         "recalled_candidates": len(selected_recalled),
         "total_candidates": len(final_ids),
         "preselected_count": len(preselected),
+        "effective_preselect_cap": eff_preselect,
+        "effective_max_candidates": eff_tool_max_cands,
         "used_reranker": used_reranker,
         "embed_ms": round(embed_ms, 2),
         "rerank_ms": round(rerank_ms, 2),
@@ -1041,6 +1185,10 @@ def build_assistant_candidate_pool(
     q_toks = [_tokens(t) for t in q_texts]
     q_ents = [_entities(n) for n in new_thinking]
     q_nums = [_numbers(t) for t in q_texts]
+    q_prios = [
+        _new_node_priority(new_thinking[i], q_ents[i], q_nums[i])
+        for i in range(len(new_thinking))
+    ]
 
     h_texts = [semantic_node_text(n) for n in hist_non_user]
     t_emb0 = time.perf_counter()
@@ -1078,11 +1226,32 @@ def build_assistant_candidate_pool(
                 q_toks[qi], q_ents[qi], q_nums[qi], h_toks[hi], h_ents[hi], h_nums[hi]
             )
             cos_v = float(cos_mat[qi, hi]) if cos_mat is not None else 0.0
-            best_s = max(best_s, cos_v + lex_v)
+            best_s = max(best_s, (cos_v + lex_v) * q_prios[qi])
         prev_scored.append((best_s + 0.1 * float(pn.get("confidence") or 0.5), pid))
     prev_scored.sort(reverse=True)
-    selected_prev = [pid for _s, pid in prev_scored[: policy.assistant_max_prev_tool]]
+    if policy.dynamic_candidate_caps and policy.assistant_max_prev_tool > 0:
+        eff_prev_cap = min(
+            max(policy.assistant_max_prev_tool, policy.assistant_dynamic_max_prev_tool),
+            max(policy.assistant_max_prev_tool, len(prev_scored)),
+        )
+        eff_asst_preselect = min(
+            max(policy.preselect_top_k, policy.preselect_max_cap),
+            max(policy.preselect_top_k, 6 * len(new_thinking)),
+        )
+    else:
+        eff_prev_cap = policy.assistant_max_prev_tool
+        eff_asst_preselect = policy.preselect_top_k
+    selected_prev = [pid for _s, pid in prev_scored[:eff_prev_cap]]
     selected_set = set(selected_prev)
+    if policy.dynamic_candidate_caps:
+        extra_prev = max(0, len(selected_prev) - policy.assistant_max_prev_tool)
+        extra_think = max(0, len(new_thinking) - 4)
+        eff_asst_max_cands = min(
+            max(policy.assistant_max_candidates, policy.assistant_dynamic_max_candidates),
+            policy.assistant_max_candidates + extra_prev + extra_think,
+        )
+    else:
+        eff_asst_max_cands = policy.assistant_max_candidates
 
     # 2. Historical anchors & tasks across all earlier steps (preselect Top-K -> rerank -> gate)
     preselected: list[tuple[int, int, float, bool, float]] = []
@@ -1100,7 +1269,11 @@ def build_assistant_candidate_pool(
             lex_v, lex_hit = _lexical_overlap_score(
                 q_toks[qi], q_ents[qi], q_nums[qi], h_toks[hi], h_ents[hi], h_nums[hi]
             )
-            sc = (cos_v + lex_v) * _anchor_boost(hn, priority_anchor_ids=priority_ids)
+            sc = (
+                (cos_v + lex_v)
+                * q_prios[qi]
+                * _anchor_boost(hn, priority_anchor_ids=priority_ids)
+            )
             if sc > best_pre:
                 best_pre = sc
                 best_qi = qi
@@ -1114,7 +1287,7 @@ def build_assistant_candidate_pool(
         best_per_hist.append((best_pre, best_qi, hid, best_cos, best_lh))
 
     best_per_hist.sort(reverse=True)
-    for pre_sc, qi, hid, cos_v, lh in best_per_hist[: policy.preselect_top_k]:
+    for pre_sc, qi, hid, cos_v, lh in best_per_hist[:eff_asst_preselect]:
         preselected.append((qi, hid, cos_v, lh, pre_sc))
 
     t_rer0 = time.perf_counter()
@@ -1128,7 +1301,7 @@ def build_assistant_candidate_pool(
             ]
             rscores = reranker.score_pairs(pairs)
             used_reranker = True
-            for (_qi, hid, _cos, _lh, _ps), rscore in zip(preselected, rscores):
+            for (qi, hid, _cos, _lh, _ps), rscore in zip(preselected, rscores):
                 # Allow slightly lower threshold (0.40) for explicit priority anchors/open tasks
                 eff_thresh = (
                     max(0.35, policy.reranker_threshold - 0.10)
@@ -1139,7 +1312,9 @@ def build_assistant_candidate_pool(
                     continue
                 reranked.append(
                     (
-                        rscore * _anchor_boost(nodes_by_id[hid], priority_anchor_ids=priority_ids),
+                        rscore
+                        * q_prios[qi]
+                        * _anchor_boost(nodes_by_id[hid], priority_anchor_ids=priority_ids),
                         hid,
                     )
                 )
@@ -1165,11 +1340,11 @@ def build_assistant_candidate_pool(
     rerank_ms = (time.perf_counter() - t_rer0) * 1000.0
 
     reranked.sort(reverse=True)
-    rem = max(0, policy.assistant_max_candidates - len(selected_prev))
+    rem = max(0, eff_asst_max_cands - len(selected_prev))
     selected_recalled: list[int] = []
     host_counts: Counter[str] = Counter()
     for nid in selected_prev:
-        h = node_source_host(nodes_by_id[nid])
+        h = _host_bucket_key(nodes_by_id[nid])
         if h:
             host_counts[h] += 1
     for _sc, hid in reranked:
@@ -1177,7 +1352,7 @@ def build_assistant_candidate_pool(
             break
         if hid in selected_set:
             continue
-        h = node_source_host(nodes_by_id[hid])
+        h = _host_bucket_key(nodes_by_id[hid])
         if h and host_counts[h] >= policy.max_per_host:
             continue
         selected_recalled.append(hid)
@@ -1185,13 +1360,15 @@ def build_assistant_candidate_pool(
         if h:
             host_counts[h] += 1
 
-    final_ids = (selected_prev + selected_recalled)[: policy.assistant_max_candidates]
+    final_ids = (selected_prev + selected_recalled)[:eff_asst_max_cands]
     return final_ids, {
         "prev_tool_candidates": len(selected_prev),
         "recalled_candidates": len(selected_recalled),
         "root_fallback": False,
         "total_candidates": len(final_ids),
         "preselected_count": len(preselected),
+        "effective_preselect_cap": eff_asst_preselect,
+        "effective_max_candidates": eff_asst_max_cands,
         "used_reranker": used_reranker,
         "embed_ms": round(embed_ms, 2),
         "rerank_ms": round(rerank_ms, 2),

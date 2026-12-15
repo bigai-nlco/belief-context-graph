@@ -538,3 +538,200 @@ def test_tool_recent_bucket_excludes_same_cached_page_and_prioritizes_independen
     )
     assert 10 not in selected  # exact same cached page S6 excluded from recent bucket!
     assert 11 in selected and 12 in selected
+
+
+def test_tool_candidate_pool_dynamic_caps_scale_with_parallel_new_facts():
+    """Large parallel tool turns (K=15 new facts) scale preselect & candidate caps smoothly."""
+    hist = [
+        _make_node(
+            i + 1,
+            turn_id=2,
+            belief=f"Land transfer revenue budget tax housing cities stat {i}",
+            host=f"hist{i}.org",
+            confidence=0.80,
+            entities=["land revenue"],
+        )
+        for i in range(40)
+    ]
+    new_facts = [
+        _make_node(
+            200 + j,
+            turn_id=12,
+            belief=f"Land revenue budget tax cities finding {j} reached {10 + j}%",
+            host=f"new{j}.edu",
+            confidence=0.78,
+            entities=["land revenue"],
+        )
+        for j in range(15)
+    ]
+    reranker = _StubReranker(lambda _q, _d: 0.88)
+
+    dyn_policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        preselect_top_k=30,
+        tool_max_candidates=20,
+        tool_max_thinking=4,
+        tool_max_recent=4,
+        tool_max_recalled=12,
+        dynamic_candidate_caps=True,
+        preselect_max_cap=96,
+        tool_dynamic_max_candidates=36,
+    )
+    sel_dyn, diag_dyn = build_tool_candidate_pool(
+        new_facts=new_facts,
+        active_nodes=hist + new_facts,
+        current_turn_idx=12,
+        step_thinking_ids=set(),
+        policy=dyn_policy,
+        embedder=_StubEmbedder(),
+        reranker=reranker,
+    )
+    assert diag_dyn["effective_preselect_cap"] == 90  # min(96, max(30, 6 * 15))
+    assert diag_dyn["effective_max_candidates"] == 36  # min(36, max(20, 8 + 2 * 15))
+    assert len(sel_dyn) == 32  # 12 + (36 - 20) + 4 (no thinking) = 32 recalled anchors!
+
+    static_policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        preselect_top_k=30,
+        tool_max_candidates=20,
+        tool_max_thinking=4,
+        tool_max_recent=4,
+        tool_max_recalled=12,
+        dynamic_candidate_caps=False,
+    )
+    sel_static, diag_static = build_tool_candidate_pool(
+        new_facts=new_facts,
+        active_nodes=hist + new_facts,
+        current_turn_idx=12,
+        step_thinking_ids=set(),
+        policy=static_policy,
+        embedder=_StubEmbedder(),
+        reranker=reranker,
+    )
+    assert diag_static["effective_preselect_cap"] == 30
+    assert diag_static["effective_max_candidates"] == 20
+    assert len(sel_static) == 16  # legacy static cap (12 + 4 = 16)
+
+
+def test_global_priority_competition_beats_marginal_noise_and_pairs_best_query():
+    """High-priority core facts beat marginal (<0.70) noise hits while strong sub-queries keep guarantee."""
+    policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        tool_max_candidates=8,
+        tool_max_thinking=0,
+        tool_max_recent=0,
+        tool_max_recalled=4,
+        max_per_host=2,
+        reranker_threshold=0.50,
+        high_conf_guarantee_threshold=0.70,
+        dynamic_candidate_caps=False,
+    )
+    # 3 strong historical land anchors + 1 strong hukou anchor + 3 marginal debt anchors
+    h_land = [
+        _make_node(10 + i, turn_id=2, belief=f"Land revenue 42% budget anchor {i}", host=f"land{i}.gov", confidence=0.85, entities=["land revenue"])
+        for i in range(3)
+    ]
+    h_hukou = _make_node(20, turn_id=2, belief="Migrant hukou housing reform 2010", host="hukou.edu", confidence=0.82, entities=["hukou"])
+    h_noise = [
+        _make_node(30 + i, turn_id=2, belief=f"Peripheral debt note {i}", host=f"noise{i}.com", confidence=0.45, entities=["debt"])
+        for i in range(3)
+    ]
+    # Notice noise snippets come BEFORE core_land in extraction order!
+    q_noise = [
+        _make_node(100 + i, turn_id=10, belief=f"Vague debt mention {i}", host=f"qnoise{i}.com", confidence=0.38, entities=["debt"])
+        for i in range(3)
+    ]
+    # Also give q_noise[0] weak lexical overlap on "land revenue" so it tries to touch h_land[0] first!
+    q_noise[0]["entities"] = ["debt", "land revenue"]
+    q_core_land = _make_node(
+        110,
+        turn_id=10,
+        belief="Land revenue reached 42.5% of local budget across 70 cities",
+        task_role="conclusion",
+        host="coreland.gov",
+        confidence=0.88,
+        entities=["land revenue", "local budget"],
+    )
+    q_sub_hukou = _make_node(
+        111,
+        turn_id=10,
+        belief="Migrant hukou housing reform expanded in 2010",
+        host="subhukou.edu",
+        confidence=0.78,
+        entities=["hukou"],
+    )
+
+    def _score(q: str, d: str) -> float:
+        ql, dl = q.lower(), d.lower()
+        if "42.5%" in ql and "land revenue" in dl:
+            return 0.95
+        if "hukou" in ql and "hukou" in dl:
+            return 0.82  # >= 0.70 -> guaranteed 1 slot
+        if "vague debt" in ql and "peripheral debt" in dl:
+            return 0.53  # passes 0.50 threshold, but < 0.70 guarantee floor!
+        return 0.05
+
+    reranker = _StubReranker(_score)
+    new_facts = q_noise + [q_core_land, q_sub_hukou]
+    selected, _ = build_tool_candidate_pool(
+        new_facts=new_facts,
+        active_nodes=h_land + [h_hukou] + h_noise + new_facts,
+        current_turn_idx=10,
+        step_thinking_ids=set(),
+        policy=policy,
+        embedder=_StubEmbedder(),
+        reranker=reranker,
+    )
+    # Budget is 4 recalled anchors:
+    # - h_hukou (20) MUST get its 1 guaranteed sub-query slot (0.82 >= 0.70)
+    # - All 3 strong h_land anchors (10, 11, 12) MUST win the remaining 3 slots over the 0.53 marginal debt hits!
+    assert set(selected) == {10, 11, 12, 20}
+
+
+def test_assistant_dynamic_prev_tool_cap_and_subdomain_host_diversity():
+    """Assistant turn expands prev_tool cap up to 14 and folds subdomains under max_per_host."""
+    policy = ModularEdgePolicy(
+        strategy="modular_rerank",
+        assistant_max_candidates=18,
+        assistant_max_prev_tool=9,
+        assistant_dynamic_max_candidates=28,
+        assistant_dynamic_max_prev_tool=14,
+        max_per_host=2,
+        reranker_threshold=0.50,
+        dynamic_candidate_caps=True,
+    )
+    # 3 historical anchors from different subdomains of materialsproject.org -> at most 2 may enter recalled
+    sub_hosts = ["docs.materialsproject.org", "api.materialsproject.org", "next-gen.materialsproject.org"]
+    hist_mp = [
+        _make_node(10 + i, turn_id=2, belief=f"Land revenue panel {i}", host=sub_hosts[i], confidence=0.80, entities=["land revenue"])
+        for i in range(3)
+    ]
+    # 13 atomic tool facts in previous tool turn (turn 9)
+    prev_tool = [
+        _make_node(50 + i, turn_id=9, belief=f"Budget tax debt cities finding {i}", host=f"prev{i}.org", confidence=0.76, entities=["budget"])
+        for i in range(13)
+    ]
+    thinking = [
+        _make_node(
+            99,
+            role="assistant",
+            turn_id=10,
+            belief="Synthesizing land revenue panel with budget tax debt cities findings",
+            task_role="conclusion",
+            extraction_method=None,
+            source_component="thinking",
+        )
+    ]
+    reranker = _StubReranker(lambda _q, _d: 0.90)
+    selected, diag = build_assistant_candidate_pool(
+        new_thinking=thinking,
+        active_nodes=hist_mp + prev_tool + thinking,
+        current_turn_idx=10,
+        previous_tool_turn_idx=9,
+        policy=policy,
+        embedder=_StubEmbedder(),
+        reranker=reranker,
+    )
+    assert diag["prev_tool_candidates"] == 13  # expanded from static 9 to all 13 (<= 14)!
+    mp_selected = [nid for nid in (10, 11, 12) if nid in selected]
+    assert len(mp_selected) == 2  # subdomains collapsed to registrable_site materialsproject.org (max_per_host=2)!

@@ -130,6 +130,12 @@ class EdgeGenerationSettings(_ForbidExtra):
     reranker_max_length: int | None = Field(default=None, ge=128)
     reranker_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     dense_fallback_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    dynamic_candidate_caps: bool | None = None
+    preselect_max_cap: int | None = Field(default=None, ge=8)
+    tool_dynamic_max_candidates: int | None = Field(default=None, ge=8)
+    assistant_dynamic_max_candidates: int | None = Field(default=None, ge=8)
+    assistant_dynamic_max_prev_tool: int | None = Field(default=None, ge=0)
+    high_conf_guarantee_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class RuntimeSettings(_ForbidExtra):
