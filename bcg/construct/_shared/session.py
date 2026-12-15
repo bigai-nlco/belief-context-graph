@@ -10,9 +10,11 @@ backends; this module imports only shared primitives.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -318,12 +320,27 @@ class StreamingTrajectorySession:
         )
 
     def _emit_snapshot(self, *, stage: str) -> dict[str, Any]:
-        """Snapshot, append to belief_graph.jsonl, refresh belief_graph_latest.json."""
+        """Snapshot, append to belief_graph.jsonl (or replace in slim mode), refresh belief_graph_latest.json."""
         snap = self._snapshot(stage=stage)
-        with open(self._graph_jsonl_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(snap, ensure_ascii=False) + "\n")
-        with open(self._graph_latest_path, "w", encoding="utf-8") as f:
-            json.dump(snap, f, ensure_ascii=False, indent=2)
+        slim = os.environ.get("BCG_SLIM_SNAPSHOTS", "").strip().lower() in {"1", "true", "yes", "on"}
+        if slim:
+            tmp_jsonl = self._graph_jsonl_path.parent / f".graph-{uuid.uuid4().hex}.jsonl.tmp"
+            try:
+                with open(tmp_jsonl, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(snap, ensure_ascii=False) + "\n")
+                os.replace(tmp_jsonl, self._graph_jsonl_path)
+            finally:
+                tmp_jsonl.unlink(missing_ok=True)
+        else:
+            with open(self._graph_jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(snap, ensure_ascii=False) + "\n")
+        tmp_latest = self._graph_latest_path.parent / f".latest-{uuid.uuid4().hex}.json.tmp"
+        try:
+            with open(tmp_latest, "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_latest, self._graph_latest_path)
+        finally:
+            tmp_latest.unlink(missing_ok=True)
         return snap
 
     def select_context(

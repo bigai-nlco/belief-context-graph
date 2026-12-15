@@ -805,9 +805,20 @@ class BCGMemory:
             "snapshot": {key: self.snapshot[key] for key in keys if key in self.snapshot},
         }
         path = self.directory / "graph_snapshots.jsonl"
-        with path.open("a", encoding="utf-8") as handle:
-            os.chmod(path, 0o600)
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+        slim = os.environ.get("BCG_SLIM_SNAPSHOTS", "").strip().lower() in {"1", "true", "yes", "on"}
+        if slim:
+            tmp_snap = self.directory / f".snap-{uuid.uuid4().hex}.tmp"
+            try:
+                with tmp_snap.open("x", encoding="utf-8") as handle:
+                    os.chmod(tmp_snap, 0o600)
+                    handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+                os.replace(tmp_snap, path)
+            finally:
+                tmp_snap.unlink(missing_ok=True)
+        else:
+            with path.open("a", encoding="utf-8") as handle:
+                os.chmod(path, 0o600)
+                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
 
     async def _persist(self) -> None:
         try:

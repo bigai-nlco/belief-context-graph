@@ -946,3 +946,19 @@ async def test_truncation_continuation_freezes_compaction_preserves_prefix_and_s
         for c in asst_turns
     )
     assert any(m.get("content") == "Now provide a cost comparison table." for m in proj_followup)
+
+
+@pytest.mark.asyncio
+async def test_slim_snapshots_mode_retains_only_latest_line(tmp_path, monkeypatch) -> None:
+    import json
+
+    monkeypatch.setenv("BCG_SLIM_SNAPSHOTS", "1")
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=49152)
+    await mem.prepare(history(2))
+    await mem.prepare(history(4))
+    await mem.prepare(history(6))
+    snap_path = tmp_path / "graph_snapshots.jsonl"
+    lines = [ln for ln in snap_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    latest = json.loads(lines[0])
+    assert latest["call"] == 3
