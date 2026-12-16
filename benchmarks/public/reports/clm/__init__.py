@@ -143,12 +143,24 @@ async def run_clm(policy, profile: dict, config: dict, trial: Path) -> dict:
                 loop.remove_signal_handler(signal.SIGTERM)
                 signal.signal(signal.SIGTERM, old)
         summary = json.loads((out / "summary.json").read_text()) if (out / "summary.json").is_file() else {}
-        report = policy.workspace / "report.md"
-        valid = report.resolve().is_relative_to(policy.workspace.resolve()) and report.is_file()
-        text = report.read_text() if valid and report.stat().st_size <= 8 * 1024 * 1024 else ""
+        candidates = (
+            (policy.workspace / "answer.txt", policy.workspace / "report.md")
+            if getattr(policy.task, "benchmark", "") == "deepsearchqa"
+            else (policy.workspace / "report.md",)
+        )
+        text = ""
+        chosen_name = "report.md"
+        for cand in candidates:
+            valid = cand.resolve().is_relative_to(policy.workspace.resolve()) and cand.is_file()
+            if valid and cand.stat().st_size <= 8 * 1024 * 1024:
+                body = cand.read_text(encoding="utf-8", errors="replace")
+                if body.strip():
+                    text = body
+                    chosen_name = cand.name
+                    break
         if text:
             # A safe, immutable copy for the viewer; never serve the sandbox tree.
-            (out / "report.md").write_text(text)
+            (out / chosen_name).write_text(text, encoding="utf-8")
         completed = code == 0 and summary.get("submitted") and bool(text.strip())
         return {"final_answer": text, "stopped_by": "completed" if completed else "aborted",
                 "llm_error_reason": None if completed else summary.get("status", "clm_worker_error"),

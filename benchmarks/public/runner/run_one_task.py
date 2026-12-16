@@ -43,61 +43,73 @@ async def _score_answer(
     q_id: str,
     benchmark: str,
     trial_dir: Path | None = None,
-) -> tuple[int | None, str, str | None, float | None]:
+) -> tuple[int | None, str, str | None, float | None, dict | None]:
     """Score an answer or mark it pending for an external batch scorer."""
     from benchmarks.public.core.registry import get_config
 
     if get_config(benchmark).scoring_mode == "external":
-        return None, "external_pending", None, None
+        return None, "external_pending", None, None, None
 
     if not predicted or not predicted.strip():
         logger.info("[%s] SCORE: empty prediction → WRONG", q_id)
-        return 0, "empty", None, None
+        return 0, "empty", None, None, None
 
     if benchmark == "gdpval":
         from benchmarks.public.judges.gdpval import score_gdpval_outputs
 
         if trial_dir is None:
-            return 0, "gdpval_artifact", "trial directory unavailable", 0.0
+            return 0, "gdpval_artifact", "trial directory unavailable", 0.0, None
         outputs_dir = trial_dir / "sandbox" / "outputs"
         reward, rubric_score = score_gdpval_outputs(outputs_dir, ground_truth)
-        return reward, "gdpval_artifact", None, rubric_score
+        return reward, "gdpval_artifact", None, rubric_score, None
 
     if not has_judge(benchmark):
         msg = f"no judge registered for benchmark {benchmark!r}"
         logger.error("[%s] SCORE: %s → WRONG", q_id, msg)
-        return 0, "no_judge", msg, None
+        return 0, "no_judge", msg, None, None
 
     logger.info(
-        "[%s] SCORE: calling %s judge | pred=%r gt=%r",
-        q_id, benchmark, predicted[:50], ground_truth[:50],
+        "[%s] SCORE: calling %s judge (answer_type=%r) | pred=%r gt=%r",
+        q_id, benchmark, answer_type, predicted[:50], ground_truth[:50],
     )
+    extra_metrics: dict | None = None
     try:
-        verdict, rubric_score = await score_answer(
-            benchmark, question, ground_truth, predicted,
-        )
+        if benchmark == "deepsearchqa":
+            from benchmarks.public.judges.deepsearchqa import score_deepsearchqa_full
+
+            verdict, extra_metrics = await score_deepsearchqa_full(
+                question,
+                ground_truth,
+                predicted,
+                prompt_type=answer_type or "Single Answer",
+            )
+            rubric_score = extra_metrics["f1"] if extra_metrics else None
+        else:
+            verdict, rubric_score = await score_answer(
+                benchmark, question, ground_truth, predicted, answer_type=answer_type,
+            )
     except Exception as exc:
         detail = f"{type(exc).__name__}: {exc}"
         logger.error(
             "[%s] SCORE: judge raised — WRONG (%s). NEEDS MANUAL REVIEW.",
             q_id, detail,
         )
-        return 0, "scoring_failed", detail, None
+        return 0, "scoring_failed", detail, None, None
 
     score_tag = f" rubric_score={rubric_score:.2f}" if rubric_score is not None else ""
     judge_method = "officeqa_reward" if benchmark in {"officeqa", "officeqa_full"} else "llm"
     if verdict == "CORRECT":
         logger.info("[%s] SCORE: %s=CORRECT%s", q_id, judge_method, score_tag)
-        return 1, judge_method, None, rubric_score
+        return 1, judge_method, None, rubric_score, extra_metrics
     if verdict == "INCORRECT":
         logger.info("[%s] SCORE: %s=WRONG%s", q_id, judge_method, score_tag)
-        return 0, judge_method, None, rubric_score
+        return 0, judge_method, None, rubric_score, extra_metrics
 
     logger.error(
         "[%s] SCORE: judge NOT_ATTEMPTED after retries → WRONG. "
         "NEEDS MANUAL REVIEW.", q_id,
     )
-    return 0, "scoring_failed", "judge NOT_ATTEMPTED after retries", rubric_score
+    return 0, "scoring_failed", "judge NOT_ATTEMPTED after retries", rubric_score, extra_metrics
 
 
 # ── Single question runner ────────────────────────────────────────────
@@ -169,7 +181,7 @@ async def run_one_question(
     # Score: rule-based first, LLM judge if rule says wrong
     ground_truth = question["ground_truth"]
     answer_type = question["answer_type"]
-    reward, judge_method, scoring_error, rubric_score = await _score_answer(
+    reward, judge_method, scoring_error, rubric_score, extra_metrics = await _score_answer(
         predicted, ground_truth, question["question"], answer_type, q_id,
         benchmark, trial_dir,
     )
@@ -183,6 +195,7 @@ async def run_one_question(
         "is_correct": None if reward is None else reward == 1,
         "reward": reward,
         "rubric_score": rubric_score,  # None = binary judge; float = rubric value
+        **({"dsqa_metrics": extra_metrics} if extra_metrics is not None else {}),
         "judge_method": judge_method,
         "scoring_error": scoring_error,  # None = OK, string = needs manual review
         "duration_seconds": round(duration, 2),

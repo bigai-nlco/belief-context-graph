@@ -13,6 +13,7 @@ from benchmarks.public.judges.browsecomp import (
 from benchmarks.public.judges.deepsearchqa import (
     JUDGE_PROMPT_DEEPSEARCHQA,
     score_deepsearchqa,
+    score_deepsearchqa_full,
     verify_deepsearchqa,
 )
 from benchmarks.public.judges.frontier_science import (
@@ -74,7 +75,7 @@ def has_judge(benchmark: str) -> bool:
 
 
 async def verify_answer(
-    benchmark: str, question: str, target: str, predicted: str,
+    benchmark: str, question: str, target: str, predicted: str, *, answer_type: str = "",
 ) -> Verdict:
     """Dispatch to the registered judge. Raises ``KeyError`` if unregistered."""
     fn = JUDGE_REGISTRY.get(benchmark)
@@ -83,6 +84,8 @@ async def verify_answer(
             f"No LLM judge registered for benchmark {benchmark!r}. "
             f"Registered: {sorted(JUDGE_REGISTRY)}"
         )
+    if benchmark == "deepsearchqa" and answer_type:
+        return await verify_deepsearchqa(question, target, predicted, prompt_type=answer_type)
     return await fn(question, target, predicted)
 
 
@@ -102,12 +105,14 @@ SCORE_REGISTRY: dict[str, ScoreFn] = {
 
 
 async def score_answer(
-    benchmark: str, question: str, target: str, predicted: str,
+    benchmark: str, question: str, target: str, predicted: str, *, answer_type: str = "",
 ) -> tuple[Verdict, float | None]:
     """Verdict plus optional raw rubric score (``None`` for binary judges)."""
+    if benchmark == "deepsearchqa" and answer_type:
+        return await score_deepsearchqa(question, target, predicted, prompt_type=answer_type)
     if (fn := SCORE_REGISTRY.get(benchmark)) is not None:
         return await fn(question, target, predicted)
-    return await verify_answer(benchmark, question, target, predicted), None
+    return await verify_answer(benchmark, question, target, predicted, answer_type=answer_type), None
 
 
 __all__ = [
@@ -127,6 +132,7 @@ __all__ = [
     "score_answer",
     "score_apex",
     "score_deepsearchqa",
+    "score_deepsearchqa_full",
     "score_frontier_science",
     "score_officeqa",
     "score_onemillion",
