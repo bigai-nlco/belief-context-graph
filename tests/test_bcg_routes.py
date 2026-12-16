@@ -1156,3 +1156,61 @@ def test_task_state_step_directory_tags_cached_sources_and_omits_raw_step_id_spa
     )
     assert "bcg_recover" not in rendered_raw_only
     assert "Step 1 (raw); Step 2 (raw, S5); Step 3 (raw, S7)" in rendered_raw_only
+
+
+@pytest.mark.asyncio
+async def test_semantic_targeted_window_folds_raw_steps_before_dropping_belief_graph_and_recovers_floor(tmp_path) -> None:
+    from workflows.stateful_react_agent.bcg.window import WindowLimits
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=50000)
+    orig_push = mem.backend.push
+
+    async def push_initial_compact_1_2(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await orig_push(problem_id, turns)
+        tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
+        snap.setdefault("task_state", {})["organized"] = {
+            "version": 1,
+            "as_of_node_id": 999,
+            "assistant_turns": 6,
+            "deliverables": [{"item": "激光雷达厂商参数对比", "status": "partial", "evidence_ids": tool_nids[:2]}],
+            "next_explore": "继续核对剩余参数。",
+            "resolved_conflict_ids": [],
+            "memory_action": {
+                "decision": "compact",
+                "newly_compacted_step_ids": [1, 2],
+                "compacted_step_ids": [1, 2],
+                "reason": "Fold early steps 1-2",
+            },
+        }
+        return snap
+
+    mem.backend.push = push_initial_compact_1_2
+    # Build 6 steps where Steps 3-5 have large CJK raw tool outputs that would overflow a tight 5200-token wire cap
+    msgs = [
+        {"role": "system", "content": "You are a research assistant."},
+        {"role": "user", "content": "对比各激光雷达厂商参数表。", "bcg_origin": "user"},
+    ]
+    for s_idx in range(1, 7):
+        msgs.append({
+            "role": "assistant",
+            "content": f"第{s_idx}步检索分析。",
+            "tool_calls": [{"id": f"tc{s_idx}", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}],
+        })
+        payload = ("厂商技术规格与多维参数详细对比表格数据行内容。" * 180) if s_idx in {3, 4, 5} else f"简短结果 {s_idx}。"
+        msgs.append({"role": "tool", "tool_call_id": f"tc{s_idx}", "name": "web_fetch", "content": payload})
+
+    # Also verify non-monotonic floor recovery: even if compaction_omit_through was previously > 0,
+    # semantic_targeted re-evaluates from floor=0 and folds raw steps 3-5 before omitting Steps 1-2 <belief_graph>.
+    mem.compaction_omit_through = 2
+    wire_msgs, win = await mem.prepare_window(
+        msgs, tail=[], tools=None, limits=WindowLimits(max_input=5200, default_output=512), max_tokens=512
+    )
+    assert win is not None
+    await mem.finish_window(win)
+
+    assert win.floor == 0
+    assert mem.compaction_omit_through == 0
+    assert {1, 2}.issubset(mem._targeted_compacted_steps)
+    assert len(mem._targeted_compacted_steps) > 2  # oversized raw steps 3..5 folded automatically
+    joined_wire = "\n".join(str(m.get("content") or "") for m in wire_msgs)
+    assert "## Step 1\n" in joined_wire and "## Step 2\n" in joined_wire

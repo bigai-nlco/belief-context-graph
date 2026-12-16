@@ -24,7 +24,7 @@ from collections.abc import Collection
 from html import escape
 from typing import Any
 
-from agent_core.tokens import estimate_message_tokens
+from agent_core.tokens import estimate_message_tokens, estimate_text_tokens
 
 from bcg.construct.unified.task_state import (
     READABLE_VERSIONS,
@@ -76,7 +76,7 @@ def _tokens_of(messages: list[Message]) -> int:
         total += estimate_message_tokens(m)
         reasoning = m.get("reasoning_content")
         if isinstance(reasoning, str) and reasoning:
-            total += len(reasoning) // 4 + 1
+            total += estimate_text_tokens(reasoning)
     return total
 
 
@@ -642,6 +642,8 @@ def resolve_semantic_targeted_steps(
     frozen_blocks: dict[int, dict[str, Any]],
     input_limit: int,
     total_steps: int,
+    overhead_tokens: int = 2400,
+    force_fold_excess_tokens: int = 0,
 ) -> tuple[set[int], dict[str, Any]]:
     """Combine TSG Organizer's autonomous ``memory_action`` with a physical hard-limit safety valve.
 
@@ -666,19 +668,35 @@ def resolve_semantic_targeted_steps(
                 compacted.add(s)
                 tsg_added.append(s)
 
+    has_state_overhead = bool(compacted or isinstance(org, dict))
+    eff_overhead = max(1600, int(overhead_tokens)) if has_state_overhead else 0
+
     def _estimate(comp_set: set[int]) -> int:
         plan = partition_targeted(messages, comp_set)
         retained_toks = _tokens_of(plan.retained)
         archived_toks = 0
         for s in comp_set:
             blk = frozen_blocks.get(s)
-            archived_toks += (len(blk["content"]) // 4 + 12) if blk else 220
-        return retained_toks + archived_toks + (1600 if comp_set else 0)
+            archived_toks += (estimate_text_tokens(blk["content"]) + 12) if blk else 260
+        extra = max(1600, int(overhead_tokens)) if (comp_set or has_state_overhead) else eff_overhead
+        return retained_toks + archived_toks + extra
 
     safety_valve_added: list[int] = []
-    est_tokens = _estimate(compacted) if input_limit > 0 and total_steps >= 2 else 0
-    if input_limit > 0 and total_steps >= 2 and est_tokens > int(input_limit * 0.94):
-        target = int(input_limit * 0.78)
+    est_tokens = _estimate(compacted) if (input_limit > 0 or force_fold_excess_tokens > 0) and total_steps >= 2 else 0
+    need_safety = (
+        total_steps >= 2
+        and (
+            (input_limit > 0 and est_tokens > int(input_limit * 0.94))
+            or force_fold_excess_tokens > 0
+        )
+    )
+    if need_safety:
+        if force_fold_excess_tokens > 0:
+            target = max(0, est_tokens - int(force_fold_excess_tokens))
+            if input_limit > 0:
+                target = min(target, int(input_limit * 0.84))
+        else:
+            target = int(input_limit * 0.78)
         raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
         p_by_step = {
             p["step"]: p

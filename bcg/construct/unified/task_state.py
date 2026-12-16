@@ -1055,6 +1055,44 @@ def collect_cached_sources(
     return out
 
 
+def _compute_external_backing_ids(
+    nodes: dict[int, dict[str, Any]],
+    edges: dict[int, dict[str, Any]],
+    *,
+    max_hops: int = 2,
+) -> set[int]:
+    """Return node IDs backed directly by external tool observations or via depends_on."""
+    backed: set[int] = set()
+    for nid, n in nodes.items():
+        if n.get("extraction_method") == "rule_tool_call":
+            continue
+        if n.get("role") in {"tool", "function"} or bool(_external_source_key(n)):
+            backed.add(nid)
+            continue
+        sc = n.get("source_cache")
+        if (
+            n.get("source_host")
+            or n.get("source_url")
+            or n.get("source_id")
+            or (isinstance(sc, dict) and (sc.get("url") or sc.get("source_id")))
+        ):
+            backed.add(nid)
+    if not backed:
+        return backed
+    for _ in range(max_hops):
+        added = False
+        for e in edges.values():
+            if e.get("type") != "depends_on":
+                continue
+            a, b = e.get("from_id"), e.get("to_id")
+            if a in nodes and b in backed and a not in backed:
+                backed.add(a)
+                added = True
+        if not added:
+            break
+    return backed
+
+
 def collect_substantive_conflicts(
     nodes: dict[int, dict[str, Any]],
     edges: dict[int, dict[str, Any]],
@@ -1063,6 +1101,7 @@ def collect_substantive_conflicts(
 ) -> list[dict[str, Any]]:
     """Return unresolved factual contradictions between substantive evidence/conclusion nodes."""
     resolved = {i for i in resolved_conflict_ids if type(i) is int}
+    ext_backed = _compute_external_backing_ids(nodes, edges)
     out: list[dict[str, Any]] = []
     for rid, e in sorted(edges.items()):
         if rid in resolved or e.get("type") != "contradicts":
@@ -1073,6 +1112,13 @@ def collect_substantive_conflicts(
         na, nb = nodes[a], nodes[b]
         if na.get("task_role") not in {"evidence", "conclusion"} or nb.get("task_role") not in {"evidence", "conclusion"}:
             continue
+        # An earlier unbacked assistant conjecture refuted by newer externally-backed evidence
+        # is a superseded hypothesis, not an unresolved factual contradiction.
+        a_backed, b_backed = a in ext_backed, b in ext_backed
+        if a_backed != b_backed:
+            unbacked_id, backed_id = (b, a) if a_backed else (a, b)
+            if nodes[unbacked_id].get("role") == "assistant" and unbacked_id < backed_id:
+                continue
         if any(
             _PROCESS_META_RE.search(str(end.get("belief") or ""))
             or is_meta_graph_chatter(str(end.get("belief") or ""))
@@ -1536,8 +1582,9 @@ def _render_organized_task_state(
         f"`find_in_source`, or `run_python_code`{recover_clause} rather than relying solely on summaries here. "
         "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, or unread "
         "primary sources remain open; once core evidence is well covered, synthesize clear causal mechanisms, "
-        "structural trends, and comparative conclusions from high-confidence findings, and cross-check only "
-        "genuinely low-confidence or conflicted items."
+        "structural trends, and comparative conclusions from high- and externally sourced medium-confidence findings "
+        "(treat medium-confidence external web/company/institutional facts as valid citable evidence — never omit or "
+        "mark them 'unverified'), and cross-check only genuinely low-confidence unbacked guesses or conflicted items."
     )
     lag = 0
     if type(org_step) is int and org_step > 0:

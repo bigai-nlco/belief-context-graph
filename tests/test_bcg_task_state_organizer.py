@@ -1530,3 +1530,44 @@ def test_task_state_refresh_heartbeat_4steps_source_inspected_wakeup_and_lag_not
     assert "(from Step 3; skip actions already completed in Step 4 above)" in lag1_txt
     lag2_txt, *_ = render_task_state(snap, None, current_step=5)
     assert "(from Step 3; skip actions already completed in Steps 4-5 above)" in lag2_txt
+
+
+def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_confidence_calibrated(tmp_path) -> None:
+    from bcg.construct.unified.task_state import collect_substantive_conflicts
+    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+    from tests.test_bcg_routes import _make_memory
+
+    nodes = {
+        2: _node(2, "evidence", "Ballot line E was probably Right to Life party.", role="assistant", turn_id=1),
+        69: _node(
+            69, "evidence", "1998 NY ballot line E was Tax Cut Now (Alfonse D'Amato / Betsy McCaughey Ross) [S1].",
+            role="tool", turn_id=12, source_host="en.wikipedia.org",
+            source_cache={"source_id": "S1", "url": "https://en.wikipedia.org/wiki/1998_New_York_gubernatorial_election"},
+        ),
+        72: _node(
+            72, "conclusion", "Wikipedia confirms line E belonged to Tax Cut Now.",
+            role="assistant", turn_id=13,
+        ),
+        80: _node(
+            80, "evidence", "Another external archive lists line E under a different fusion label.",
+            role="tool", turn_id=14, source_host="archive.example.org",
+        ),
+    }
+    edges = {
+        1: {"id": 1, "from_id": 69, "to_id": 2, "type": "contradicts", "note": "Tax Cut Now vs Right to Life guess"},
+        2: {"id": 2, "from_id": 72, "to_id": 69, "type": "depends_on", "note": "Grounded on S1"},
+        3: {"id": 3, "from_id": 72, "to_id": 2, "type": "contradicts", "note": "S1-backed synthesis refutes early guess"},
+        4: {"id": 4, "from_id": 80, "to_id": 69, "type": "contradicts", "note": "External archive discrepancy"},
+    }
+    conflicts = collect_substantive_conflicts(nodes, edges)
+    # Edges 1 and 3 (refuting early unbacked assistant guess B2) are auto-superseded; genuine external conflict 4 stays!
+    assert [c["id"] for c in conflicts] == [4]
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=57344)
+    assert "never discard or label externally sourced medium-confidence facts as 'unverified'" in mem.context_guide
+
+    snap = _sample_snapshot()
+    candidates = collect_organizer_candidates(snap)
+    prompt = build_organizer_prompt("Compare lidar vendor specs and election records.", candidates, None, assistant_turns=4)
+    assert "own official domain/documentation" in prompt
+    assert "HTTP 403 >= 2 times" in prompt

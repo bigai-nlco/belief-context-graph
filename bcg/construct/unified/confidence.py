@@ -793,6 +793,31 @@ def _compute_bayesian_multisource_factor(
                     max(pos_items, key=lambda item: float(item["contribution"]))
                 )
 
+    def _has_external_backing(nid: int, node: dict[str, Any], *, distinct_from: dict[str, Any] | None = None) -> bool:
+        if node.get("role") == "tool":
+            return True
+        if (
+            node.get("source_host")
+            or node.get("source_url")
+            or (isinstance(node.get("source_cache"), dict) and node["source_cache"].get("url"))
+        ):
+            return True
+        return any(
+            rel.get("type") == "depends_on"
+            and rel.get("from_id") == nid
+            and (dep := nodes_by_id.get(rel.get("to_id"))) is not None
+            and dep.get("role") == "tool"
+            and not _is_procedural_output(dep)
+            and (distinct_from is None or not _are_same_source(distinct_from, dep))
+            for rel in relation_list
+        )
+
+    output_is_unbacked_assistant = (
+        output.get("role") == "assistant"
+        and not _has_external_backing(output_node_id, output)
+    )
+    has_tool_challenger = False
+
     # 2. Negative challenges (contradicts): symmetric open-world log-Bayes factor
     #    deduplicated by challenging source site (up to 2 distinct challengers).
     best_con_by_src: dict[str, dict[str, Any]] = {}
@@ -814,6 +839,11 @@ def _compute_bayesian_multisource_factor(
         challenger = nodes_by_id.get(challenger_id)
         if challenger is None or _is_procedural_output(challenger):
             continue
+        if output.get("role") == "tool" and challenger.get("role") != "tool":
+            # Internal assistant conjectures without independent external tool backing
+            # must never reverse-penalize an external tool observation.
+            if not _has_external_backing(challenger_id, challenger, distinct_from=output):
+                continue
         if challenger.get("role") == "tool":
             p_chal = _intrinsic_node_confidence(challenger)
         elif confidence_by_id is None:
@@ -826,6 +856,8 @@ def _compute_bayesian_multisource_factor(
         raw_bf = _open_world_challenge_log_bf(p_chal)
         if raw_bf <= 0.0:
             continue
+        if challenger.get("role") == "tool":
+            has_tool_challenger = True
         chal_src_key = _independent_source_key(challenger, challenger_id)
         candidate = {
             "relation_id": relation.get("id"),
@@ -846,10 +878,17 @@ def _compute_bayesian_multisource_factor(
         best_con_by_src.values(),
         key=lambda item: (-float(item["raw_bf"]), str(item.get("relation_id"))),
     )[:_BAYESIAN_MAX_CONTRADICTING_SOURCES]
+    prior_rebate = (
+        max(0.0, logit(float(output.get("initial_confidence") or 0.55)))
+        if output_is_unbacked_assistant and has_tool_challenger
+        else 0.0
+    )
     for idx, item in enumerate(ranked_con):
-        eff = round(-float(item["raw_bf"]) / math.sqrt(idx + 1), 6)
+        eff = -float(item["raw_bf"]) / math.sqrt(idx + 1)
+        if idx == 0 and prior_rebate > 0.0:
+            eff -= prior_rebate
         clean = {k: v for k, v in item.items() if k != "raw_bf"}
-        clean["contribution"] = eff
+        clean["contribution"] = round(eff, 6)
         selected.append(clean)
 
     selected.sort(

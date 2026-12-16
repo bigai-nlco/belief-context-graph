@@ -629,11 +629,14 @@ def _build_compaction_context_guide(
             "relations (depends_on, supplements, contradicts) — distinct from deliverable coverage status:\n"
             "  - high confidence: authoritative official/scholarly source or corroborated across independent external sites; "
             "rely on directly and connect across steps into causal and comparative analysis.\n"
-            "  - medium confidence: single general-web source or derived inference; cross-check pivotal figures against Sx or "
-            "complementary sources when central to the conclusion.\n"
+            "  - medium confidence: single general-web source (including company/product/organization official sites outside "
+            ".gov/.edu, industry docs, or encyclopedias) or grounded synthesis — valid empirical evidence to cite and use "
+            "directly in your synthesis/answer (never discard or label externally sourced medium-confidence facts as "
+            "'unverified'); cross-check against Sx or an official statistical release only when macro/multi-definition "
+            "figures could diverge and search budget remains.\n"
             "  - low confidence / contested: unverified assistant inference without external source yet, weak source, or "
-            "affected by an unresolved contradiction; verify against primary sources before relying on it, or state the "
-            "uncertainty/scope boundary explicitly.\n"
+            "affected by an unresolved external contradiction; verify against primary sources before relying on it, or state "
+            "the uncertainty/scope boundary explicitly.\n"
             "Treat <task_state> as your thematic navigation map and analytical scaffold, never a substitute for full node "
             f"details: {lookup_desc}\n"
         )
@@ -1288,7 +1291,17 @@ class BCGMemory:
         async with self.lock:
             if self._cached_event is window.base_event:
                 self.last_event = self._cached_event = event
-                if window.floor > self.compaction_omit_through:
+                is_targeted = (
+                    self.settings.retrieval == "compaction"
+                    and self.settings.compaction_route == "semantic_targeted"
+                )
+                if is_targeted:
+                    if window.floor != self.compaction_omit_through:
+                        self.compaction_omit_through = window.floor
+                        projected = window.messages[:-len(window.tail)] if window.tail else window.messages
+                        self._cached_projection = copy.deepcopy(projected)
+                        await self._persist()
+                elif window.floor > self.compaction_omit_through:
                     self.compaction_omit_through = window.floor
                     projected = window.messages[:-len(window.tail)] if window.tail else window.messages
                     self._cached_projection = copy.deepcopy(projected)
@@ -1307,6 +1320,11 @@ class BCGMemory:
             return [*projected, *tail], None
         base_msgs, cont_tail, cont_indices = split_truncation_continuation_tail(messages)
         plan: Projection | None = None
+        is_targeted = (
+            self.settings.retrieval == "compaction"
+            and self.settings.compaction_route == "semantic_targeted"
+        )
+        start_floor = 0 if is_targeted else self.compaction_omit_through
 
         def render_after(floor: int) -> tuple[list[Message], dict[str, Any]]:
             nonlocal plan
@@ -1326,10 +1344,57 @@ class BCGMemory:
             return proj_base, details
 
         reserve = limits.default_output if max_tokens is None else max_tokens
+        w_limit = limits.input_limit(reserve)
         window = await asyncio.to_thread(
-            WindowRequest, (projected, event), render_after, floor=self.compaction_omit_through,
-            limit=limits.input_limit(reserve), reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
+            WindowRequest, (projected, event), render_after, floor=start_floor,
+            limit=w_limit, reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
         )
+        # Priority invariant on semantic_targeted: NEVER omit compacted <belief_graph> blocks
+        # while foldable uncompacted raw steps (1..total_steps-1) still sit in context.
+        if is_targeted and not cont_tail and w_limit is not None and window.floor > 0:
+            async with self.lock:
+                b_plan = self._plan_for_route(base_msgs, update_state=False)
+                unfolded = {s for s in range(1, b_plan.total_steps) if s not in self._targeted_compacted_steps}
+                if unfolded:
+                    from .routes import resolve_semantic_targeted_steps
+
+                    untrimmed = await asyncio.to_thread(
+                        WindowRequest, (projected, event), render_after, floor=0,
+                        limit=None, reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
+                    )
+                    excess = max(2000, untrimmed.tokens - w_limit + 1024)
+                    prev_comp = set(self._targeted_compacted_steps)
+                    new_comp, new_meta = resolve_semantic_targeted_steps(
+                        base_msgs,
+                        self.snapshot,
+                        current_compacted=self._targeted_compacted_steps,
+                        frozen_blocks=self._frozen_blocks,
+                        input_limit=w_limit,
+                        total_steps=b_plan.total_steps,
+                        overhead_tokens=max(2400, self._last_task_state_tokens + 2200),
+                        force_fold_excess_tokens=excess,
+                    )
+                    if new_comp != prev_comp:
+                        if isinstance(self._targeted_decision_meta, dict):
+                            merged_sv = sorted(
+                                set(self._targeted_decision_meta.get("safety_valve_added_steps") or ())
+                                | set(new_meta.get("safety_valve_added_steps") or ())
+                            )
+                            new_meta["tsg_added_steps"] = self._targeted_decision_meta.get("tsg_added_steps", [])
+                            new_meta["safety_valve_added_steps"] = merged_sv
+                        self._targeted_compacted_steps = new_comp
+                        self._targeted_decision_meta = new_meta
+                        self._last_compaction_step = b_plan.total_steps
+                        plan = self._plan_for_route(base_msgs, update_state=False)
+                        projected, new_details = self._compact_after(base_msgs, plan, 0)
+                        event = {**window.base_event, **new_details, "messages_after": len(projected)}
+                        self._cached_projection = copy.deepcopy(projected)
+                        self._cached_event = self.last_event = event
+                        await self._persist()
+                        window = await asyncio.to_thread(
+                            WindowRequest, (projected, event), render_after, floor=0,
+                            limit=w_limit, reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
+                        )
         return window.messages, window
 
     async def _audit_request(self, event: dict[str, Any]) -> None:
@@ -1364,6 +1429,7 @@ class BCGMemory:
             frozen_blocks=self._frozen_blocks,
             input_limit=self.settings.input_limit_tokens,
             total_steps=plan.total_steps,
+            overhead_tokens=max(2400, self._last_task_state_tokens + 2200),
         )
         if self._targeted_compacted_steps != prev_compacted:
             self._last_compaction_step = plan.total_steps

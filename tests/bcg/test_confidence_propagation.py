@@ -484,3 +484,33 @@ def test_bayesian_multisource_directed_triangulation_and_guardrails() -> None:
     assert 0.432 < nodes[60]["confidence"] < 0.55
     assert nodes[61]["confidence"] >= 0.70
     assert nodes[70]["confidence"] == pytest.approx(0.470)
+
+
+def test_unbacked_assistant_conjecture_cannot_reverse_penalize_external_tool_observation() -> None:
+    cfg = unified_confidence.normalize_confidence_config(
+        {"relation_propagation": {"corroboration_mode": "bayesian_multisource"}}
+    )
+    nodes = {
+        # Step 1 unbacked assistant guess (prior ~0.677) vs Step 12 external Wikipedia observation (0.545)
+        2: _node(0.677, role="assistant", task_role="evidence"),
+        10: _node(0.545, role="tool", task_role="evidence", source_host="en.wikipedia.org"),
+        # Externally grounded assistant synthesis (depends_on official tool 21) challenging general-web tool 22
+        20: _node(0.677, role="assistant", task_role="conclusion"),
+        21: _node(0.827, role="tool", task_role="evidence", source_host="elections.ny.gov"),
+        22: _node(0.545, role="tool", task_role="evidence", source_host="blog.example"),
+    }
+    relations = [
+        {"id": 1, "from_id": 2, "to_id": 10, "type": "contradicts", "weight": 0.5},
+        {"id": 2, "from_id": 10, "to_id": 2, "type": "contradicts", "weight": 0.5},
+        {"id": 3, "from_id": 20, "to_id": 21, "type": "depends_on", "weight": 0.5},
+        {"id": 4, "from_id": 20, "to_id": 22, "type": "contradicts", "weight": 0.5},
+    ]
+    unified_confidence.propagate_relation_confidences(
+        nodes, relations, config=cfg, record_history=False
+    )
+    # External tool observation 10 is NOT penalized by unbacked assistant conjecture 2,
+    # whereas unbacked assistant conjecture 2 IS debunked by external tool observation 10!
+    assert nodes[10]["confidence"] == pytest.approx(0.545)
+    assert nodes[2]["confidence"] < 0.50
+    # Assistant synthesis 20 backed by external official tool 21 legitimately challenges tool 22
+    assert nodes[22]["confidence"] < 0.50
