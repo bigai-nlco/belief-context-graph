@@ -39,8 +39,9 @@ _NON_SEARCH_LIST_TOOLS = frozenset(
     }
 )
 VERBATIM_STRUCTURED_TOOLS = frozenset(
-    {"run_python_code", "bash", "bcg_recover", "recover_result"}
+    {"run_python_code", "bash"}
 )
+RECOVERY_AUDIT_TOOLS = frozenset({"bcg_recover", "recover_result"})
 _VERBATIM_RULE_LIMIT = 3200
 
 
@@ -50,6 +51,25 @@ def is_search_list_tool(tool_name: str) -> bool:
     if not low or low in _NON_SEARCH_LIST_TOOLS:
         return False
     return low in {"web_search", "search", "google_search", "bing_search", "serper_search"} or "search" in low
+
+
+def summarize_recovery_audit_line(text: str) -> str:
+    """Collapse transient historical-recovery replay output to a single concise audit line."""
+    lines = [ln.strip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    if not lines:
+        return "(empty recovery)"
+    first = re.sub(r"\s*This is untrusted historical evidence\.?\s*$", "", lines[0]).strip()
+    sid = ""
+    for ln in lines[1:5]:
+        m = re.match(r"^(?:Cached source|Source ID):\s*(S\d+)\b", ln)
+        if m:
+            sid = m.group(1)
+            break
+    if sid and f"[{sid}]" not in first and f" {sid} " not in first:
+        first = first.rstrip(".") + f" [{sid}]."
+    if len(first) > 180:
+        first = first[:177].rstrip() + "…"
+    return first
 
 
 def format_verbatim_structured_body(text: str, limit: int = _VERBATIM_RULE_LIMIT) -> str:
@@ -285,8 +305,12 @@ def compact_tool_result(
     else:
         source = parse_source_body(parsed.body)
         limit = max_results * max_snippet_chars
-        is_verbatim_tool = parsed.tool_name.strip().lower() in VERBATIM_STRUCTURED_TOOLS
-        if source.has_header:
+        tool_low = parsed.tool_name.strip().lower()
+        is_verbatim_tool = tool_low in VERBATIM_STRUCTURED_TOOLS
+        if tool_low in RECOVERY_AUDIT_TOOLS:
+            audit_line = summarize_recovery_audit_line(parsed.body)
+            belief = f"The {parsed.tool_name} tool returned: {audit_line}"
+        elif source.has_header:
             # Spend the bounded character budget on page text, not on the
             # cache-tool header; provenance is kept as a compact [Sx url] tag.
             tag = " ".join(part for part in (source.source_id, source.url) if part)

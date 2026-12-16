@@ -1107,8 +1107,8 @@ def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_p
         node_steps={2: 1, 3: 1, 5: 2, 6: 2, 7: 3},
         compacted_step_ids={1},  # Step 1 is folded into <belief_graph>, Step 2 & 3 remain raw!
     )
-    assert "Step 1 [B2, B3]" in rendered
-    assert "Step 2 (raw) [B5, B6]" in rendered
+    assert "Step 1 [B2->S1, B3->S1]" in rendered
+    assert "Step 2 (raw, S2)" in rendered
     assert "Sources: S1" in rendered and "Sources: S2" in rendered
     assert "Cross-step synthesis: 上海按交易价格分设0.4%/0.6%税率 [B2]" in rendered
     assert "Needs verification: Step 3 [B7] (low confidence; assistant inference with no external source yet):" in rendered
@@ -1127,7 +1127,7 @@ def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_p
     assert "high confidence: authoritative official/scholarly source" in mem.context_guide
     assert "medium confidence: single general-web source" in mem.context_guide
     assert "low confidence / contested:" in mem.context_guide
-    assert "Step K [Bn, ...]" in mem.context_guide
+    assert "Step K [Bn, Bn->Sx, ...]" in mem.context_guide
 
 
 def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules() -> None:

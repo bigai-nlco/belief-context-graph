@@ -1521,16 +1521,23 @@ def _render_organized_task_state(
         if type(current_step) is int and current_step > 0
         else len({t for n in nodes.values() if n.get("role") == "assistant" and (t := _turn(n)) is not None})
     )
+    compacted_set = {int(s) for s in compacted_step_ids} if compacted_step_ids is not None else None
+    has_compacted_steps = compacted_set is None or bool(compacted_set)
+    recover_clause = (
+        "; use `bcg_recover` only for compacted findings without an `Sx` cache file (such as earlier search hit lists)"
+        if has_compacted_steps
+        else ""
+    )
     guide_body = (
-        "IMPORTANT: Each deliverable below indexes the relevant `[Bn]` findings scattered across earlier "
-        "steps. Treat this block as your thematic navigation map and analytical spine — "
-        "always look up the cited `[Bn]` nodes in the `## Step K` blocks and raw turns above for exact "
-        "figures, conditions, quotes, and tables (and inspect `/sources/Sx.txt` via `find_in_source`, "
-        "`read_source`, `run_python_code`, or `bcg_recover` when finer raw detail is needed) rather than "
-        "relying solely on high-level summaries here. Continue targeted searching and reading while key "
-        "sub-dimensions, named frameworks/entities, or unread primary sources remain open; once core evidence "
-        "is well covered, synthesize clear causal mechanisms, structural trends, and comparative conclusions "
-        "from high-confidence findings, and cross-check only genuinely low-confidence or conflicted items."
+        "IMPORTANT: Each deliverable below indexes relevant findings across steps. Treat this block as your "
+        "thematic navigation map and analytical spine — read the `## Step K` blocks and `(raw)` turns above "
+        "first for exact figures, conditions, quotes, and tables; when finer original text or full tables are "
+        "needed, inspect cached documents (`->Sx` / `/sources/Sx.txt`) directly via `read_source`, "
+        f"`find_in_source`, or `run_python_code`{recover_clause} rather than relying solely on summaries here. "
+        "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, or unread "
+        "primary sources remain open; once core evidence is well covered, synthesize clear causal mechanisms, "
+        "structural trends, and comparative conclusions from high-confidence findings, and cross-check only "
+        "genuinely low-confidence or conflicted items."
     )
     if type(org_step) is int and org_step > 0:
         lag = max(0, cur_step - org_step) if cur_step >= org_step else 0
@@ -1548,7 +1555,6 @@ def _render_organized_task_state(
     conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)
     epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
     step_by_nid = dict(node_steps) if node_steps is not None else _infer_node_steps(nodes)
-    compacted_set = {int(s) for s in compacted_step_ids} if compacted_step_ids is not None else None
 
     conflict_endpoints: set[int] = set()
     for c in conflicts:
@@ -1610,18 +1616,39 @@ def _render_organized_task_state(
             by_step.setdefault(s, []).append(nid)
         chunks: list[str] = []
         for s in sorted(k for k in by_step if k > 0):
-            step_lbl = (
-                f"Step {s} (raw)"
-                if (compacted_set is not None and s not in compacted_set)
-                else f"Step {s}"
-            )
-            refs = [
-                f"B{nid} (contested)" if (nid in conflict_endpoints or (epistemic.get(nid) or {}).get("tainted_by_conflicts")) else f"B{nid}"
-                for nid in by_step[s]
-            ]
-            chunks.append(f"{step_lbl} [{', '.join(refs)}]")
+            step_nids = by_step[s]
+            is_raw_step = compacted_set is not None and s not in compacted_set
+            if is_raw_step:
+                raw_sids = sorted(
+                    {
+                        sid
+                        for nid in step_nids
+                        if (sid := _node_cached_source_id(nodes[nid]))
+                        and (not valid_cached_sids or sid in valid_cached_sids)
+                    },
+                    key=_sid_sort_key,
+                )
+                has_contested = any(
+                    nid in conflict_endpoints or (epistemic.get(nid) or {}).get("tainted_by_conflicts")
+                    for nid in step_nids
+                )
+                tags = ["raw", *raw_sids, *(["contested"] if has_contested else [])]
+                chunks.append(f"Step {s} ({', '.join(tags)})")
+                continue
+            refs: list[str] = []
+            for nid in step_nids:
+                sid = _node_cached_source_id(nodes[nid])
+                if sid and valid_cached_sids and sid not in valid_cached_sids:
+                    sid = None
+                base_ref = f"B{nid}->{sid}" if sid else f"B{nid}"
+                is_contested = nid in conflict_endpoints or (epistemic.get(nid) or {}).get("tainted_by_conflicts")
+                refs.append(f"{base_ref} (contested)" if is_contested else base_ref)
+            chunks.append(f"Step {s} [{', '.join(refs)}]")
         if 0 in by_step:
-            refs0 = [f"B{nid}" for nid in by_step[0]]
+            refs0 = [
+                f"B{nid}->{sid}" if (sid := _node_cached_source_id(nodes[nid])) else f"B{nid}"
+                for nid in by_step[0]
+            ]
             chunks.append(f"[{', '.join(refs0)}]")
         return "; ".join(chunks)
 

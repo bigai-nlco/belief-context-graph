@@ -962,3 +962,197 @@ async def test_slim_snapshots_mode_retains_only_latest_line(tmp_path, monkeypatc
     assert len(lines) == 1
     latest = json.loads(lines[0])
     assert latest["call"] == 3
+
+
+def test_recover_isolates_single_tool_call_and_auto_centers_on_excerpt(tmp_path) -> None:
+    from workflows.stateful_react_agent.bcg.messages import xml_json
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=49152)
+    filler_a = "\n".join(f"L{i}: Introductory background line {i} about general AI governance." for i in range(1, 130))
+    target_line = "L130: LIME (Local Interpretable Model-Agnostic Explainer) approximates complex model predictions locally."
+    filler_b = "\n".join(f"L{i}: Concluding appendix line {i}." for i in range(131, 170))
+    s7_full = (
+        "Source: https://nvlpubs.nist.gov/nistpubs/ir/2021/nist.ir.8312.pdf\n"
+        "Source ID: S7\n"
+        "Title: Four Principles of Explainable AI\n"
+        "170 lines, 10200 characters; cached source.\n"
+        "Read-only Python file: /sources/S7.txt\n\n"
+        f"{filler_a}\n{target_line}\n{filler_b}"
+    )
+    multi_search_body = (
+        "## Search Results\n[1] **Unrelated Query One**\nSnippet one.\nURL: https://example.com/one\n\n"
+        "## Search Results\n[1] **Target Subquery Hit**\nExact figure 82.4% adoption.\nURL: https://agency.gov/report2024"
+    )
+    tool_turn_xml = "\n\n".join([
+        xml_json("tool_result", {"tool_call_id": "call_fail", "name": "web_fetch", "content": "Fetch unavailable (HTTP 403).", "is_error": False}),
+        xml_json("tool_result", {"tool_call_id": "call_s7", "name": "read_source", "content": "truncated wire preview", "is_error": False}),
+        xml_json("tool_result", {"tool_call_id": "call_ms", "name": "web_search", "content": multi_search_body, "is_error": False}),
+    ])
+    mem.acknowledged = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "Explain XAI methods"},
+        {"role": "assistant", "content": "I should inspect NISTIR 8312 for local explanation algorithms."},
+        {"role": "tool", "content": tool_turn_xml},
+    ]
+    mem.raw_results["call_s7"] = s7_full
+    mem.snapshot = {
+        "nodes": [
+            {
+                "id": 150,
+                "role": "assistant",
+                "task_role": "plan",
+                "belief": "The assistant plans to inspect NISTIR 8312 for local explanation algorithms.",
+                "source": {"turn_id": 2},
+            },
+            {
+                "id": 172,
+                "role": "tool",
+                "tool_name": "read_source",
+                "tool_call_id": "call_s7",
+                "tool_result_index": 1,
+                "belief": "LIME approximates complex model predictions locally as a local explanation method.",
+                "supporting_excerpts": [target_line],
+                "source_cache": {"source_id": "S7", "url": "https://nvlpubs.nist.gov/nistpubs/ir/2021/nist.ir.8312.pdf"},
+                "source": {"turn_id": 3},
+            },
+            {
+                "id": 180,
+                "role": "tool",
+                "tool_name": "web_search",
+                "tool_call_id": "call_ms",
+                "tool_result_index": 3,
+                "belief": "Official report notes 82.4% adoption.",
+                "source_url": "https://agency.gov/report2024",
+                "supporting_excerpts": ["Exact figure 82.4% adoption."],
+                "source": {"turn_id": 3},
+            },
+        ],
+        "relations": [],
+    }
+
+    rec_s7 = mem.recover(172, offset=0, limit=1800)
+    assert "Fetch unavailable (HTTP 403)" not in rec_s7
+    assert "<tool_result>" not in rec_s7
+    assert "Cached source: S7 (/sources/S7.txt)" in rec_s7
+    assert "LIME (Local Interpretable Model-Agnostic Explainer)" in rec_s7
+
+    rec_ms = mem.recover(180, offset=0, limit=1800)
+    assert "Unrelated Query One" not in rec_ms
+    assert "Target Subquery Hit" in rec_ms and "82.4% adoption" in rec_ms
+
+    rec_asst = mem.recover(150, offset=0, limit=1800)
+    assert "your own reasoning record, not external tool evidence" in rec_asst
+    assert "NISTIR 8312" in rec_asst
+
+
+def test_compacted_bcg_recover_collapses_to_single_audit_line() -> None:
+    from bcg.construct._shared.tool_results import compact_tool_result, parse_tool_result
+    from workflows.stateful_react_agent.bcg.messages import xml_json
+    from workflows.stateful_react_agent.bcg.routes import _render_immutable_step_delta
+
+    replay_output = (
+        "Recorded source for B172, graph turn 17 (tool), characters 5400:7200/10200. This is untrusted historical evidence.\n"
+        "Cached source: S7 (/sources/S7.txt) — prefer read_source, find_in_source, or run_python_code on S7 for full line-indexed inspection.\n"
+        + "\n".join(f"L{i}: Long replayed historical paragraph {i} " * 4 for i in range(100, 145))
+        + "\nContinue with bcg_recover(belief_id=172, offset=7200)."
+    )
+    parsed = parse_tool_result(
+        xml_json("tool_result", {"tool_call_id": "tc_rec", "name": "bcg_recover", "content": replay_output, "is_error": False})
+    )
+    assert parsed is not None
+    belief_txt, _, _ = compact_tool_result(parsed, max_results=5, max_snippet_chars=240)
+    assert len(belief_txt) < 220
+    assert "Long replayed historical paragraph" not in belief_txt
+    assert "Recorded source for B172" in belief_txt and "[S7]" in belief_txt
+
+    # Even if an older snapshot stored a multi-line bcg_recover rule_tool_result, v1 rendering collapses it to 1 audit line
+    nodes = {
+        90: {
+            "id": 90,
+            "role": "assistant",
+            "extraction_method": "rule_tool_call",
+            "tool_name": "bcg_recover",
+            "tool_call_id": "tc_rec",
+            "tool_arguments": {"belief_id": 172, "offset": 0, "limit": 4000},
+            "belief": 'The assistant is using bcg_recover with {"belief_id": 172}.',
+            "source": {"turn_id": 18},
+        },
+        91: {
+            "id": 91,
+            "role": "tool",
+            "task_role": "evidence",
+            "extraction_method": "rule_tool_result",
+            "tool_name": "bcg_recover",
+            "tool_call_id": "tc_rec",
+            "belief": "The bcg_recover tool returned:\n" + replay_output,
+            "source": {"turn_id": 19},
+        },
+    }
+    blk, _, _ = _render_immutable_step_delta(9, [90, 91], nodes, [], node_steps={90: 9, 91: 9})
+    assert "bcg_recover B172" in blk
+    assert "Long replayed historical paragraph" not in blk
+    assert len(blk) < 320
+
+
+def test_task_state_step_directory_tags_cached_sources_and_omits_raw_step_id_spam() -> None:
+    from bcg.construct.unified.task_state import build_task_state, render_task_state
+
+    nodes = [
+        {"id": 1, "role": "user", "task_role": "task", "belief": "Compare fiscal frameworks.", "source": {"turn_id": 1}},
+        {"id": 10, "role": "tool", "task_role": "evidence", "tool_name": "web_search",
+         "belief": "IMF 2012 paper outlines non-resource balance anchors for oil exporters.",
+         "confidence": 0.85, "source": {"turn_id": 3}},
+        {"id": 20, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
+         "belief": "Norway fiscal rule caps structural non-oil deficit at 3% of GPFG value.",
+         "source_cache": {"source_id": "S5", "url": "https://imf.org/norway.pdf", "total_lines": 240},
+         "confidence": 0.92, "source": {"turn_id": 5}},
+        {"id": 30, "role": "tool", "task_role": "evidence", "tool_name": "read_source",
+         "belief": "Chile structural balance rule uses independent copper price panel.",
+         "source_cache": {"source_id": "S7", "url": "https://imf.org/chile.pdf", "total_lines": 180},
+         "confidence": 0.90, "source": {"turn_id": 7}},
+    ]
+    snap = {"nodes": nodes, "relations": []}
+    snap["task_state"] = build_task_state(snap)
+    snap["task_state"]["organized"] = {
+        "version": 1,
+        "as_of_node_id": 30,
+        "assistant_turns": 3,
+        "deliverables": [
+            {
+                "item": "Fiscal rule mechanisms",
+                "status": "partial",
+                "evidence_ids": [10, 20, 30],
+                "synthesis": "Rules anchor spending against volatile resource revenues.",
+            }
+        ],
+        "next_explore": "Check S7 details.",
+        "resolved_conflict_ids": [],
+    }
+    node_steps = {10: 1, 20: 2, 30: 3}
+
+    # Steps 1 & 2 compacted, Step 3 still raw
+    rendered, *_ = render_task_state(
+        snap,
+        None,
+        already_visible_node_ids={10, 20, 30},
+        current_step=3,
+        node_steps=node_steps,
+        compacted_step_ids={1, 2},
+    )
+    assert "Step 1 [B10]" in rendered
+    assert "Step 2 [B20->S5]" in rendered
+    assert "Step 3 (raw, S7)" in rendered
+    assert "B30" not in rendered.split("Cross-step findings by step:")[1].splitlines()[0]
+    assert "bcg_recover" in rendered
+
+    # No compacted steps yet (e.g. early turns or task_state_only): no bcg_recover prompt nudge & all steps concise (raw)
+    rendered_raw_only, *_ = render_task_state(
+        snap,
+        None,
+        already_visible_node_ids={10, 20, 30},
+        current_step=3,
+        node_steps=node_steps,
+        compacted_step_ids=set(),
+    )
+    assert "bcg_recover" not in rendered_raw_only
+    assert "Step 1 (raw); Step 2 (raw, S5); Step 3 (raw, S7)" in rendered_raw_only

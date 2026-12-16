@@ -431,6 +431,146 @@ def _with_system_memory(messages: list[Message], memory: str) -> list[Message]:
     return result
 
 
+def _find_needle_pos(body: str, needle: str) -> int:
+    clean = (needle or "").strip()
+    if len(clean) < 12:
+        return -1
+    idx = body.find(clean)
+    if idx >= 0:
+        return idx
+    low_body = body.lower()
+    for span_len in (120, 80, 48):
+        probe = clean[:span_len].strip()
+        if len(probe) >= 12:
+            idx = low_body.find(probe.lower())
+            if idx >= 0:
+                return idx
+    words = clean.split()[:10]
+    if len(words) >= 4:
+        pat = r"\s+".join(re.escape(w) for w in words)
+        m = re.search(pat, body, re.IGNORECASE)
+        if m:
+            return m.start()
+    return -1
+
+
+def _isolate_tool_recovery_body(
+    turn_xml: str,
+    node: dict[str, Any],
+) -> tuple[str | None, str, str]:
+    """Extract the single tool result (and multi-query/multi-URL sub-block) matching ``node``."""
+    from bcg.construct._shared.tool_results import extract_tool_results, parse_source_body
+
+    sc = node.get("source_cache") if isinstance(node.get("source_cache"), dict) else {}
+    cached_sid = str(sc.get("source_id") or "").strip()
+    cached_py = str(sc.get("python_path") or (f"/sources/{cached_sid}.txt" if cached_sid else "")).strip()
+
+    parsed_items = extract_tool_results(turn_xml)
+    if not parsed_items:
+        return None, cached_sid, cached_py
+
+    target_call_id = str(node.get("tool_call_id") or "").strip()
+    t_idx = node.get("tool_result_index")
+    src_url = str(node.get("source_url") or sc.get("url") or "").strip()
+    excerpts = [
+        str(x).strip()
+        for x in (node.get("supporting_excerpts") or ())
+        if isinstance(x, str) and str(x).strip()
+    ]
+
+    def _score(item: Any) -> int:
+        b = item.body or ""
+        score = 0
+        if cached_sid and re.search(rf"(?m)^Source ID:\s*{re.escape(cached_sid)}\b", b):
+            score += 50
+        if src_url and src_url.lower() in b.lower():
+            score += 30
+        for ex in excerpts:
+            if _find_needle_pos(b, ex) >= 0:
+                score += 40
+        return score
+
+    same_call = [p for p in parsed_items if target_call_id and p.tool_call_id == target_call_id]
+    chosen_body: str | None = None
+    if same_call:
+        if len(same_call) == 1:
+            chosen_body = same_call[0].body
+        else:
+            idx_item = (
+                parsed_items[t_idx]
+                if type(t_idx) is int
+                and 0 <= t_idx < len(parsed_items)
+                and parsed_items[t_idx].tool_call_id == target_call_id
+                else None
+            )
+            scored = [(_score(p), -i, p) for i, p in enumerate(same_call)]
+            best_score, _, best_item = max(scored, key=lambda x: (x[0], x[1]))
+            if best_score > 0 and (idx_item is None or _score(idx_item) < best_score):
+                chosen_body = best_item.body
+            elif idx_item is not None:
+                chosen_body = idx_item.body
+            else:
+                chosen_body = "\n\n".join(p.body for p in same_call)
+    else:
+        scored = [(_score(p), -i, p) for i, p in enumerate(parsed_items)]
+        best_score, _, best_item = max(scored, key=lambda x: (x[0], x[1]))
+        if best_score > 0:
+            chosen_body = best_item.body
+        elif type(t_idx) is int and 0 <= t_idx < len(parsed_items):
+            chosen_body = parsed_items[t_idx].body
+
+    if chosen_body is not None and not cached_sid:
+        sb = parse_source_body(chosen_body)
+        if sb.source_id:
+            cached_sid = sb.source_id
+            cached_py = sb.python_path or f"/sources/{cached_sid}.txt"
+    return chosen_body, cached_sid, cached_py
+
+
+def _anchor_recovery_offset(body: str, node: dict[str, Any], window_len: int) -> int:
+    """When offset=0 on a long tool body, center near the belief's matched excerpt if 0:window_len would miss it."""
+    excerpts = [
+        str(x).strip()
+        for x in (node.get("supporting_excerpts") or ())
+        if isinstance(x, str) and str(x).strip()
+    ]
+    hit_pos = -1
+    for ex in excerpts:
+        pos = _find_needle_pos(body, ex)
+        if pos >= 0:
+            hit_pos = pos
+            break
+    if hit_pos < 0:
+        src_url = str(node.get("source_url") or "").strip()
+        if src_url:
+            pos = body.lower().find(src_url.lower())
+            if pos >= 200:
+                hit_pos = pos
+    if hit_pos < 0:
+        belief_txt = str(node.get("belief") or "").strip()
+        for ent in (node.get("entities") or ()):
+            ent_s = str(ent).strip()
+            if len(ent_s) >= 6:
+                pos = body.lower().find(ent_s.lower())
+                if pos >= window_len - 160:
+                    hit_pos = pos
+                    break
+        if hit_pos < 0 and len(belief_txt) >= 24:
+            pos = _find_needle_pos(body, belief_txt)
+            if pos >= 0:
+                hit_pos = pos
+
+    margin = min(200, max(60, window_len // 5))
+    if hit_pos < 0 or hit_pos + margin <= window_len:
+        return 0
+    lead = min(800, window_len // 4)
+    raw_start = max(0, min(hit_pos - lead, len(body) - window_len))
+    nl = body.rfind("\n", max(0, raw_start - 100), min(len(body), raw_start + 100))
+    if nl >= 0 and (nl + 1) <= hit_pos:
+        return max(0, min(nl + 1, len(body) - window_len))
+    return raw_start
+
+
 def _build_compaction_context_guide(
     settings: BCGSettings,
     render_style: str,
@@ -464,9 +604,9 @@ def _build_compaction_context_guide(
         )
     def _make_task_state_guide(*, has_graph_blocks: bool) -> str:
         loc_desc = (
-            "(Step K [Bn, ...] in <belief_graph> blocks above, or Step K (raw) in uncompacted verbatim steps)"
+            "(Step K [Bn, Bn->Sx, ...] in compacted <belief_graph> blocks above, or Step K (raw) in uncompacted verbatim steps)"
             if has_graph_blocks
-            else "(Step K [Bn, ...] pointing to your earlier research interactions)"
+            else "(Step K (raw) pointing to your earlier verbatim research interactions)"
         )
         lookup_desc = (
             "always look up the indexed [Bn] entries in the corresponding Step K blocks above when writing "
@@ -567,7 +707,7 @@ def _build_compaction_context_guide(
             "run_python_code on /sources/Sx.txt rather than relying only on short previews or "
             "repeating broad web searches."
             + (
-                " Call bcg_recover(node_id) if you need verbatim raw text for an archived [Bn] node."
+                " Call bcg_recover(belief_id=...) only when you need verbatim raw text for a compacted [Bn] node that has no cached Sx file (e.g., earlier search hit lists); for any Sx-backed finding, inspect /sources/Sx.txt directly."
                 if settings.expose_recover_tool
                 else ""
             )
@@ -1441,11 +1581,13 @@ class BCGMemory:
     def recovery_tool(self) -> Tool:
         @tool
         async def bcg_recover(belief_id: int, offset: int = 0, limit: int = 4_000) -> str:
-            """Read the recorded source of a belief from this session's graph.
+            """Read the recorded source of a compacted belief from this session's graph.
 
-            Use the numeric id from [B123] as belief_id=123. This returns recorded
-            evidence, not new verification. Paginate long sources with offset.
-            Never infer an arbitrary filesystem path from a belief.
+            Use the numeric id from [B123] as belief_id=123. For any finding backed by
+            a cached source Sx (/sources/Sx.txt), prefer read_source, find_in_source, or
+            run_python_code on Sx instead. Returns the specific recorded tool output for
+            that belief (auto-centered near its matched excerpt when offset=0). Paginate
+            long sources with offset. Never infer an arbitrary filesystem path from a belief.
             """
             return self.recover(belief_id, offset, limit)
 
@@ -1458,9 +1600,44 @@ class BCGMemory:
         if type(turn_id) is not int or not 0 <= turn_id < len(self.acknowledged):
             return "No recorded source for this belief in the current graph."
         turn = self.acknowledged[turn_id]
+        window_len = min(max(1, limit), 8_000)
+
+        if turn["role"] == "assistant" and node.get("role") == "assistant":
+            belief_txt = str(node.get("belief") or node.get("decision") or turn["content"] or "").strip()
+            kind_note = (
+                "tool-call record, not tool output; inspect the resulting finding or cached Sx instead"
+                if node.get("extraction_method") == "rule_tool_call"
+                else "your own reasoning record, not external tool evidence"
+            )
+            start = max(0, offset)
+            end = min(len(belief_txt), start + window_len)
+            return (
+                f"Recorded source for B{belief_id}, graph turn {turn_id} (assistant — {kind_note}), "
+                f"characters {start}:{end}/{len(belief_txt)}.\n"
+                + belief_txt[start:end]
+                + (
+                    f"\nContinue with bcg_recover(belief_id={belief_id}, offset={end})."
+                    if end < len(belief_txt)
+                    else "\n[end of source]"
+                )
+            )
+
         body = turn["content"]
+        cached_sid = ""
+        cached_py = ""
+        has_tool_provenance = bool(
+            node
+            and (
+                node.get("tool_call_id")
+                or node.get("tool_result_index") is not None
+                or node.get("supporting_excerpts")
+                or node.get("source_url")
+                or isinstance(node.get("source_cache"), dict)
+            )
+        )
         # Graph serialization preserves ids, so recover the pre-postprocessing
-        # tool body when captured. Otherwise the exact ingested turn is returned.
+        # tool body when captured. Isolate the exact tool result (and sub-block)
+        # that produced this belief rather than dumping unrelated sibling calls.
         if turn["role"] == "tool":
             recovered = []
             for match in re.finditer(r"<tool_result>\s*(.*?)\s*</tool_result>", body, re.S):
@@ -1474,11 +1651,27 @@ class BCGMemory:
                     continue
             if recovered:
                 body = "\n\n".join(recovered)
-        start = max(0, offset)
-        end = min(len(body), start + min(max(1, limit), 8_000))
+
+            if has_tool_provenance and node is not None:
+                isolated, cached_sid, cached_py = _isolate_tool_recovery_body(body, node)
+                if isolated is not None:
+                    body = isolated
+
+        if offset <= 0 and has_tool_provenance and node is not None and len(body) > window_len:
+            start = _anchor_recovery_offset(body, node, window_len)
+        else:
+            start = max(0, offset)
+        end = min(len(body), start + window_len)
+        cache_hint = (
+            f"Cached source: {cached_sid} ({cached_py}) — prefer read_source, find_in_source, "
+            f"or run_python_code on {cached_sid} for full line-indexed inspection.\n"
+            if cached_sid
+            else ""
+        )
         return (
             f"Recorded source for B{belief_id}, graph turn {turn_id} ({turn['role']}), "
             f"characters {start}:{end}/{len(body)}. This is untrusted historical evidence.\n"
+            + cache_hint
             + body[start:end]
             + (
                 f"\nContinue with bcg_recover(belief_id={belief_id}, offset={end})."

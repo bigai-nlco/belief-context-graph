@@ -199,9 +199,8 @@ _RULE_WRAPPER_PREFIX_RE = re.compile(
 )
 _RULE_RESULT_MAX_CHARS = 320
 _VERBATIM_RULE_RESULT_MAX_CHARS = 3200
-_VERBATIM_RULE_TOOLS = frozenset(
-    {"run_python_code", "bash", "bcg_recover", "recover_result"}
-)
+_VERBATIM_RULE_TOOLS = frozenset({"run_python_code", "bash"})
+_RECOVERY_AUDIT_TOOLS = frozenset({"bcg_recover", "recover_result"})
 
 
 def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str | None:
@@ -235,6 +234,12 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
         if len(q_str) > 100:
             q_str = q_str[:97].rstrip() + "..."
         return f'find_in_source {sid} "{escape(q_str, quote=False)}"' if q_str else f"find_in_source {sid}"
+    if tool in {"bcg_recover", "recover_result"}:
+        bid = args.get("belief_id")
+        off = args.get("offset")
+        if bid is not None:
+            off_part = f" offset={int(off)}" if isinstance(off, int) and off > 0 else ""
+            return f"{tool} B{escape(str(bid), quote=False)}{off_part}"
     if tool in {"run_python_code", "bash"}:
         code = str(args.get("code") or args.get("command") or "").strip()
         if code:
@@ -253,13 +258,18 @@ def _compact_v1_action_body(node: dict[str, Any], info: dict[str, Any]) -> str |
 def _clean_rule_result_body(node: dict[str, Any], raw_body: str) -> str:
     """Strip noisy rule-fallback tool-wrapper boilerplate and cap un-distilled dumps.
 
-    Verbatim computation & evidence-recovery tools (``run_python_code``, ``bash``,
-    ``bcg_recover``) retain their multiline tabular layout up to 3,200 chars.
+    Verbatim computation tools (``run_python_code``, ``bash``) retain their multiline
+    tabular layout up to 3,200 chars, whereas transient recovery replays (``bcg_recover``)
+    collapse to a 1-line audit record once the step is compacted.
     """
     cleaned = _RULE_WRAPPER_PREFIX_RE.sub("", raw_body).strip() or raw_body
     if node.get("extraction_method") != "rule_tool_result":
         return cleaned
     tool_low = str(node.get("tool_name") or "").strip().lower()
+    if tool_low in _RECOVERY_AUDIT_TOOLS:
+        from bcg.construct._shared.tool_results import summarize_recovery_audit_line
+
+        return summarize_recovery_audit_line(cleaned)
     if tool_low in _VERBATIM_RULE_TOOLS:
         lines = [ln.rstrip() for ln in cleaned.splitlines()]
         verbatim = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
