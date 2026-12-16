@@ -1420,3 +1420,113 @@ def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(mon
     )
     assert asst_thought_prompt is not None
     assert "table-of-contents" not in asst_thought_prompt
+
+
+def test_task_state_refresh_heartbeat_4steps_source_inspected_wakeup_and_lag_note() -> None:
+    cfg = normalize_organizer_config({
+        "enabled": True,
+        "min_turns": 3,
+        "interval_turns": 4,
+        "trigger_mode": "event",
+        "memory_control": True,
+        "context_limit_tokens": 57344,
+    })
+    cands_unread = {
+        "max_node_id": 15,
+        "all_node_ids": [1, 2, 10, 15],
+        "all_evidence_ids": [2, 10, 15],
+        "candidate_findings": [{"id": 2, "turn": 2, "role": "evidence", "text": "Preview of S1"}],
+        "cached_sources": [
+            {"source_id": "S1", "total_lines": 180, "preview_truncated": True, "inspected": False, "inspect_calls": 0}
+        ],
+        "step_profiles": [
+            {"step": s, "est_tokens": 2000, "graph_tokens": 40, "is_dead_end": False, "is_data_dense": False,
+             "last_reused_step": s, "reused_by_steps": [], "has_unresolved_contradiction": False,
+             "tools": {"web_fetch": 1}, "fact_ids": [2] if s == 1 else [], "created_sources": ["S1"] if s == 1 else [], "task_ids": []}
+            for s in range(1, 4)
+        ],
+    }
+    low_ctx = {
+        "current_tokens": 24_000,
+        "input_limit_tokens": 57_344,
+        "remaining_tokens": 33_344,
+        "recent_step_tokens": 3_000,
+        "headroom_steps": 11.1,
+        "compacted_step_ids": [],
+    }
+    org_step3 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Methodology", "status": "partial", "evidence_ids": [2], "missing_detail": "Read S1 full text"}],
+            "next_explore": "Call read_source on S1 to check methodology tables.",
+            "memory_action": {"decision": "hold", "compact_step_ids": [], "reason": "Plentiful headroom"},
+        }),
+        cands_unread,
+        assistant_turns=3,
+        trigger_reason="initial_event",
+        memory_control=True,
+        context_limit_tokens=57344,
+        context_state=low_ctx,
+    )
+    assert org_step3 is not None
+    assert org_step3["inspected_source_ids"] == []
+
+    # Heartbeat fallback aligns to interval_turns=4 (not hardcoded 6):
+    # steps_since == 3 without new events -> no wakeup; steps_since == 4 -> heartbeat_event.
+    cands_step6 = {**cands_unread, "max_node_id": 22}
+    assert should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=3, last_organized_node_id=15,
+        candidates=cands_step6, previous_organized=org_step3, context_state=low_ctx,
+    ) == (False, "no_bcg_event")
+    assert should_organize_task_state(
+        cfg, assistant_turns=7, last_organized_assistant_turn=3, last_organized_node_id=15,
+        candidates=cands_step6, previous_organized=org_step3, context_state=low_ctx,
+    ) == (True, "heartbeat_event")
+
+    # Newly deep-reading S1 via read_source/find_in_source wakes organizer immediately after cooldown (steps_since >= 2)
+    # so stale "unread S1" prompts are refreshed without premature compaction.
+    cands_inspected = {
+        **cands_unread,
+        "max_node_id": 25,
+        "cached_sources": [
+            {"source_id": "S1", "total_lines": 180, "preview_truncated": True, "inspected": True, "inspect_calls": 1}
+        ],
+    }
+    assert should_organize_task_state(
+        cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=15,
+        candidates=cands_inspected, previous_organized=org_step3, context_state=low_ctx,
+    ) == (True, "source_inspected_event")
+
+    org_step5 = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Methodology", "status": "strong", "evidence_ids": [2], "synthesis": "S1 confirms methodology [B2]."}],
+            "next_explore": "Search external benchmark dataset.",
+            "memory_action": {"decision": "compact", "compact_step_ids": [1], "reason": "Try compacting below 80%"},
+        }),
+        cands_inspected,
+        assistant_turns=5,
+        trigger_reason="source_inspected_event",
+        previous_organized=org_step3,
+        memory_control=True,
+        context_limit_tokens=57344,
+        context_state=low_ctx,
+    )
+    assert org_step5 is not None
+    assert org_step5["inspected_source_ids"] == ["S1"]
+    assert org_step5["memory_action"]["decision"] == "hold"
+    assert org_step5["memory_action"]["guardrail"] == "below_compaction_watermark"
+
+    # Once S1 is recorded in inspected_source_ids, another read on the SAME S1 does not re-trigger source_inspected_event.
+    assert should_organize_task_state(
+        cfg, assistant_turns=7, last_organized_assistant_turn=5, last_organized_node_id=25,
+        candidates={**cands_inspected, "max_node_id": 30}, previous_organized=org_step5, context_state=low_ctx,
+    ) == (False, "no_bcg_event")
+
+    # Lag-aware Next explore rendering: unadorned when lag == 0, explicit anti-repeat step span when lag >= 1.
+    snap = _sample_snapshot()
+    snap["task_state"]["organized"] = org_step3
+    fresh_txt, *_ = render_task_state(snap, None, current_step=3)
+    assert "- Next explore: Call read_source on S1 to check methodology tables.\n" in fresh_txt + "\n"
+    lag1_txt, *_ = render_task_state(snap, None, current_step=4)
+    assert "(from Step 3; skip actions already completed in Step 4 above)" in lag1_txt
+    lag2_txt, *_ = render_task_state(snap, None, current_step=5)
+    assert "(from Step 3; skip actions already completed in Steps 4-5 above)" in lag2_txt

@@ -1539,6 +1539,7 @@ def _render_organized_task_state(
         "structural trends, and comparative conclusions from high-confidence findings, and cross-check only "
         "genuinely low-confidence or conflicted items."
     )
+    lag = 0
     if type(org_step) is int and org_step > 0:
         lag = max(0, cur_step - org_step) if cur_step >= org_step else 0
         if lag == 0:
@@ -1725,7 +1726,12 @@ def _render_organized_task_state(
         edges,
     )
     if next_explore:
-        add(0, 0, 1000, [f"- Next explore: {escape(next_explore, quote=False)}"], set())
+        lag_note = ""
+        if lag == 1 and type(org_step) is int and org_step > 0:
+            lag_note = f" (from Step {org_step}; skip actions already completed in Step {cur_step} above)"
+        elif lag > 1 and type(org_step) is int and org_step > 0:
+            lag_note = f" (from Step {org_step}; skip actions already completed in Steps {org_step + 1}-{cur_step} above)"
+        add(0, 0, 1000, [f"- Next explore: {escape(next_explore, quote=False)}{lag_note}"], set())
     synthesis_angle = _replace_edge_refs(str(organized.get("synthesis_angle") or "").strip(), edges)
     if synthesis_angle:
         add(0, 0, 1001, [f"- Overall synthesis: {escape(synthesis_angle, quote=False)}"], set())

@@ -720,7 +720,8 @@ def should_organize_task_state(
         return False, "cooldown"
 
     # Model-guided event wakeup: initial setup, low headroom pressure,
-    # Graph-LLM phase_boundary flag, or periodic heartbeat fallback.
+    # Graph-LLM phase_boundary flag, newly deep-read cached source Sx,
+    # or periodic heartbeat fallback aligned to interval_turns.
     if last_organized_assistant_turn <= 0:
         return True, "initial_event"
 
@@ -751,7 +752,25 @@ def should_organize_task_state(
     if any(type(s) is int and s > last_organized_assistant_turn for s in phase_boundary_steps):
         return True, "phase_boundary_event"
 
-    if steps_since >= 6:
+    if isinstance(previous_organized, dict) and "inspected_source_ids" in previous_organized:
+        prev_inspected = {
+            str(s)
+            for s in (previous_organized.get("inspected_source_ids") or ())
+            if isinstance(s, str) and s.strip()
+        }
+        curr_inspected = {
+            str(s["source_id"])
+            for s in (candidates.get("cached_sources") or ())
+            if isinstance(s, dict)
+            and s.get("inspected")
+            and isinstance(s.get("source_id"), str)
+            and s["source_id"].strip()
+        }
+        if curr_inspected - prev_inspected:
+            return True, "source_inspected_event"
+
+    heartbeat_steps = max(3, interval)
+    if steps_since >= heartbeat_steps:
         return True, "heartbeat_event"
     return False, "no_bcg_event"
 
@@ -1315,6 +1334,15 @@ def parse_and_validate_organized_state(
         if strong_count <= prev_strong and new_evidence_count == 0:
             stagnant_cycles = int(previous_organized.get("stagnant_cycles", 0)) + 1
 
+    inspected_source_ids = sorted({
+        str(s["source_id"])
+        for s in (candidates.get("cached_sources") or ())
+        if isinstance(s, dict)
+        and s.get("inspected")
+        and isinstance(s.get("source_id"), str)
+        and s["source_id"].strip()
+    })
+
     out: dict[str, Any] = {
         "version": 1,
         "as_of_node_id": int(candidates.get("max_node_id", -1)),
@@ -1328,6 +1356,7 @@ def parse_and_validate_organized_state(
         "focus": next_explore,
         **({"synthesis_angle": synthesis_angle} if synthesis_angle else {}),
         "resolved_conflict_ids": sorted(resolved_conflicts),
+        "inspected_source_ids": inspected_source_ids,
     }
 
     if memory_control:
