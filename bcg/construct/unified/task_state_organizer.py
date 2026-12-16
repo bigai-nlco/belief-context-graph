@@ -595,9 +595,10 @@ def _summarize_working_memory(
         running_after += int(p.get("est_tokens") or 0)
 
     raw_tokens = sum(int(p.get("est_tokens") or 0) for p in raw_steps)
+    protected_tail_floor = max(1, latest_step - 2)
     cold_steps = [
         p for p in raw_steps
-        if p["step"] < latest_step
+        if p["step"] < protected_tail_floor
         and not p.get("has_unresolved_contradiction")
         and (
             bool(p.get("is_dead_end"))
@@ -655,8 +656,15 @@ def _summarize_working_memory(
         if type(cs.get("steps_since_last_compaction")) is int and cs["steps_since_last_compaction"] >= 0
         else None
     )
+    below_compaction_watermark = bool(
+        limit_tokens > 0
+        and telemetry_source == "client"
+        and current_tokens < int(limit_tokens * 0.80)
+    )
     return {
         "latest_step": latest_step,
+        "protected_tail_floor": protected_tail_floor,
+        "below_compaction_watermark": below_compaction_watermark,
         "compacted_set": compacted_set,
         "compacted_list": sorted(compacted_set),
         "raw_steps": raw_steps,
@@ -734,7 +742,7 @@ def should_organize_task_state(
         (
             headroom_steps is not None
             and headroom_steps <= 3.0
-            and wm["current_tokens"] >= int(eff_limit * 0.55)
+            and wm["current_tokens"] >= int(eff_limit * 0.80)
         )
         or wm["current_tokens"] >= int(eff_limit * 0.85)
     ):
@@ -884,6 +892,7 @@ def _format_working_memory_catalog(
         context_state=context_state,
     )
     latest_step = wm["latest_step"]
+    protected_tail_floor = wm["protected_tail_floor"]
     uncompacted_raw = wm["raw_steps"]
     downstream_raw = wm["downstream_raw"]
     cur_k = wm["current_tokens"] / 1000.0
@@ -891,7 +900,12 @@ def _format_working_memory_catalog(
     if lim_tok > 0:
         pct = round(wm["current_tokens"] / lim_tok * 100)
         rem_k = wm["remaining_tokens"] / 1000.0
-        window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
+        floor_note = (
+            ' [below 80% compaction floor — refresh <task_state> only; keep memory_action.decision="hold"]'
+            if wm["below_compaction_watermark"]
+            else ""
+        )
+        window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining){floor_note}"
         typ_part = (
             f" (typical median pace: ~{wm['median_step_tokens'] / 1000.0:.1f}K tok/step -> ~{wm['typical_headroom_steps']:.1f} typical steps)"
             if wm.get("typical_headroom_steps") is not None
@@ -909,13 +923,18 @@ def _format_working_memory_catalog(
         if wm["steps_since_last_compaction"] is not None
         else ""
     )
+    protected_label = (
+        f"Steps {protected_tail_floor}..{latest_step} are"
+        if protected_tail_floor < latest_step
+        else f"Step {latest_step} is"
+    )
     catalog_lines: list[str] = [
         window_line,
         pace_line,
         f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
         f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
         f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
-        f"latest active Step {latest_step} is ALWAYS kept raw).",
+        f"recent active {protected_label} ALWAYS kept raw).",
     ]
     for p in uncompacted_raw:
         s = p["step"]
@@ -930,6 +949,8 @@ def _format_working_memory_catalog(
         src_s = f" | src:{','.join(p['created_sources'][:4])}" if p.get("created_sources") else ""
         reused_by = p.get("reused_by_steps") or []
         heat_tags: list[str] = []
+        if s >= protected_tail_floor:
+            heat_tags.append("RECENT-TAIL(keep raw)")
         if p.get("has_unresolved_contradiction"):
             heat_tags.append("CONFLICT(keep raw)")
         if reused_by and reused_by[-1] >= max(1, latest_step - 2):
@@ -1086,9 +1107,9 @@ def build_organizer_prompt(
             "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active or data-dense raw steps stay verbatim in place.",
             "   Judge compaction timing by balancing **remaining research workload against actual remaining window capacity**, step data density, and prefix-cache cost (do NOT follow a blind fixed step-count rule):",
             "   - Raw fidelity & prefix-cache principle: verbatim history preserves full tables/nuances and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces raw text with distilled belief nodes (cached `/sources/Sx.txt` files remain accessible via `find_in_source`/`read_source` and `bcg_recover`).",
-            "   - When to `\"hold\"` (`compact_step_ids: []`): choose `\"hold\"` whenever (a) real window usage (`% used` / `remaining` tokens and `typical steps`) is still comfortable and a transient spike in `Recent step growth` came from a large page fetch rather than genuine saturation, OR (b) most `deliverables` are already `strong` and the remaining `missing`/`partial`/`contested` gaps likely require fewer exploration steps than the available headroom (never fold right before convergence just to pad extra empty headroom — doing so discards verbatim data and resets prefix cache for zero gain). Choosing `\"hold\"` still refreshes `<task_state>` immediately.",
-            "   - When to `\"compact\"`: choose `\"compact\"` only when open deliverables still require substantial multi-step exploration that will genuinely exceed the remaining token budget. Once compaction is genuinely needed, batch decisively in ONE sweep (avoid 1-2 step dribbles that repeatedly reset prefix cache) so subsequent research turns run undisturbed.",
-            "   - Step selection by information-loss priority: ALWAYS exclude the latest step and unresolved `CONFLICT` steps (unless settled via `resolved_conflict_ids`). Fold lowest-loss steps first: (1) `DEAD-END` / zero-fact steps, (2) older `cold` search or overview steps whose claims are already captured in `[Bn]` nodes (`~raw` close to `~graph`), and (3) older settled narrative steps backed by cached `Sx`. Preferentially keep `DATA-DENSE(raw>>graph)` steps (carrying rich raw tables, multi-year series, or `run_python_code` calculations) verbatim in place unless space remains critically tight after folding low-loss steps.",
+            "   - When to `\"hold\"` (`compact_step_ids: []`): choose `\"hold\"` whenever (a) real window usage is below 80% of the context limit (or `remaining` tokens / `typical steps` are still comfortable and a transient spike in `Recent step growth` came from a large page fetch rather than genuine saturation), OR (b) most `deliverables` are already `strong` and the remaining `missing`/`partial`/`contested` gaps likely require fewer exploration steps than the available headroom (never fold right before convergence just to pad extra empty headroom — doing so discards verbatim data and resets prefix cache for zero gain). Choosing `\"hold\"` still refreshes `<task_state>` immediately.",
+            "   - When to `\"compact\"`: choose `\"compact\"` only once window usage reaches >= 80% AND open deliverables still require substantial multi-step exploration that will genuinely exceed the remaining token budget. Once compaction is genuinely needed, batch decisively in ONE sweep (avoid 1-2 step dribbles that repeatedly reset prefix cache) so subsequent research turns run undisturbed.",
+            "   - Step selection by information-loss priority: ALWAYS exclude the latest 3 active steps and unresolved `CONFLICT` steps (unless settled via `resolved_conflict_ids`). Fold lowest-loss steps first: (1) `DEAD-END` / zero-fact steps, (2) older `cold` search or overview steps whose claims are already captured in `[Bn]` nodes (`~raw` close to `~graph`), and (3) older settled narrative steps backed by cached `Sx`. Preferentially keep `DATA-DENSE(raw>>graph)` steps (carrying rich raw tables, multi-year series, or `run_python_code` calculations) verbatim in place unless space remains critically tight after folding low-loss steps.",
             "   - `reason` <= 140 chars in the same language as ROOT.",
         ])
     sections.append("Never invent `[Bn]` or `[Rn]` IDs outside the lists above. Output raw JSON only.")
@@ -1319,6 +1340,7 @@ def parse_and_validate_organized_state(
             context_state=context_state,
         )
         latest_step = wm["latest_step"]
+        protected_tail_floor = wm["protected_tail_floor"]
         prev_compacted = wm["compacted_set"]
         # Recompute still-active conflict steps after honoring newly resolved conflicts.
         if active_conflicts:
@@ -1335,7 +1357,7 @@ def parse_and_validate_organized_state(
             }
         eligible_raw = {
             s for s in p_by_step
-            if s < latest_step and s not in prev_compacted and s not in conflict_steps
+            if s < protected_tail_floor and s not in prev_compacted and s not in conflict_steps
         }
 
         raw_ma = parsed.get("memory_action")
@@ -1360,10 +1382,14 @@ def parse_and_validate_organized_state(
         guardrail = ""
 
         if decision == "compact":
-            newly_compacted = list(proposed_ids)
-            if not newly_compacted:
+            if wm["below_compaction_watermark"]:
                 decision = "hold"
-                guardrail = "no_eligible_steps"
+                guardrail = "below_compaction_watermark"
+            else:
+                newly_compacted = list(proposed_ids)
+                if not newly_compacted:
+                    decision = "hold"
+                    guardrail = "no_eligible_steps"
 
         compacted_step_ids = sorted(prev_compacted | set(newly_compacted))
         out["memory_action"] = {

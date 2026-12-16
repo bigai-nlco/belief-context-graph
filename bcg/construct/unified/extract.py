@@ -449,6 +449,9 @@ Rules:
 - Use only these results; preserve exact names, dates, quantities, and versions.
 - Every fact must name its specific subject or source title. Never emit a generic
   claim such as "a tower" or combine claims from different results.
+- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow
+  table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report
+  includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
 - Skip irrelevant results and do not infer facts that the title/snippet does not state.
 - Prefer answer-relevant facts that prevent repeating this search.
 {stance_rule}- Give the single supporting search result's integer rank as source_rank; do not combine results.
@@ -607,6 +610,9 @@ Rules:
   and versions.
 - Every fact must name its specific subject or source title. Never emit a generic
   claim such as "a tower".
+- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow
+  table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report
+  includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
 - Skip irrelevant results and do not infer facts the title/snippet does not state.
 - Prefer answer-relevant facts that prevent repeating the corresponding search.
 - Return every input item_index exactly once, even when its beliefs list is empty.
@@ -886,6 +892,18 @@ Rules:
 - Prefer facts that answer the task or remove the need to re-read this text:
   findings, quantitative results, study design and population, definitions,
   and stated conclusions.
+- Substantive claims only — NEVER emit table-of-contents or topic-existence meta-descriptions
+  (e.g., "The report includes a discussion of Rule X", "The paper analyzes/examines Challenge Y",
+  or "Section 4 outlines principles for Z"). Whenever the text provides concrete definitions,
+  qualifying conditions, formulas, causal mechanisms, arguments/refutations, or named enumerations,
+  extract the substantive content itself; if an excerpt is purely a bare heading or table of
+  contents with no substantive statements yet, omit empty topic blurbs rather than creating
+  hollow meta-fact nodes.
+- Complete enumerations & defining conditions: when the text presents a numbered/named taxonomy,
+  list of principles/challenges/critiqued views, or formal metric/rule definitions, preserve all
+  named items and their exact qualifying conditions or mechanisms compactly (grouping related
+  items into 1-3 dense structured facts if needed) rather than dropping tail items or stripping
+  defining qualifiers.
 - Skip navigation, boilerplate, reference lists, and task-irrelevant text. If an
   item has nothing relevant, return an empty beliefs list for it.
 - Do not infer anything the text does not state.

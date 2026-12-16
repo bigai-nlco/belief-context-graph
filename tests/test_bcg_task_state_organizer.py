@@ -632,8 +632,9 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     assert ma["newly_compacted_step_ids"] == [2, 3]
     assert ma["compacted_step_ids"] == [2, 3]
 
-    # Resolving conflict [R2] immediately unlocks Step 4 for compaction in the same or later cycle!
-    org_resolved_conflict = parse_and_validate_organized_state(
+    # While Step 4 is still within the protected 3-step recent tail (Steps 4..6), it stays raw;
+    # once Step 7 arrives (tail becomes Steps 5..7), resolving conflict [R2] unlocks Step 4 for compaction!
+    org_still_in_tail = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [
                 {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
@@ -644,11 +645,54 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
             "memory_action": {
                 "decision": "compact",
                 "compact_step_ids": [4],
-                "reason": "Conflict R2 settled by S1 table; Step 4 can now be folded",
+                "reason": "Attempted Step 4 while still in recent 3-step tail",
             },
         }),
         candidates,
         assistant_turns=6,
+        trigger_reason="phase_boundary_event",
+        memory_control=True,
+        context_limit_tokens=53248,
+    )
+    assert org_still_in_tail is not None
+    assert org_still_in_tail["memory_action"]["decision"] == "hold"
+
+    candidates_7 = {
+        **candidates,
+        "step_profiles": [
+            *candidates["step_profiles"],
+            {
+                "step": 7,
+                "est_tokens": 900,
+                "graph_tokens": 30,
+                "is_dead_end": False,
+                "is_data_dense": False,
+                "last_reused_step": 7,
+                "reused_by_steps": [],
+                "has_unresolved_contradiction": False,
+                "tools": {"web_search": 1},
+                "fact_ids": [],
+                "created_sources": [],
+                "task_ids": [],
+            },
+        ],
+    }
+    org_resolved_conflict = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [
+                {"item": "Domain X", "status": "covered", "evidence_ids": [2, 9]},
+                {"item": "Domain Y", "status": "missing", "evidence_ids": []},
+            ],
+            "focus": "Investigate Domain Y next.",
+            "resolved_conflict_ids": [2],
+            "memory_action": {
+                "decision": "compact",
+                "compact_step_ids": [4, 5, 6, 7],
+                "reason": "Conflict R2 settled by S1 table; Step 4 can now be folded while Steps 5..7 stay raw",
+            },
+        }),
+        candidates_7,
+        assistant_turns=7,
         trigger_reason="phase_boundary_event",
         memory_control=True,
         context_limit_tokens=53248,
@@ -690,11 +734,11 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     # Client telemetry synchronization: real headroom_steps and client-compacted steps flow into
     # prompt, pressure wakeup, and monotonic compacted_step_ids without server/client drift.
     ctx_state = {
-        "current_tokens": 41_200,
+        "current_tokens": 43_200,
         "input_limit_tokens": 53_248,
-        "remaining_tokens": 12_048,
+        "remaining_tokens": 10_048,
         "recent_step_tokens": 4_800,
-        "headroom_steps": 2.5,
+        "headroom_steps": 2.1,
         "compacted_step_ids": [2],
         "steps_since_last_compaction": 3,
         "calibrated": True,
@@ -709,8 +753,8 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         "Analyze X and Y.", candidates, None, assistant_turns=6,
         memory_control=True, context_limit_tokens=53248, context_state=ctx_state,
     )
-    assert "~41.2K / 53.2K tok" in prompt_tel
-    assert "estimated headroom: ~2.5 steps before window limit" in prompt_tel
+    assert "~43.2K / 53.2K tok" in prompt_tel
+    assert "estimated headroom: ~2.1 steps before window limit" in prompt_tel
     assert "Already compacted steps: [2] (3 steps since last compaction)" in prompt_tel
     assert "- Step 2 (" not in prompt_tel  # already compacted on client -> excluded from raw catalog
 
@@ -1227,3 +1271,152 @@ def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules()
     )
     assert "S1 (240 lines, inspected 5 calls — thoroughly searched)" in prompt_exhausted
     assert "Exhausted-source & blocked-query pivot rule" in prompt_exhausted
+
+
+def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(monkeypatch) -> None:
+    from bcg.construct.unified import extract
+    from bcg.construct.unified.prompts import build_node_extraction_prompt
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        normalize_organizer_config,
+        parse_and_validate_organized_state,
+        should_organize_task_state,
+    )
+    from workflows.stateful_react_agent.bcg.messages import xml_json
+
+    cfg = normalize_organizer_config({
+        "enabled": True,
+        "min_turns": 3,
+        "trigger_mode": "event",
+        "memory_control": True,
+        "context_limit_tokens": 57344,
+    })
+    cands = {
+        "max_node_id": 20,
+        "all_node_ids": [1, 2, 10, 12],
+        "all_evidence_ids": [2, 10, 12],
+        "candidate_findings": [
+            {"id": 2, "turn": 2, "role": "evidence", "text": "Early finding A"},
+            {"id": 10, "turn": 8, "role": "evidence", "text": "Recent finding B"},
+        ],
+        "step_profiles": [
+            {"step": s, "est_tokens": 3000, "graph_tokens": 40, "is_dead_end": (s == 2), "is_data_dense": False,
+             "last_reused_step": s, "reused_by_steps": [], "has_unresolved_contradiction": False,
+             "tools": {"web_search": 1}, "fact_ids": [2] if s == 1 else [], "created_sources": [], "task_ids": []}
+            for s in range(1, 7)
+        ],
+    }
+
+    # 1) Below 80% window usage (43K / 57.3K = 75.0%): pressure_event does NOT fire,
+    #    and even on a heartbeat/phase_boundary wakeup, <task_state> updates while compaction is held!
+    below_ctx = {
+        "current_tokens": 43_000,
+        "input_limit_tokens": 57_344,
+        "remaining_tokens": 14_344,
+        "recent_step_tokens": 5_200,
+        "headroom_steps": 2.8,
+        "compacted_step_ids": [],
+    }
+    assert should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=4, last_organized_node_id=10,
+        candidates=cands, context_state=below_ctx,
+    ) == (False, "no_bcg_event")
+
+    below_prompt = build_organizer_prompt(
+        "Research fiscal rules.", cands, None, assistant_turns=6,
+        memory_control=True, context_limit_tokens=57344, context_state=below_ctx,
+    )
+    assert "below 80% compaction floor" in below_prompt
+    assert "RECENT-TAIL(keep raw)" in below_prompt
+
+    held_org = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Fiscal rules", "status": "partial", "evidence_ids": [2, 10], "synthesis": "A + B [B2, B10]."}],
+            "next_explore": "Check S3.",
+            "memory_action": {"decision": "compact", "compact_step_ids": [1, 2], "reason": "Premature compact attempt"},
+        }),
+        cands,
+        assistant_turns=6,
+        trigger_reason="heartbeat_event",
+        memory_control=True,
+        context_limit_tokens=57344,
+        context_state=below_ctx,
+    )
+    assert held_org is not None
+    assert held_org["deliverables"][0]["item"] == "Fiscal rules"
+    assert held_org["memory_action"]["decision"] == "hold"
+    assert held_org["memory_action"]["guardrail"] == "below_compaction_watermark"
+    assert held_org["memory_action"]["compacted_step_ids"] == []
+
+    # 2) At >= 80% window usage (47K / 57.3K = 82.0%): pressure_event fires, Steps 1..3 can fold, Steps 4..6 stay protected raw!
+    above_ctx = {
+        "current_tokens": 47_000,
+        "input_limit_tokens": 57_344,
+        "remaining_tokens": 10_344,
+        "recent_step_tokens": 4_200,
+        "headroom_steps": 2.5,
+        "compacted_step_ids": [],
+    }
+    assert should_organize_task_state(
+        cfg, assistant_turns=6, last_organized_assistant_turn=4, last_organized_node_id=10,
+        candidates=cands, context_state=above_ctx,
+    ) == (True, "pressure_event")
+
+    comp_org = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Fiscal rules", "status": "partial", "evidence_ids": [2, 10]}],
+            "memory_action": {"decision": "compact", "compact_step_ids": [2, 3, 4, 5, 6], "reason": "Fold old steps"},
+        }),
+        cands,
+        assistant_turns=6,
+        trigger_reason="pressure_event",
+        memory_control=True,
+        context_limit_tokens=57344,
+        context_state=above_ctx,
+    )
+    assert comp_org is not None
+    assert comp_org["memory_action"]["decision"] == "compact"
+    assert comp_org["memory_action"]["newly_compacted_step_ids"] == [2, 3]
+
+    # 3) Strictly scoped anti-meta-blurb rule: present in tool-result extraction prompts, ABSENT from assistant Thought prompt!
+    captured_prompts: list[str] = []
+
+    def _capture_llm(client, model, prompt, **kwargs):
+        captured_prompts.append(prompt)
+        return json.dumps({"items": [{"item_index": 0, "beliefs": []}]})
+
+    monkeypatch.setattr(extract.llm, "call_model", _capture_llm)
+    body_wire = xml_json(
+        "tool_result",
+        {
+            "tool_call_id": "tc1",
+            "name": "read_source",
+            "content": (
+                "Source: https://imf.org/2012.pdf\nSource ID: S3\nTitle: IMF Fiscal Frameworks\n"
+                "120 lines, 5000 characters; cached source.\n\n" + ("Bird-in-hand rule caps spending at asset yield. " * 20)
+            ),
+            "is_error": False,
+        },
+    )
+    extract.extract_body_tool_result_nodes_batch(None, "gpt-test", items=[{"content": body_wire}], mode="sentences", task="Fiscal rules")
+    search_wire = xml_json(
+        "tool_result",
+        {
+            "tool_call_id": "tc2",
+            "name": "web_search",
+            "content": "## Search Results\n[1] **IMF Paper**\nBird-in-hand rule details.\nURL: https://imf.org/2012.pdf",
+            "is_error": False,
+        },
+    )
+    extract.extract_compact_tool_result_nodes_batch(None, "gpt-test", items=[{"content": search_wire, "query": "IMF rule"}], mode="sentences")
+    assert len(captured_prompts) == 2
+    assert all("NEVER emit" in p and "table-of-contents" in p for p in captured_prompts)
+
+    asst_thought_prompt = build_node_extraction_prompt(
+        "assistant",
+        mode="sentences",
+        sentences_block="[0] I should inspect the IMF report's discussion of the Bird-in-Hand rule next.",
+        task_state_enabled=True,
+    )
+    assert asst_thought_prompt is not None
+    assert "table-of-contents" not in asst_thought_prompt

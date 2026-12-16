@@ -685,9 +685,11 @@ def resolve_semantic_targeted_steps(
             for p in (raw_profiles if isinstance(raw_profiles, list) else ())
             if isinstance(p, dict) and type(p.get("step")) is int
         }
+        protected_tail_floor = max(1, total_steps - 2)
         candidates = [s for s in range(1, total_steps) if s not in compacted]
         candidates.sort(
             key=lambda s: (
+                s >= protected_tail_floor,
                 not bool(p_by_step.get(s, {}).get("is_dead_end", False)),
                 bool(p_by_step.get(s, {}).get("has_unresolved_contradiction", False)),
                 bool(p_by_step.get(s, {}).get("is_data_dense", False)),
