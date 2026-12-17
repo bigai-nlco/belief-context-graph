@@ -31,6 +31,7 @@ def _profile_64k() -> dict[str, Any]:
             "model": "gpt-6-luna",
             "base_url": "http://127.0.0.1:9/v1",
             "api_key": "upstream-secret-key",
+            "temperature": 1.0,
             "max_tokens": 8192,
             "effort": "high",
             "reasoning_summary": "auto",
@@ -63,6 +64,7 @@ def test_codex_cli_settings_64k_alignment() -> None:
     assert parsed["model_context_window"] == 57344
     assert parsed["web_search"] == "disabled"
     assert parsed["features"]["enable_request_compression"] is False
+    assert parsed["agents"]["enabled"] is False
     assert parsed["model_providers"]["bench_proxy"]["wire_api"] == "responses"
     assert parsed["model_providers"]["bench_proxy"]["base_url"] == "http://127.0.0.1:43210/v1"
 
@@ -223,6 +225,7 @@ async def test_codex_bridge_proxy_streaming_and_usage_accounting(tmp_path: Path)
             )
             assert b"200 OK" in res1
             assert seen_upstream[0]["max_output_tokens"] == 8192
+            assert seen_upstream[0]["temperature"] == 1.0
             assert seen_upstream[0]["reasoning"]["effort"] == "high"
             assert [t.get("name") for t in seen_upstream[0]["tools"]] == ["shell"]
 

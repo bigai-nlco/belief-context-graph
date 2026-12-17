@@ -662,7 +662,7 @@ def main() -> None:
     pr.add_argument("--limit", type=int, default=0)
     pr.add_argument("--workers", type=int, default=6)
     pr.add_argument("--judge-workers", type=int, default=8)
-    pr.add_argument("--timeout", type=float, default=5400.0)
+    pr.add_argument("--timeout", type=float, default=3600.0)
     pr.add_argument("--max-turns", type=int, default=200)
     pr.add_argument("--search-calls", type=int, default=50)
     pr.add_argument("--fetch-calls", type=int, default=50)

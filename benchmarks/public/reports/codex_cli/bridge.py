@@ -250,6 +250,10 @@ class CodexBridge:
             raise ValueError(f"Unexpected model {incoming.get('model')!r} (expected {expected_model!r})")
         payload = dict(incoming)
         payload["max_output_tokens"] = int(self.settings["max_output_tokens"])
+        if self.llm.get("temperature") is not None:
+            payload["temperature"] = self.llm["temperature"]
+        if self.llm.get("top_p") is not None:
+            payload["top_p"] = self.llm["top_p"]
 
         reasoning = dict(payload.get("reasoning") or {})
         reasoning["effort"] = self.settings["reasoning_effort"]
