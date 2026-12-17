@@ -1168,11 +1168,9 @@ def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_p
         task_state_enabled=True,
     )
     mem = BCGMemory(settings, tmp_path, "scope-guide", render_style="v1")
-    assert "## 1. Epistemic Memory Model (<belief_graph> & <task_state>)" in mem.context_guide
-    assert "externally sourced `medium`" in mem.context_guide
-    assert "Source-matched retrieval & fast pivot" in mem.context_guide
-    assert "Primary-source grounding" in mem.context_guide
-    assert "## 3. Synthesis & Format Fidelity" in mem.context_guide
+    assert "<context_blocks_guide>" in mem.context_guide
+    assert "The trailing <task_state> developer message (reconcile with any newer verbatim steps)" in mem.context_guide
+    assert "never discard or label externally sourced medium-confidence facts as 'unverified'" in mem.context_guide
     for hardcoded_tool in ("web_search", "web_fetch", "read_source", "find_in_source", "run_python_code"):
         assert hardcoded_tool not in mem.context_guide
 
@@ -1567,51 +1565,75 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     assert [c["id"] for c in conflicts] == [4]
 
     mem = _make_memory(tmp_path, "semantic_targeted", input_limit=57344)
-    assert 'never discard or label externally sourced `medium` facts "unverified"' in mem.context_guide
+    assert "never discard or label externally sourced medium-confidence facts as 'unverified'" in mem.context_guide
 
     from workflows.stateful_react_agent.bcg.runtime import _with_system_memory
     from workflows.stateful_react_agent.prompts import get_react_system_prompt
 
-    legacy_tail = (
+    legacy_tail_raw = (
+        "Report benchmark contract: produce the COMPLETE research report as your final Markdown response. "
+        "Specialists must still return their findings through submit_report. "
+        "Search and fetch budgets are shared across the whole team.\n\n"
+        "RESEARCH FILESYSTEM: /sources is READ-ONLY approved source text."
+    )
+    expected_clean_tail = (
         "Report benchmark contract: produce the COMPLETE research report as your final Markdown response.\n\n"
         "RESEARCH FILESYSTEM: /sources is READ-ONLY approved source text."
     )
-    legacy_drb2 = get_react_system_prompt() + "\n\n" + legacy_tail
+    legacy_drb2 = get_react_system_prompt() + "\n\n" + legacy_tail_raw
     orig_messages = [
         {"role": "system", "content": legacy_drb2},
         {"role": "user", "content": "问题"},
     ]
-    rewritten = _with_system_memory(
+
+    # Mode A: task_contract_placement="system" (legacy BCG / Default 64K placement)
+    rewritten_sys = _with_system_memory(
         orig_messages,
         mem.context_guide,
         replace_legacy_base=True,
+        task_contract_placement="system",
     )
-    sys_out = rewritten[0]["content"]
-    user_out = rewritten[1]["content"]
-    # System prompt stays pure BCG method + general reasoning (no benchmark contract, no legacy XML wrapper, no hardcoded domain tools)
-    assert "<context_blocks_guide>" not in sys_out
+    sys_a = rewritten_sys[0]["content"]
+    user_a = rewritten_sys[1]["content"]
+    assert sys_a.startswith("In this environment you have access to a set of tools")
+    assert "ALL search queries MUST be in English" not in sys_a
+    assert "submit_report" not in sys_a
+    assert "across the whole team" not in sys_a
+    assert expected_clean_tail in sys_a
+    assert "<context_blocks_guide>" in sys_a
+    assert user_a == "问题"
+    assert _with_system_memory(rewritten_sys, mem.context_guide, replace_legacy_base=True, task_contract_placement="system")[0]["content"] == sys_a
+
+    # Mode B: task_contract_placement="user" (CLM placement)
+    rewritten_usr = _with_system_memory(
+        orig_messages,
+        mem.context_guide,
+        replace_legacy_base=True,
+        task_contract_placement="user",
+    )
+    sys_out = rewritten_usr[0]["content"]
+    user_out = rewritten_usr[1]["content"]
+    assert sys_out.startswith("In this environment you have access to a set of tools")
     assert "ALL search queries MUST be in English" not in sys_out
+    assert "submit_report" not in sys_out
     assert "Report benchmark contract" not in sys_out
     assert "RESEARCH FILESYSTEM" not in sys_out
     for hardcoded_tool in ("web_search", "web_fetch", "read_source", "find_in_source", "run_python_code"):
         assert hardcoded_tool not in sys_out
-    assert "Source-matched retrieval & fast pivot" in sys_out
-    assert "reconcile it first with any newer verbatim steps" in sys_out
-    assert "standard mainstream definition" in sys_out
-    # Task & environment contract moves verbatim to the initial user prompt (CLM-style), leaving orig_messages untouched
-    assert user_out == f"问题\n\n{legacy_tail}"
+    assert "<context_blocks_guide>" in sys_out
+    assert user_out == f"问题\n\n{expected_clean_tail}"
     assert orig_messages[1]["content"] == "问题"
-    # Idempotent if applied again
-    rewritten_twice = _with_system_memory(rewritten, mem.context_guide, replace_legacy_base=True)
+    rewritten_twice = _with_system_memory(
+        rewritten_usr, mem.context_guide, replace_legacy_base=True, task_contract_placement="user"
+    )
     assert rewritten_twice[1]["content"] == user_out
 
     snap = _sample_snapshot()
     candidates = collect_organizer_candidates(snap)
     prompt = build_organizer_prompt("Compare lidar vendor specs and election records.", candidates, None, assistant_turns=4)
     assert "own official domain/documentation" in prompt
-    assert "HTTP 403 >= 2 times" in prompt
+    assert "HTTP 403) >= 2 times" in prompt or "HTTP 403 >= 2 times" in prompt or "denied (HTTP 403)" in prompt
     assert "transient timeout" in prompt
-    assert "transient timeout" in sys_out
 
     from bcg.construct.unified.task_state import collect_failed_attempts
 
