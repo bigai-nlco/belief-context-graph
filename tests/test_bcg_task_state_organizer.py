@@ -1588,7 +1588,8 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     )
     sys_out = rewritten[0]["content"]
     user_out = rewritten[1]["content"]
-    # System prompt stays pure BCG method + general reasoning (no benchmark contract, no hardcoded domain tools)
+    # System prompt stays pure BCG method + general reasoning (no benchmark contract, no legacy XML wrapper, no hardcoded domain tools)
+    assert "<context_blocks_guide>" not in sys_out
     assert "ALL search queries MUST be in English" not in sys_out
     assert "Report benchmark contract" not in sys_out
     assert "RESEARCH FILESYSTEM" not in sys_out
