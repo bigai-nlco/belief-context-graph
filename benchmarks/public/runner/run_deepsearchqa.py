@@ -28,7 +28,7 @@ from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES, GRAPH_MODES
 
 _ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_DSQA_DIR = _ROOT / "benchmarks" / "public" / "datasets" / "DeepSearchQA"
-_PIPELINES = ("stateful-react-agent", "clm")
+_PIPELINES = ("stateful-react-agent", "clm", "codex-cli")
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -108,11 +108,12 @@ def collect_usage(trial: Path, *, mode: str = "bcg_compaction") -> dict[str, Any
         _token_usage(g["usage"].get("llm_totals", g["usage"].get("totals", g["usage"])))
         for g in graphs
     ])
-    if mode in (*GRAPH_FREE_REACT_MODES, "clm") and not graphs:
+    if mode in (*GRAPH_FREE_REACT_MODES, "clm", "codex_cli") and not graphs:
         graph_usage = {key: 0 for key in ("input_tokens", "output_tokens", "total_tokens")}
     agent_usage = _sum_usage([*agent_calls, *summary_calls])
     return {
         "agent_model_calls": len(agent_calls),
+        "compaction_summary_calls": len(summary_calls),
         "agent": agent_usage,
         "graph": graph_usage,
         "combined": _sum_usage([agent_usage, graph_usage]),
@@ -208,6 +209,15 @@ async def execute_dsqa_task(
                 from benchmarks.public.reports.clm import run_clm
 
                 state = await run_clm(policy, resolve_profile("clm", config["profile"]), config, trial)
+            elif config["pipeline"] == "codex-cli":
+                from benchmarks.public.reports.codex_cli import run_codex_cli
+
+                state = await run_codex_cli(
+                    policy,
+                    resolve_profile("codex-cli", config["profile"]),
+                    config,
+                    trial,
+                )
             else:
                 async with (session_factory or BenchmarkSession)() as session:
                     state = await session.run(
@@ -427,13 +437,23 @@ async def run_batch(args: argparse.Namespace) -> int:
         resolved = {**resolved, "agent": {**(resolved.get("agent") or {}), "context_mode": args.context_mode}}
     from workflows.stateful_react_agent.profile import resolve_context_mode
 
-    mode = "clm" if args.pipeline == "clm" else resolve_context_mode(resolved.get("agent") or {})
+    if args.pipeline == "clm":
+        mode = "clm"
+    elif args.pipeline == "codex-cli":
+        mode = "codex_cli"
+    else:
+        mode = resolve_context_mode(resolved.get("agent") or {})
     clm_extra: dict[str, Any] = {}
     if mode == "clm":
         from benchmarks.public.reports.clm import provenance
         from benchmarks.public.reports.clm import settings as clm_settings
 
         clm_extra = {"clm_runtime": provenance(), "clm_settings": clm_settings(resolved, args.max_turns)}
+    elif mode == "codex_cli":
+        from benchmarks.public.reports.codex_cli import provenance as codex_provenance
+        from benchmarks.public.reports.codex_cli import settings as codex_settings
+
+        clm_extra = {"codex_runtime": codex_provenance(), "codex_settings": codex_settings(resolved, args.max_turns)}
 
     config = {
         **clm_extra,
@@ -564,6 +584,8 @@ async def run_judge_only(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    import frontier_agent.infra.config  # noqa: F401
+
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
