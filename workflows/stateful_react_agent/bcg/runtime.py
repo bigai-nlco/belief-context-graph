@@ -209,7 +209,7 @@ class BCGSettings:
     workspace_interval: int = 4
     ingest_chunk_turns: int = 0
     expose_recover_tool: bool = True
-    task_contract_placement: str = "system"
+    task_contract_placement: str = "user"
 
     @property
     def graph_budget(self) -> int | None:
@@ -314,7 +314,7 @@ class BCGSettings:
                 name="BCG_EXPOSE_RECOVER_TOOL",
             ),
             task_contract_placement=str(
-                cfg.get("task_contract_placement", os.environ.get("BCG_TASK_CONTRACT_PLACEMENT", "system"))
+                cfg.get("task_contract_placement", os.environ.get("BCG_TASK_CONTRACT_PLACEMENT", "user"))
             ).strip().lower(),
         )
         url = urlsplit(value.url)
@@ -487,7 +487,7 @@ def _with_system_memory(
     memory: str,
     *,
     replace_legacy_base: bool = False,
-    task_contract_placement: str = "system",
+    task_contract_placement: str = "user",
 ) -> list[Message]:
     """Attach BCG system memory to a request-only copy of the first system message.
 
