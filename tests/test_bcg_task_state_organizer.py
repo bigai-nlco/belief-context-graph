@@ -1168,10 +1168,11 @@ def test_bilingual_thematic_evidence_expansion_raw_step_tags_and_guideline(tmp_p
         task_state_enabled=True,
     )
     mem = BCGMemory(settings, tmp_path, "scope-guide", render_style="v1")
-    assert "high confidence: authoritative official/scholarly source" in mem.context_guide
-    assert "medium confidence: single general-web source" in mem.context_guide
-    assert "low confidence / contested:" in mem.context_guide
-    assert "Step K [Bn, Bn->Sx, ...]" in mem.context_guide
+    assert "## 1. Epistemic Memory Model (<belief_graph> & <task_state>)" in mem.context_guide
+    assert "externally sourced `medium`" in mem.context_guide
+    assert "Source-matched search & fast pivot" in mem.context_guide
+    assert "Re-ground beyond lossy summaries" in mem.context_guide
+    assert "## 3. Pre-Delivery Reasoning Audit" in mem.context_guide
 
 
 def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules() -> None:
@@ -1564,7 +1565,28 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     assert [c["id"] for c in conflicts] == [4]
 
     mem = _make_memory(tmp_path, "semantic_targeted", input_limit=57344)
-    assert "never discard or label externally sourced medium-confidence facts as 'unverified'" in mem.context_guide
+    assert 'never discard or label externally sourced `medium` facts "unverified"' in mem.context_guide
+
+    from workflows.stateful_react_agent.bcg.runtime import _with_system_memory
+    from workflows.stateful_react_agent.prompts import get_react_system_prompt
+
+    legacy_drb2 = (
+        get_react_system_prompt()
+        + "\n\nReport benchmark contract: Specialists must still return their findings through submit_report. "
+        "/sources/<source_id>.txt is read-only.\n\nRESEARCH FILESYSTEM: /sources is READ-ONLY approved source text."
+    )
+    rewritten = _with_system_memory(
+        [{"role": "system", "content": legacy_drb2}, {"role": "user", "content": "问题"}],
+        mem.context_guide,
+        replace_legacy_base=True,
+    )
+    sys_out = rewritten[0]["content"]
+    assert "ALL search queries MUST be in English" not in sys_out
+    assert "submit_report" not in sys_out
+    assert "Report benchmark contract" not in sys_out
+    assert "READ-ONLY approved source text" in sys_out
+    assert "Source-matched search & fast pivot" in sys_out
+    assert "reconcile it first with any newer verbatim steps" in sys_out
 
     snap = _sample_snapshot()
     candidates = collect_organizer_candidates(snap)
