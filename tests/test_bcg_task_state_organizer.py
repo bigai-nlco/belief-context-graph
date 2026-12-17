@@ -1610,3 +1610,39 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     prompt = build_organizer_prompt("Compare lidar vendor specs and election records.", candidates, None, assistant_turns=4)
     assert "own official domain/documentation" in prompt
     assert "HTTP 403 >= 2 times" in prompt
+    assert "transient timeout" in prompt
+    assert "transient timeout" in sys_out
+
+    from bcg.construct.unified.task_state import collect_failed_attempts
+
+    fail_nodes = {
+        10: {
+            "id": 10, "role": "assistant", "extraction_method": "rule_tool_call",
+            "tool_call_id": "tc1", "tool_name": "web_fetch", "url": "https://data.worldbank.org/indicator/ST.INT.ARVL",
+        },
+        11: {
+            "id": 11, "role": "tool", "extraction_method": "rule_tool_result",
+            "tool_call_id": "tc1", "belief": "The web_fetch tool returned: Fetch unavailable (HTTP 403).",
+        },
+        12: {
+            "id": 12, "role": "assistant", "extraction_method": "rule_tool_call",
+            "tool_call_id": "tc2", "tool_name": "web_fetch", "url": "https://api.worldbank.org/v2/country/ALB;BIH/indicator/AG.LND.TOTL.K2",
+        },
+        13: {
+            "id": 13, "role": "tool", "extraction_method": "rule_tool_result",
+            "tool_call_id": "tc2", "belief": "The web_fetch tool returned: Fetch unavailable (ReadTimeout).",
+        },
+        14: {
+            "id": 14, "role": "assistant", "extraction_method": "rule_tool_call",
+            "tool_call_id": "tc3", "tool_name": "web_fetch", "url": "https://blocked.example.org/data",
+        },
+        15: {
+            "id": 15, "role": "tool", "extraction_method": "rule_tool_result",
+            "tool_call_id": "tc3", "belief": "[BLOCKED] This source is unavailable for this task.",
+        },
+    }
+    clusters, _ = collect_failed_attempts(fail_nodes)
+    by_id = {c["id"]: c["outcome"] for c in clusters}
+    assert by_id[10] == "denied (HTTP 403)"
+    assert by_id[12] == "transient timeout (retryable once with smaller scope)"
+    assert by_id[14] == "blocked"

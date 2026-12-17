@@ -623,6 +623,37 @@ _SELF_META_CHATTER_RE = re.compile(
 )
 _TOOL_BLOCKED_RE = re.compile(r"\[BLOCKED\]|source is unavailable|blocked for this task|unavailable for this task", re.I)
 _TOOL_FAILED_RE = re.compile(r"fetch unavailable|failed to fetch|\bHTTP [45]\d\d\b|timed out", re.I)
+_TOOL_TRANSIENT_TIMEOUT_RE = re.compile(
+    r"\b(?:ReadTimeout|ConnectTimeout|PoolTimeout|WriteTimeout|TimeoutError)\b|timed out",
+    re.I,
+)
+_TOOL_TRANSIENT_NET_RE = re.compile(
+    r"\b(?:ConnectError|RemoteProtocolError|NetworkError|ProxyError)\b|connection (?:reset|aborted|closed)",
+    re.I,
+)
+_TOOL_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(4\d\d|5\d\d)\b", re.I)
+
+
+def _classify_failed_tool_outcome(body: str) -> str:
+    """Distinguish permanent policy/access refusals from retryable transient timeouts or network errors."""
+    if _TOOL_BLOCKED_RE.search(body):
+        return "blocked"
+    if m := _TOOL_HTTP_STATUS_RE.search(body):
+        code = int(m.group(1))
+        if code in {401, 403, 451}:
+            return f"denied (HTTP {code})"
+        if code in {404, 410}:
+            return f"not found (HTTP {code})"
+        if code == 429 or 500 <= code < 600:
+            return f"transient server/rate error (HTTP {code} — retryable once)"
+        return f"failed (HTTP {code})"
+    if _TOOL_TRANSIENT_TIMEOUT_RE.search(body):
+        return "transient timeout (retryable once with smaller scope)"
+    if _TOOL_TRANSIENT_NET_RE.search(body):
+        return "transient network error (retryable once)"
+    if _TOOL_FAILED_RE.search(body):
+        return "failed"
+    return ""
 
 _INVENTORY_WORDS = frozenset({
     "belief", "graph", "current", "knowledge", "base", "includes", "include", "including", "contains",
@@ -721,7 +752,7 @@ _ORGANIZED_SECTIONS = (
     "### Open contradictions & claims to verify",
     "### Earlier findings outside current window",
     "### Cached sources (query with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
-    "### Recent blocked / failed attempts (do not repeat as-is)",
+    "### Recent blocked / failed attempts (do not repeat blocked/403/404; transient timeouts may be retried once with smaller scope)",
 )
 
 _HIGH_CONF_BOUND = 0.70
@@ -1158,11 +1189,7 @@ def collect_failed_attempts(
         body = str(n.get("belief") or "")
         if n.get("role") != "tool" or n.get("tool_call_id") not in calls:
             continue
-        outcome = (
-            "blocked" if _TOOL_BLOCKED_RE.search(body)
-            else "failed" if _TOOL_FAILED_RE.search(body)
-            else ""
-        )
+        outcome = _classify_failed_tool_outcome(body)
         aid = calls[n["tool_call_id"]]
         action = nodes[aid]
         tname = str(action.get("tool_name") or "tool")
