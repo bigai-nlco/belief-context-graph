@@ -19,10 +19,15 @@ dropped and malformed responses fall back cleanly without failing the turn.
 """
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
 import re
+import sys
+import time
 from collections import Counter
 from collections.abc import Collection
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -656,15 +661,9 @@ def _summarize_working_memory(
         if type(cs.get("steps_since_last_compaction")) is int and cs["steps_since_last_compaction"] >= 0
         else None
     )
-    below_compaction_watermark = bool(
-        limit_tokens > 0
-        and telemetry_source == "client"
-        and current_tokens < int(limit_tokens * 0.80)
-    )
     return {
         "latest_step": latest_step,
         "protected_tail_floor": protected_tail_floor,
-        "below_compaction_watermark": below_compaction_watermark,
         "compacted_set": compacted_set,
         "compacted_list": sorted(compacted_set),
         "raw_steps": raw_steps,
@@ -739,13 +738,15 @@ def should_organize_task_state(
     )
     eff_limit = wm["limit_tokens"]
     headroom_steps = wm["headroom_steps"]
-    if eff_limit > 0 and (
-        (
-            headroom_steps is not None
-            and headroom_steps <= 3.0
-            and wm["current_tokens"] >= int(eff_limit * 0.80)
-        )
-        or wm["current_tokens"] >= int(eff_limit * 0.85)
+    typical_headroom = wm["typical_headroom_steps"]
+    realistic_pace = max(500, wm["median_step_tokens"], round(wm["recent_step_tokens"] * 0.45))
+    realistic_steps_left = wm["remaining_tokens"] / realistic_pace if eff_limit > 0 else None
+    if (
+        eff_limit > 0
+        and headroom_steps is not None
+        and headroom_steps <= 3.5
+        and (typical_headroom is None or typical_headroom <= 6.0 or (realistic_steps_left is not None and realistic_steps_left <= 6.0))
+        and (typical_headroom is None or typical_headroom <= 8.0)
     ):
         return True, "pressure_event"
 
@@ -919,33 +920,33 @@ def _format_working_memory_catalog(
     if lim_tok > 0:
         pct = round(wm["current_tokens"] / lim_tok * 100)
         rem_k = wm["remaining_tokens"] / 1000.0
-        floor_note = (
-            ' [below 80% compaction floor — refresh <task_state> only; keep memory_action.decision="hold"]'
-            if wm["below_compaction_watermark"]
-            else ""
-        )
-        window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining){floor_note}"
-        typ_part = (
-            f" (typical median pace: ~{wm['median_step_tokens'] / 1000.0:.1f}K tok/step -> ~{wm['typical_headroom_steps']:.1f} typical steps)"
-            if wm.get("typical_headroom_steps") is not None
-            else ""
-        )
+        window_line = f"Context window: ~{cur_k:.1f}K / {lim_tok / 1000.0:.1f}K tok (~{pct}% used, ~{rem_k:.1f}K remaining)"
+        ths = wm.get("typical_headroom_steps")
+        hs = wm.get("headroom_steps")
+        if ths is not None and hs is not None and abs(ths - hs) >= 0.2:
+            lo_h, hi_h = (hs, ths) if hs <= ths else (ths, hs)
+            headroom_span = f"~{lo_h:.1f}–{hi_h:.1f} steps before window limit"
+        elif hs is not None:
+            headroom_span = f"~{hs:.1f} steps before window limit"
+        else:
+            headroom_span = "unknown"
         pace_line = (
-            f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step -> "
-            f"estimated headroom: ~{wm['headroom_steps']:.1f} steps before window limit{typ_part}"
+            f"Step token pace: recent ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step, "
+            f"typical median ~{wm['median_step_tokens'] / 1000.0:.1f}K tok/step -> "
+            f"estimated headroom: {headroom_span}"
         )
     else:
         window_line = f"Context window: ~{cur_k:.1f}K tok"
-        pace_line = f"Recent step growth: ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step"
+        pace_line = f"Step token pace: recent ~{wm['recent_step_tokens'] / 1000.0:.1f}K tok/step"
     since_part = (
         f" ({wm['steps_since_last_compaction']} steps since last compaction)"
         if wm["steps_since_last_compaction"] is not None
         else ""
     )
     protected_label = (
-        f"Steps {protected_tail_floor}..{latest_step} are"
+        f"Steps {protected_tail_floor}..{latest_step}"
         if protected_tail_floor < latest_step
-        else f"Step {latest_step} is"
+        else f"Step {latest_step}"
     )
     catalog_lines: list[str] = [
         window_line,
@@ -953,7 +954,7 @@ def _format_working_memory_catalog(
         f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
         f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
         f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
-        f"recent active {protected_label} ALWAYS kept raw).",
+        f"recent active {protected_label} kept raw).",
     ]
     for p in uncompacted_raw:
         s = p["step"]
@@ -991,6 +992,58 @@ def _format_working_memory_catalog(
     return catalog_lines
 
 
+def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
+    """Build the pure static system prompt for TSG Organizer (100% cacheable across turns and tasks)."""
+    lines: list[str] = [
+        "You are the Belief Context Graph (BCG) Reasoning & Synthesis Advisor for a long-horizon research agent.",
+        "BCG provides structured epistemic signals over the agent's findings: propagated confidence (`high >= 0.70`, `medium 0.50-0.69`, `low < 0.50`), source authority (`primary_official`, `scholarly_publisher`, `encyclopedia`, `general_web`, `community`, `assistant`), independent external source count (`indep_src`), cached full-text source status (`Sx`), and conflict-taint chains (`TAINTED_BY:[Rn]`).",
+        "",
+        "Your job has three coupled responsibilities:" if memory_control else "Your job has two coupled responsibilities:",
+        "1. Audit true coverage of the user request (`ROOT`) without premature closure or unproductive looping.",
+        "2. Connect verified cross-step `[Bn]` findings into explicit causal mechanisms, structural trends, and comparative trade-offs.",
+    ]
+    if memory_control:
+        lines.append("3. Manage working memory by deciding when and which settled steps to fold into `<belief_graph>` blocks.")
+    lines.extend([
+        "",
+        "## CORE EPISTEMIC & OPERATIONAL PRINCIPLES",
+        "- **Rigorous Closure (`\"strong\"` vs `\"partial\"`)**: Mark a deliverable `\"strong\"` ONLY when:",
+        "  (a) every requested sub-dimension, entity/cohort, temporal bound, and strict eligibility qualifier in `ROOT` for that deliverable is explicitly verified (never inferred from surface snippets alone);",
+        "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict;",
+        "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`); and",
+        "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
+        "  Otherwise keep `\"partial\"` and name the highest-value open check.",
+        "- **Stop-Loss & Pivot Discipline**:",
+        "  - Once a cached source `Sx` is marked `thoroughly searched` (`>= 4` inspection calls), treat missing details as absent from `Sx` and never ask to query `Sx` again.",
+        "  - Once a target host or query pattern has failed `>= 2` times with permanent refusal/absence (`blocked`, `denied (HTTP 403)`, `not found (HTTP 404)`), never ask to retry it; pivot to alternative authoritative public sources (or mark `\"strong\"` if consistent reputable public sources already establish the answer). Only a single `transient timeout` or transient network/server error may be retried once with narrower scope.",
+        "  - Mark `\"blocked\"` (stop-loss) only after `>= 3` failed/blocked attempts for the same unavailable source/dataset with no viable public alternative (or `>= 2` stagnant cycles on the same unobtainable item), so the agent records the limitation objectively and moves on.",
+        "- **Constructive Synthesis**: Treat untainted external `medium`-confidence institutional, company, or single-study empirical facts as valid citable evidence (having `indep_src=1` is normal for a specific study or entity's own primary documentation). Connect evidence into concrete domain conclusions; never output generic meta-disclaimers (e.g., \"do not generalize\" or \"avoid concluding\").",
+        "",
+        "## OUTPUT FORMAT",
+        "Return ONLY one valid raw JSON object with these exact keys (all natural-language strings MUST use the SAME language as `ROOT`; never invent `[Bn]` or `[Rn]` IDs outside the provided lists):",
+        "1. `\"deliverables\"`: array of 3 to 7 checkable knowledge, data, or analytical deliverables required by `ROOT` (keep decomposition stable when `PREVIOUS ORGANIZED STATE` is given; never list formatting or section-layout instructions as deliverables).",
+        "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
+        "   - `\"evidence_ids\"`: 3 to 8 strongest supporting `[Bn]` IDs.",
+        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — stating concrete causal mechanisms, trends, or comparative differences (never bare `R...` IDs).",
+        "   - `\"status\"`: `\"strong\"`, `\"partial\"`, `\"contested\"` (active external conflict or `TAINTED_BY` premise; retire conflicts caused solely by an early unbacked `assistant` guess `indep_src=0` or an unobtainable `>= 2-3x` blocked source), `\"missing\"` (untried), or `\"blocked\"`.",
+        "   - `\"missing_detail\"` (`<= 120` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
+        "2. `\"verify_finding_ids\"`: array of 0 to 3 high-impact fragile `[Bn]` IDs strictly limited to `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or unbacked `assistant` numerical guesses (`indep_src=0`). Never flag untainted `high`-confidence or valid external `medium`-confidence facts.",
+        "3. `\"backbone_finding_ids\"`: array of 0 to 8 highest-value `[Bn]` IDs (authoritative facts and cross-step conclusions, especially from earlier steps) forming the analytical backbone.",
+        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread primary `Sx`, verifying an open qualifier/mechanism, or pivoting to an alternative source). Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
+        "5. `\"synthesis_angle\"` (`<= 220` chars): overarching cross-deliverable analytical spine naming the core causal chain, structural trend, or comparative framework once verified findings exist (populate even while `\"next_explore\"` is active).",
+        "6. `\"resolved_conflict_ids\"`: array of integer `[Rn]` IDs from `UNRESOLVED CONFLICTS` settled by newer authoritative evidence, where one side was an unbacked `assistant` guess (`indep_src=0`), or tied to a permanently blocked/403 source (`[]` if none).",
+    ])
+    if memory_control:
+        lines.extend([
+            "7. `\"memory_action\"`: `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}` (`reason <= 140` chars).",
+            "   Autonomously balance **remaining research workload vs. remaining window headroom**, **step information loss**, and **prefix-cache invalidation (`downstream_raw`)**:",
+            "   - Choose `\"hold\"` (`compact_step_ids: []`) when remaining window headroom comfortably covers the exploration still needed for open deliverables, OR when research is nearly complete (within ~1–2 steps of final synthesis, where folding would discard verbatim detail and invalidate prefix cache for no gain).",
+            "   - Choose `\"compact\"` when open deliverables still require multi-step exploration/reading that approaches or exceeds remaining headroom, OR when a distinct exploration sub-phase has cleanly settled and folding low-loss steps prevents mid-analysis overflow. Batch settled steps decisively in ONE sweep rather than 1–2 step dribbles that repeatedly break prefix cache.",
+            "   - Step priority (NEVER select the latest 3 active steps or steps with active unresolved conflicts): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search steps already captured in `[Bn]` (`~raw` close to `~graph`), then (3) older settled steps backed by cached `Sx`. Keep `DATA-DENSE(raw>>graph)` steps (rich verbatim tables, multi-year series, or computation outputs) raw unless space remains critically tight after folding low-loss steps.",
+        ])
+    return "\n".join(lines)
+
+
 def build_organizer_prompt(
     original_task: str,
     candidates: dict[str, Any],
@@ -1001,6 +1054,7 @@ def build_organizer_prompt(
     context_limit_tokens: int = 0,
     context_state: dict[str, Any] | None = None,
 ) -> str:
+    """Build the dynamic user prompt containing current BCG state (ordered most-stable first)."""
     prev_state, prev_stagnant = _extract_previous_state_summary(previous_organized)
 
     tool_counts = candidates.get("tool_counts") or {}
@@ -1010,21 +1064,21 @@ def build_organizer_prompt(
     )
 
     sections: list[str] = [
-        "You are the global Belief Context Graph (BCG) Reasoning & Synthesis Advisor for a long-horizon Deep Research agent.",
-        "Unlike raw linear chat history, BCG gives you propagated confidence scores (`high >= 0.70`, `medium 0.50-0.69`, `low < 0.50`), source authority categories (`primary_official`, `scholarly_publisher`, `general_web`, `assistant`), independent external source counts (`indep_src`), and conflict-tainted downstream dependency chains (`TAINTED_BY:[Rn]`).",
-        "Use these graph-level signals for TWO balanced goals: (1) help the agent resolve genuine factual gaps, unread primary sources, low-confidence guesses, and active `[Rn]` contradictions; and (2) catalyze deep analytical synthesis by connecting high-confidence cross-step findings into explicit causal mechanisms, structural trends, and comparative insights — NEVER acting as an over-skeptical critic that discourages drawing reasoned domain conclusions.",
-        "",
         "## ORIGINAL USER REQUEST (ROOT)",
         _bounded_root(original_task),
-        "",
-        f"## EXECUTION PROGRESS METRICS\n{budget_summary}",
     ]
     if prev_state:
         sections.extend([
             "",
-            "## PREVIOUS ORGANIZED STATE (keep deliverable decomposition stable; update incrementally)",
+            "## PREVIOUS ORGANIZED STATE",
             json.dumps(prev_state, ensure_ascii=False),
         ])
+
+    sections.extend([
+        "",
+        "## EXECUTION PROGRESS",
+        budget_summary,
+    ])
 
     finding_lines = _format_finding_candidate_lines(
         candidates.get("candidate_findings") or [],
@@ -1032,7 +1086,7 @@ def build_organizer_prompt(
     )
     sections.extend([
         "",
-        "## CANDIDATE FINDINGS (BCG confidence, authority, independent corroboration, and conflict tainting)",
+        "## CANDIDATE FINDINGS",
         *(finding_lines or ["(none yet)"]),
     ])
 
@@ -1070,7 +1124,7 @@ def build_organizer_prompt(
         ])
     sections.extend([
         "",
-        "## RECENT BLOCKED OR FAILED TOOL ATTEMPTS",
+        "## RECENT FAILED OR BLOCKED ATTEMPTS",
         *(
             [
                 f"- [B{a['id']}] (+{a['extra_count']} similar) {a['tool']}: \"{a['target']}\" -> {a['outcome']}"
@@ -1081,7 +1135,7 @@ def build_organizer_prompt(
             or ["(none)"]
         ),
         "",
-        "## RECENT TOOL CALLS",
+        "## RECENT ACTIONS",
         *([f"- {line}" for line in candidates.get("recent_actions") or ()] or ["(none)"]),
     ])
 
@@ -1094,44 +1148,10 @@ def build_organizer_prompt(
         )
         sections.extend([
             "",
-            "## UNCOMPACTED RAW STEPS (Working Memory State & Step Catalog)",
+            "## UNCOMPACTED RAW STEPS (Working Memory Ledger)",
             *catalog_lines,
         ])
 
-    sections.extend([
-        "",
-        "## INSTRUCTIONS & STRICT GROUNDING RULES",
-        "Return ONLY one valid JSON object with these exact keys:",
-        "1. `deliverables`: array of 3 to 7 research & analytical deliverables required by ROOT, in the SAME language as ROOT.",
-        "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
-        "   - ONLY list checkable knowledge, data, or analytical dimensions — NEVER turn report-formatting, section-organization, or writing-style instructions (e.g., \"organize into two parts\") into a deliverable.",
-        "   - Keep the decomposition stable across updates when PREVIOUS ORGANIZED STATE is provided, and cite the 3 to 8 strongest anchor `[Bn]` IDs per deliverable in `evidence_ids` (the renderer automatically expands and indexes connected cross-step `[Bn]` details under each deliverable).",
-        "   - Populate `\"synthesis\"` (`<= 240` chars, same language as ROOT) for EVERY deliverable whose status is `\"strong\"`, `\"partial\"`, or `\"contested\"`: write the cross-step analytical takeaway connecting `[Bn]` findings across steps for THIS deliverable — highlighting concrete comparative differences, structural/temporal trends, or causal mechanisms (cite supporting `[Bn]` IDs explicitly; NEVER write generic filler, `[Rn]` edge codes, or \"do not generalize\" disclaimers; use `\"\"` only when status is `\"missing\"` or `\"blocked\"` without substantive evidence).",
-        "   - Mark `\"strong\"` ONLY when ALL core requested sub-dimensions for this deliverable — including key named institutions, policy/technical frameworks, databases, representative cases, comparative dimensions, and primary empirical evidence — are substantively covered by `high`-confidence (`primary_official`/`scholarly_publisher`) or authoritative subject-primary/corroborated `medium`-confidence empirical findings without active external contradictions, AND both anti-premature-closure checks pass:",
-        "     (a) **Quantitative / statistical definition cross-check (`indep_src` & `host`)**: For deliverables centered on macro/industry statistics, multi-year quantitative series, market/fiscal figures, or cross-country/cross-institution comparisons, do NOT mark `\"strong\"` when figures rely solely on a single secondary aggregator/compilation portal (e.g., `ourworldindata.org`, `statista.com`, `macrotrends.net`, news/blog summaries) or a single uncross-checked measurement definition (`indep_src=1` from one `host`) without checking the primary official statistical agency/yearbook/database (e.g., World Bank WDI, UN/OECD/IMF, National Bureau of Statistics, ministry communiqués/filings) for definition alignment (such as total arrivals vs overnight visitors, consolidated vs parent-only, full-scope vs above-scale). Keep `\"partial\"` until cross-checked against a primary official source or until RECENT TOOL CALLS / FAILED ATTEMPTS confirms a targeted cross-check search was already tried and no alternative official series exists. (Exceptions that MAY be marked `\"strong\"` directly without artificial government-yearbook padding: (i) a specific single study, statute, or primary filing explicitly asked for by ROOT, or standard textbook/consensus definitions; (ii) a specific company, manufacturer, product, open-source project, or non-governmental organization's own official domain/documentation or >= 2 consistent independent reliable sources covering its own specs/facts; (iii) when the target government/official portal has already failed or hit HTTP 403 >= 2 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS — or only exposed an unreadable binary cache such as raw `.xlsx`/ZIP bytes — and consistent reputable public sources such as complete encyclopedia/academic/media records already establish the exact answer without external conflict.)",
-        "     (b) **Unread primary cached-source check (`src=Sx[unread]` / `preview only — unread`)**: Do NOT mark `\"strong\"` while a high-value readable text primary official report, statute, filing, or long data table `Sx` directly serving this deliverable remains `preview only — unread` (meaning only the truncated `web_fetch` preview was seen and `read_source` / `find_in_source` has not yet inspected its full tables, methodology notes, or later sections; ignore unreadable binary/garbled `.xlsx`/ZIP caches). Keep `\"partial\"` and point `missing_detail` to inspecting `Sx`.",
-        "   - Mark `\"partial\"` when high-level or single-portal evidence exists yet concrete requested sub-dimensions, primary official statistical definition cross-checks, specific named entities/frameworks/databases, unread primary cached sources (`preview only — unread` / `src=Sx[unread]`), or core comparative mechanisms are still open (`missing_detail` <= 120 chars naming ONE concrete primary official source/definition check, entity, or unread `Sx` section to search or read next). **Exhausted-source & blocked-query pivot rule**: once a cached source `Sx` is marked `inspected N calls — thoroughly searched` (`N >= 4`) or confirmed to be an unreadable binary/garbled blob, any historical series, city/entity breakdown, or sub-dimension still absent from CANDIDATE FINDINGS does NOT exist in `Sx` — NEVER tell `missing_detail` or `next_explore` to keep querying that exhausted/binary `Sx`, and NEVER tell `missing_detail` or `next_explore` to keep retrying an official site that already returned permanent `blocked`/`denied (HTTP 403)`/`not found (HTTP 404)` >= 2 times when consistent public sources already verify the answer (whereas if a primary official endpoint failed only once due to a `transient timeout` or `transient server/network error` on a multi-item batch request, you MAY suggest retrying once with a narrower per-entity/smaller scope); instead either mark `\"strong\"` if verified by consistent public sources or pivot to external alternative open sources. NEVER write prohibitive disclaimers like \"prevalence is not established\", \"do not generalize\", or \"avoid concluding X\".",
-        "   - Mark `\"contested\"` when an active unresolved conflict between externally backed findings or `TAINTED_BY` premise directly affects this deliverable (`missing_detail` names the conflicting `[Bn]` claims and what to verify — never write bare `R...` edge numbers). If one side of a conflict is merely an early unbacked `assistant` guess (`indep_src=0`) superseded by external evidence, or if the conflict depends solely on a source/roster that already failed or hit 403/paywalls >= 2-3 times in RECENT BLOCKED OR FAILED TOOL ATTEMPTS, do NOT keep it `\"contested\"` — retire it via `resolved_conflict_ids`.",
-        "   - Mark `\"missing\"` when not yet addressed or still obtainable via untried sources/code (`missing_detail` <= 120 chars).",
-        "   - Mark `\"blocked\"` (stop-loss) once RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows >= 3 failed/blocked attempts for the same paywalled roster, dataset, or document with NO alternative public source covering the answer (or the same gap persisted unchanged across >= 2 stagnant cycles); objectively state what is unavailable so the report notes the limitation cleanly and the agent redirects effort to higher-value dimensions.",
-        "2. `verify_finding_ids`: array of 0 to 3 highest-impact integer `[Bn]` IDs from CANDIDATE FINDINGS that are genuinely fragile — strictly `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or uncorroborated `assistant` numerical estimates (`indep_src=0`) — and need cross-checking. Return `[]` if none; NEVER flag untainted `high`-confidence nodes, externally sourced company/official-product `medium`-confidence specs, reputable single-paper empirical studies (having `indep_src=1` is normal for a specific study), standard textbook definitions, or requested policy designs.",
-        "3. `backbone_finding_ids`: array of 0 to 8 highest-value integer `[Bn]` IDs from CANDIDATE FINDINGS (`high`-confidence primary/scholarly facts, verified `medium`-confidence empirical anchors, or key cross-step analytical insights, especially from earlier/compacted steps) that form the core reasoning backbone for final synthesis.",
-        "4. `next_explore`: single concise actionable exploration target (<= 200 chars, same language as ROOT) naming the 1–2 highest-information-gain concrete search or deep-read actions while any core deliverable remains `missing`/`partial`/`contested`, quantitative series still rely on a single uncross-checked aggregator/definition without primary official verification, high-value readable `preview only — unread` primary `Sx` sources remain uninspected (specify `find_in_source` / `read_source` on `Sx`), or key frameworks/databases/agencies mentioned in snippets have not yet been investigated. **Pivot away from exhausted `Sx` and blocked query templates**: NEVER ask to re-search an `Sx` already marked `thoroughly searched` (`>= 4` calls) or binary/unreadable, NEVER ask to keep retrying a government/official host that already returned permanent `blocked` / `denied (HTTP 403)` / `not found (HTTP 404)` >= 2 times when consistent public records already answer the question (if an official endpoint failed only once with a `transient timeout` or `transient server/network error` on a batch request, retrying once with smaller per-entity scope is allowed), and when RECENT BLOCKED OR FAILED TOOL ATTEMPTS shows repeated `blocked` `web_search` queries sharing a broad keyword bundle, pivot to shorter per-entity/per-year queries or alternative official domains (e.g., government statistical communiqués `site:gov.cn`, ministry/municipal releases, or open statistical compendia). Return `\"\"` ONLY once core deliverables genuinely pass all `strong` checks and key readable primary `Sx` sources are inspected. NEVER keep chasing a paywalled/blocked item after >= 3 failures, and NEVER command the agent to stop searching early.",
-        "5. `synthesis_angle`: single concise analytical synthesis spine (<= 220 chars, same language as ROOT) — ALWAYS populate once meaningful `high`- or verified `medium`-confidence findings exist (EVEN while `next_explore` is still active!), explicitly naming the key causal mechanisms, structural trends, and cross-dimension comparisons connecting verified evidence across steps so the agent always has clear analytical scaffolding whenever it writes. NEVER issue \"do not generalize / avoid concluding\" cautions.",
-        "6. `resolved_conflict_ids`: array of integer `[R...]` IDs from UNRESOLVED CONFLICTS that have been settled by newer authoritative/external findings, where one side was merely an earlier unbacked `assistant` guess (`indep_src=0`) refuted by external tool evidence, or proved unresolvable due to >= 2-3 failed/blocked attempts on a 403/paywalled source (return `[]` if none).",
-    ])
-    if memory_control:
-        sections.extend([
-            "7. `memory_action`: object `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}`.",
-            "   Autonomously decide whether to leave the live raw transcript intact (`\"hold\"`) or fold selected steps from UNCOMPACTED RAW STEPS into immutable `<belief_graph>` blocks (`\"compact\"`). Non-contiguous targeted selection is supported so active or data-dense raw steps stay verbatim in place.",
-            "   Judge compaction timing by balancing **remaining research workload against actual remaining window capacity**, step data density, and prefix-cache cost (do NOT follow a blind fixed step-count rule):",
-            "   - Raw fidelity & prefix-cache principle: verbatim history preserves full tables/nuances and keeps KV-cache prefixes intact, whereas folding an earlier step invalidates prefix reuse for EVERY uncompacted step after it (`downstream_raw`) and replaces raw text with distilled belief nodes (cached `/sources/Sx.txt` files remain accessible via `find_in_source`/`read_source` and `bcg_recover`).",
-            "   - When to `\"hold\"` (`compact_step_ids: []`): choose `\"hold\"` whenever (a) real window usage is below 80% of the context limit (or `remaining` tokens / `typical steps` are still comfortable and a transient spike in `Recent step growth` came from a large page fetch rather than genuine saturation), OR (b) most `deliverables` are already `strong` and the remaining `missing`/`partial`/`contested` gaps likely require fewer exploration steps than the available headroom (never fold right before convergence just to pad extra empty headroom — doing so discards verbatim data and resets prefix cache for zero gain). Choosing `\"hold\"` still refreshes `<task_state>` immediately.",
-            "   - When to `\"compact\"`: choose `\"compact\"` only once window usage reaches >= 80% AND open deliverables still require substantial multi-step exploration that will genuinely exceed the remaining token budget. Once compaction is genuinely needed, batch decisively in ONE sweep (avoid 1-2 step dribbles that repeatedly reset prefix cache) so subsequent research turns run undisturbed.",
-            "   - Step selection by information-loss priority: ALWAYS exclude the latest 3 active steps and unresolved `CONFLICT` steps (unless settled via `resolved_conflict_ids`). Fold lowest-loss steps first: (1) `DEAD-END` / zero-fact steps, (2) older `cold` search or overview steps whose claims are already captured in `[Bn]` nodes (`~raw` close to `~graph`), and (3) older settled narrative steps backed by cached `Sx`. Preferentially keep `DATA-DENSE(raw>>graph)` steps (carrying rich raw tables, multi-year series, or `run_python_code` calculations) verbatim in place unless space remains critically tight after folding low-loss steps.",
-            "   - `reason` <= 140 chars in the same language as ROOT.",
-        ])
-    sections.append("Never invent `[Bn]` or `[Rn]` IDs outside the lists above. Output raw JSON only.")
     return "\n".join(sections)
 
 
@@ -1411,14 +1431,10 @@ def parse_and_validate_organized_state(
         guardrail = ""
 
         if decision == "compact":
-            if wm["below_compaction_watermark"]:
+            newly_compacted = list(proposed_ids)
+            if not newly_compacted:
                 decision = "hold"
-                guardrail = "below_compaction_watermark"
-            else:
-                newly_compacted = list(proposed_ids)
-                if not newly_compacted:
-                    decision = "hold"
-                    guardrail = "no_eligible_steps"
+                guardrail = "no_eligible_steps"
 
         compacted_step_ids = sorted(prev_compacted | set(newly_compacted))
         out["memory_action"] = {
@@ -1442,6 +1458,102 @@ def parse_and_validate_organized_state(
         ]
 
     return out
+
+
+def _call_organizer_model(
+    client: Any,
+    model: str,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.0,
+    max_tokens: int | None = None,
+    retries: int = 3,
+    backoff: float = 2.0,
+    usage_label: str | None = None,
+    reasoning_effort: str | None = None,
+) -> str:
+    """Invoke chat completions with separated `[system, user]` messages while preserving test seams."""
+    call_fn = getattr(llm, "call_model", None)
+    is_monkeypatched = call_fn is not None and getattr(call_fn, "__module__", "") != "bcg.construct.unified.llm"
+    if is_monkeypatched or not hasattr(client, "chat"):
+        extra_kw: dict[str, Any] = {}
+        if call_fn is not None:
+            sig = inspect.signature(call_fn)
+            if "system_prompt" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                extra_kw["system_prompt"] = system_prompt
+        return llm.call_model(
+            client,
+            model,
+            user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retries=retries,
+            backoff=backoff,
+            usage_label=usage_label,
+            reasoning_effort=reasoning_effort,
+            **extra_kw,
+        )
+
+    configured_temperature = getattr(client, getattr(llm, "_CLIENT_TEMPERATURE_ATTRIBUTE", "_bcg_model_temperature"), None)
+    if "qwen" in model.casefold() and isinstance(configured_temperature, (int, float)):
+        temperature = float(configured_temperature)
+    norm_temp = llm._normalize_temperature_for_model(model, temperature)
+    if model.lower().startswith("gpt-6") and norm_temp is not None:
+        norm_temp = 1
+    eff_effort = llm.resolve_reasoning_effort(model, reasoning_effort)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if "qwen" in model.casefold():
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": eff_effort != "none"}}
+    else:
+        kwargs["reasoning_effort"] = eff_effort
+    if norm_temp is not None:
+        kwargs["temperature"] = norm_temp
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+
+    full_audit_text = f"{system_prompt}\n\n{user_prompt}"
+    with contextlib.suppress(Exception):
+        llm._log_prompt(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "model": model,
+                "label": usage_label,
+                "max_tokens": max_tokens,
+                "temperature": norm_temp,
+                "reasoning_effort": eff_effort,
+                "system_prompt_len": len(system_prompt),
+                "prompt_len": len(user_prompt),
+                "system_prompt": system_prompt,
+                "prompt": user_prompt,
+            }
+        )
+    create_with_charge = getattr(llm, "create_chat_with_charge", None)
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            if callable(create_with_charge):
+                resp, charge = create_with_charge(client, kwargs)
+                llm._record_usage(resp, model=model, prompt=full_audit_text, label=usage_label, charge=charge)
+            else:
+                resp = client.chat.completions.create(**kwargs)
+                llm._record_usage(resp, model=model, prompt=full_audit_text, label=usage_label)
+            return resp.choices[0].message.content or ""
+        except Exception as e:
+            last_err = e
+            print(f"    [retry {attempt + 1}/{retries}] {type(e).__name__}: {e}", file=sys.stderr)
+            if attempt < retries - 1:
+                time.sleep(backoff**attempt)
+    raise RuntimeError(f"All retries failed: {last_err}")
 
 
 def organize_task_state(
@@ -1470,7 +1582,8 @@ def organize_task_state(
     )
     memory_control = bool(organizer_cfg.get("memory_control"))
     context_limit_tokens = int(organizer_cfg.get("context_limit_tokens") or 0)
-    prompt = build_organizer_prompt(
+    system_prompt = build_organizer_system_prompt(memory_control=memory_control)
+    user_prompt = build_organizer_prompt(
         original_task,
         pool,
         previous_organized,
@@ -1482,10 +1595,11 @@ def organize_task_state(
     effort = organizer_cfg.get("reasoning_effort") or default_reasoning_effort
     json_limit = int(organizer_cfg.get("max_output_tokens", 3584))
     token_cap = _extraction_token_limit(model, effort, max_tokens, json_limit)
-    raw = llm.call_model(
+    raw = _call_organizer_model(
         client,
         model,
-        prompt,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
         temperature=0.0,
         max_tokens=token_cap,
         usage_label=f"t{turn_index}.task_state_organizer",

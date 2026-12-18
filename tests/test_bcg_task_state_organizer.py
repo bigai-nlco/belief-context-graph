@@ -178,23 +178,30 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert f_by_id[40]["tainted_by_conflicts"] == [9]  # Multi-hop conflict taint along depends_on!
     assert candidates["conflicts"][0]["tainted_downstream_ids"] == [40]
 
-    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        build_organizer_system_prompt,
+    )
 
+    sys_prompt = build_organizer_system_prompt(memory_control=False)
     prompt = build_organizer_prompt("Compare VIX, GVZ, OVX.", candidates, None, assistant_turns=4)
+    assert prompt.startswith("## ORIGINAL USER REQUEST (ROOT)\nCompare VIX, GVZ, OVX.\n")
     assert "## UNRESOLVED CONFLICTS" in prompt and "[R9]" in prompt and "taints downstream: [B40]" in prompt
     assert "TAINTED_BY:[R9]" in prompt
     assert "high 0.83, primary_official" in prompt
-    assert "standard textbook definitions" in prompt
+    assert "Constructive Synthesis" in sys_prompt
     assert "## CACHED SOURCES" in prompt and "S1 (120 lines, preview only — unread)" in prompt
     assert "token=abc" not in prompt
     assert "## ACTIVE SUBTASKS" not in prompt
     assert "## CANDIDATE OPEN GAPS" not in prompt
-    assert "ready_to_write" not in prompt
+    assert "ready_to_write" not in prompt and "ready_to_write" not in sys_prompt
 
+    sys_prompt_mem = build_organizer_system_prompt(memory_control=True)
     prompt_mem = build_organizer_prompt(
         "Compare VIX, GVZ, OVX.", candidates, None, assistant_turns=4, memory_control=True
     )
-    assert "avoid 1-2 step dribbles" in prompt_mem
+    assert "1–2 step dribbles" in sys_prompt_mem
+    assert '"memory_action"' in sys_prompt_mem and '"memory_action"' not in sys_prompt
 
     organized = parse_and_validate_organized_state(
         json.dumps({
@@ -244,7 +251,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     assert "https://cdn.cboe.com/data/OVX_History.csv" in org_fresh  # Full official URL preserved in registry
     assert "S2 (" not in org_fresh  # 5-line uninspected stub excluded
     assert "token=abc" not in org_fresh  # Sensitive auth token query stripped
-    assert "`next_explore`" in prompt and "`synthesis_angle`" in prompt
+    assert '"next_explore"' in sys_prompt and '"synthesis_angle"' in sys_prompt
     assert "- Next explore: Inspect S1 (/sources/S1.txt)" in org_fresh
     assert "- Overall synthesis: Contrast equity (VIX) vs commodity (GVZ, OVX)" in org_fresh
     assert "Continue targeted searching and reading" in org_fresh
@@ -590,17 +597,21 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     )
     assert ok_pb is True and r_pb == "phase_boundary_event"
 
-    # Prompt includes Working Memory Catalog and instruction 7
-    from bcg.construct.unified.task_state_organizer import build_organizer_prompt
+    # User prompt includes Working Memory Ledger while static system prompt defines memory_action
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        build_organizer_system_prompt,
+    )
 
+    sys_mem = build_organizer_system_prompt(memory_control=True)
     prompt = build_organizer_prompt(
         "Analyze X and Y.", candidates, None, assistant_turns=6, memory_control=True, context_limit_tokens=53248,
     )
-    assert "## UNCOMPACTED RAW STEPS" in prompt
+    assert "## UNCOMPACTED RAW STEPS (Working Memory Ledger)" in prompt
     assert "estimated headroom:" in prompt
     assert "downstream_raw ~" in prompt
     assert "DEAD-END" in prompt and "CONFLICT(keep raw)" in prompt and "HOT(reused@Step 5)" in prompt
-    assert "`memory_action`" in prompt
+    assert '"memory_action"' in sys_mem
 
     # Guardrail 1: strips latest step (6) & conflict step (4); keeps valid targeted steps [2, 3]
     org = parse_and_validate_organized_state(
@@ -754,7 +765,7 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
         memory_control=True, context_limit_tokens=53248, context_state=ctx_state,
     )
     assert "~43.2K / 53.2K tok" in prompt_tel
-    assert "estimated headroom: ~2.1 steps before window limit" in prompt_tel
+    assert "estimated headroom: ~2.1" in prompt_tel
     assert "Already compacted steps: [2] (3 steps since last compaction)" in prompt_tel
     assert "- Step 2 (" not in prompt_tel  # already compacted on client -> excluded from raw catalog
 
@@ -1062,7 +1073,7 @@ def test_half_empty_window_fetch_spike_does_not_trigger_false_pressure_and_marks
         context_limit_tokens=57344,
         context_state=spike_ctx,
     )
-    assert "typical median pace: ~2.4K tok/step -> ~15.6 typical steps" in prompt
+    assert "typical median ~2.4K tok/step -> estimated headroom: ~2.7–15.6 steps before window limit" in prompt
     assert "DATA-DENSE(raw>>graph)" in prompt
 
 
@@ -1209,10 +1220,16 @@ def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules()
     assert cands["candidate_findings"][0]["source_id"] == "S1"
     assert cands["candidate_findings"][0]["source_unread"] is True
 
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        build_organizer_system_prompt,
+    )
+
+    sys_prompt = build_organizer_system_prompt(memory_control=True)
     prompt_unread = build_organizer_prompt("Compare international tourist arrivals 2015-2022.", cands, None, assistant_turns=2)
     assert "host=ourworldindata.org, indep_src=1, src=S1[unread]" in prompt_unread
-    assert "Quantitative / statistical definition cross-check" in prompt_unread
-    assert "Unread primary cached-source check" in prompt_unread
+    assert "definition alignment across sources" in sys_prompt
+    assert "preview only — unread" in sys_prompt
 
     # Once read_source inspects S1, `src=S1[unread]` transitions cleanly to `src=S1`
     snap["nodes"].append({
@@ -1271,7 +1288,8 @@ def test_organizer_exposes_host_unread_source_and_anti_premature_closure_rules()
         "Compare international tourist arrivals 2015-2022.", cands_exhausted, prev_org, assistant_turns=8
     )
     assert "S1 (240 lines, inspected 5 calls — thoroughly searched)" in prompt_exhausted
-    assert "Exhausted-source & blocked-query pivot rule" in prompt_exhausted
+    assert "Stop-Loss & Pivot Discipline" in sys_prompt
+    assert "thoroughly searched" in sys_prompt
 
 
 def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(monkeypatch) -> None:
@@ -1308,8 +1326,8 @@ def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(mon
         ],
     }
 
-    # 1) Below 80% window usage (43K / 57.3K = 75.0%): pressure_event does NOT fire,
-    #    and even on a heartbeat/phase_boundary wakeup, <task_state> updates while compaction is held!
+    # 1) No hardcoded 80% compaction floor: when headroom genuinely tightens (2.8 recent steps / ~4.8 typical steps),
+    #    pressure_event wakes organizer AND autonomous model compaction decisions are honored without percentage clamping!
     below_ctx = {
         "current_tokens": 43_000,
         "input_limit_tokens": 57_344,
@@ -1321,20 +1339,21 @@ def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(mon
     assert should_organize_task_state(
         cfg, assistant_turns=6, last_organized_assistant_turn=4, last_organized_node_id=10,
         candidates=cands, context_state=below_ctx,
-    ) == (False, "no_bcg_event")
+    ) == (True, "pressure_event")
 
     below_prompt = build_organizer_prompt(
         "Research fiscal rules.", cands, None, assistant_turns=6,
         memory_control=True, context_limit_tokens=57344, context_state=below_ctx,
     )
-    assert "below 80% compaction floor" in below_prompt
+    assert "below 80% compaction floor" not in below_prompt
+    assert "80%" not in below_prompt
     assert "RECENT-TAIL(keep raw)" in below_prompt
 
-    held_org = parse_and_validate_organized_state(
+    autonomous_org = parse_and_validate_organized_state(
         json.dumps({
             "deliverables": [{"item": "Fiscal rules", "status": "partial", "evidence_ids": [2, 10], "synthesis": "A + B [B2, B10]."}],
             "next_explore": "Check S3.",
-            "memory_action": {"decision": "compact", "compact_step_ids": [1, 2], "reason": "Premature compact attempt"},
+            "memory_action": {"decision": "compact", "compact_step_ids": [1, 2], "reason": "Phase 1 settled; fold dead-end & early search"},
         }),
         cands,
         assistant_turns=6,
@@ -1343,11 +1362,11 @@ def test_compaction_80pct_floor_3step_tail_and_tool_only_no_meta_blurb_scope(mon
         context_limit_tokens=57344,
         context_state=below_ctx,
     )
-    assert held_org is not None
-    assert held_org["deliverables"][0]["item"] == "Fiscal rules"
-    assert held_org["memory_action"]["decision"] == "hold"
-    assert held_org["memory_action"]["guardrail"] == "below_compaction_watermark"
-    assert held_org["memory_action"]["compacted_step_ids"] == []
+    assert autonomous_org is not None
+    assert autonomous_org["deliverables"][0]["item"] == "Fiscal rules"
+    assert autonomous_org["memory_action"]["decision"] == "compact"
+    assert "guardrail" not in autonomous_org["memory_action"]
+    assert autonomous_org["memory_action"]["compacted_step_ids"] == [1, 2]
 
     # 2) At >= 80% window usage (47K / 57.3K = 82.0%): pressure_event fires, Steps 1..3 can fold, Steps 4..6 stay protected raw!
     above_ctx = {
@@ -1491,6 +1510,15 @@ def test_task_state_refresh_heartbeat_4steps_source_inspected_wakeup_and_lag_not
         "cached_sources": [
             {"source_id": "S1", "total_lines": 180, "preview_truncated": True, "inspected": True, "inspect_calls": 1}
         ],
+        "step_profiles": [
+            *cands_unread["step_profiles"],
+            {"step": 4, "est_tokens": 2000, "graph_tokens": 40, "is_dead_end": False, "is_data_dense": False,
+             "last_reused_step": 4, "reused_by_steps": [], "has_unresolved_contradiction": False,
+             "tools": {"read_source": 1}, "fact_ids": [], "created_sources": [], "task_ids": []},
+            {"step": 5, "est_tokens": 2000, "graph_tokens": 40, "is_dead_end": False, "is_data_dense": False,
+             "last_reused_step": 5, "reused_by_steps": [], "has_unresolved_contradiction": False,
+             "tools": {"web_search": 1}, "fact_ids": [], "created_sources": [], "task_ids": []},
+        ],
     }
     assert should_organize_task_state(
         cfg, assistant_turns=5, last_organized_assistant_turn=3, last_organized_node_id=15,
@@ -1501,7 +1529,7 @@ def test_task_state_refresh_heartbeat_4steps_source_inspected_wakeup_and_lag_not
         json.dumps({
             "deliverables": [{"item": "Methodology", "status": "strong", "evidence_ids": [2], "synthesis": "S1 confirms methodology [B2]."}],
             "next_explore": "Search external benchmark dataset.",
-            "memory_action": {"decision": "compact", "compact_step_ids": [1], "reason": "Try compacting below 80%"},
+            "memory_action": {"decision": "compact", "compact_step_ids": [1], "reason": "Autonomous fold of settled Step 1"},
         }),
         cands_inspected,
         assistant_turns=5,
@@ -1513,8 +1541,8 @@ def test_task_state_refresh_heartbeat_4steps_source_inspected_wakeup_and_lag_not
     )
     assert org_step5 is not None
     assert org_step5["inspected_source_ids"] == ["S1"]
-    assert org_step5["memory_action"]["decision"] == "hold"
-    assert org_step5["memory_action"]["guardrail"] == "below_compaction_watermark"
+    assert org_step5["memory_action"]["decision"] == "compact"
+    assert org_step5["memory_action"]["compacted_step_ids"] == [1]
 
     # Once S1 is recorded in inspected_source_ids, another read on the SAME S1 does not re-trigger source_inspected_event.
     assert should_organize_task_state(
@@ -1628,12 +1656,16 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     )
     assert rewritten_twice[1]["content"] == user_out
 
+    from bcg.construct.unified.task_state_organizer import build_organizer_system_prompt
+
     snap = _sample_snapshot()
     candidates = collect_organizer_candidates(snap)
+    sys_p = build_organizer_system_prompt(memory_control=True)
     prompt = build_organizer_prompt("Compare lidar vendor specs and election records.", candidates, None, assistant_turns=4)
-    assert "own official domain/documentation" in prompt
-    assert "HTTP 403) >= 2 times" in prompt or "HTTP 403 >= 2 times" in prompt or "denied (HTTP 403)" in prompt
-    assert "transient timeout" in prompt
+    assert "entity's own primary documentation" in sys_p
+    assert "denied (HTTP 403)" in sys_p
+    assert "transient timeout" in sys_p
+    assert prompt.startswith("## ORIGINAL USER REQUEST (ROOT)\nCompare lidar vendor specs and election records.\n")
 
     from bcg.construct.unified.task_state import collect_failed_attempts
 
@@ -1668,3 +1700,113 @@ def test_superseded_early_assistant_guess_excluded_from_conflicts_and_medium_con
     assert by_id[10] == "denied (HTTP 403)"
     assert by_id[12] == "transient timeout (retryable once with smaller scope)"
     assert by_id[14] == "blocked"
+
+
+def test_organizer_system_user_wire_split_no_patches_and_binary_cache_filter() -> None:
+    from types import SimpleNamespace
+
+    from bcg.construct.unified.task_state import collect_cached_sources
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        build_organizer_system_prompt,
+        collect_organizer_candidates,
+        normalize_organizer_config,
+        organize_task_state,
+    )
+
+    sys_prompt = build_organizer_system_prompt(memory_control=True)
+    for banned in (
+        "web_search",
+        "web_fetch",
+        "read_source",
+        "find_in_source",
+        "run_python_code",
+        "bcg_recover",
+        "ourworldindata",
+        "statista",
+        "macrotrends",
+        "site:gov.cn",
+        ".xlsx",
+        "overnight visitors",
+        "80%",
+    ):
+        assert banned not in sys_prompt
+
+    # Binary .xlsx cache is excluded from unread prompts, and Python reading /sources/S2.txt marks S2 inspected
+    nodes = {
+        1: {
+            "id": 1, "role": "tool", "task_role": "evidence",
+            "source_cache": {
+                "source_id": "S1", "url": "https://gov.example.org/table2023.xlsx",
+                "total_lines": 400, "preview_truncated": True,
+            },
+            "belief": "PK\x03\x04 raw binary workbook.",
+            "source": {"turn_id": 2},
+        },
+        2: {
+            "id": 2, "role": "tool", "task_role": "evidence",
+            "source_cache": {
+                "source_id": "S2", "url": "https://gov.example.org/api.json",
+                "total_lines": 1, "preview_truncated": True,
+            },
+            "belief": "World Bank 1-line 30KB JSON response [S2].",
+            "source": {"turn_id": 2},
+        },
+        3: {
+            "id": 3, "role": "assistant", "extraction_method": "rule_tool_call",
+            "tool_name": "run_python_code",
+            "tool_arguments": {"code": "import json; d = json.load(open('/sources/S2.txt'))"},
+            "belief": "Parse /sources/S2.txt",
+            "source": {"turn_id": 3},
+        },
+    }
+    cs = collect_cached_sources(nodes, min_lines=10)
+    assert [c["source_id"] for c in cs] == ["S2"]
+    assert cs[0]["inspected"] is True and cs[0]["inspect_calls"] == 1
+
+    # Real client wire call receives separated [system, user] messages
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs: Any) -> Any:
+            seen_kwargs.append(kwargs)
+            payload = json.dumps({
+                "deliverables": [{"item": "Core metrics", "status": "partial", "evidence_ids": [15], "synthesis": "Anchor [B15]."}],
+                "verify_finding_ids": [],
+                "backbone_finding_ids": [15],
+                "next_explore": "Verify cohort B.",
+                "synthesis_angle": "Compare A and B.",
+                "resolved_conflict_ids": [],
+                "memory_action": {"decision": "hold", "compact_step_ids": [], "reason": "Comfortable headroom"},
+            })
+            return SimpleNamespace(
+                id="chatcmpl-test",
+                choices=[SimpleNamespace(message=SimpleNamespace(content=payload))],
+                usage=SimpleNamespace(prompt_tokens=600, completion_tokens=180, total_tokens=780, completion_tokens_details=None),
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    snap = _sample_snapshot()
+    cands = collect_organizer_candidates(snap)
+    cfg = normalize_organizer_config({"enabled": True, "memory_control": True, "reasoning_effort": "high"})
+    res = organize_task_state(
+        client=fake_client,
+        model="gpt-6-luna",
+        snapshot=snap,
+        original_task="Compare A and B.",
+        previous_organized=None,
+        organizer_cfg=cfg,
+        assistant_turns=4,
+        turn_index=8,
+        trigger_reason="initial_event",
+        candidates=cands,
+    )
+    assert res is not None and res["deliverables"][0]["item"] == "Core metrics"
+    assert len(seen_kwargs) == 1
+    msgs = seen_kwargs[0]["messages"]
+    assert [m["role"] for m in msgs] == ["system", "user"]
+    assert msgs[0]["content"] == sys_prompt
+    assert msgs[1]["content"] == build_organizer_prompt(
+        "Compare A and B.", cands, None, assistant_turns=4, memory_control=True
+    )
+    assert seen_kwargs[0]["temperature"] == 1

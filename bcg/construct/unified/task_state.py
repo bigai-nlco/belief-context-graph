@@ -1003,29 +1003,47 @@ def format_cached_source_label(title: str, url: str) -> str:
     return clean_url[:90]
 
 
+_BINARY_CACHE_URL_RE = re.compile(
+    r"\.(?:xlsx?|zip|gz|tgz|bz2|xz|7z|rar|parquet|feather|npy|npz|sqlite3?|db|bin|woff2?|ttf|otf|png|jpe?g|gif|webp|mp[34]|wav)(?:$|[?#])",
+    re.I,
+)
+_BINARY_GARBLED_TEXT_RE = re.compile(r"(?:PK\x03\x04|\ufffd{3,}|\braw\s+binary\b|\bunreadable\s+binary\b)", re.I)
+
+
 def collect_cached_sources(
     nodes: dict[int, dict[str, Any]],
     *,
     min_lines: int = 10,
     max_items: int = 20,
 ) -> list[dict[str, Any]]:
-    """Collect deduplicated cached sources, filtering uninspected stub/challenge pages."""
+    """Collect deduplicated cached sources, filtering uninspected stub/challenge/binary blobs."""
     cached_sources: dict[str, dict[str, Any]] = {}
     action_inspect_counts: Counter[str] = Counter()
     result_inspect_keys: dict[str, set[tuple[Any, Any]]] = {}
 
     for nid, n in sorted(nodes.items()):
-        if n.get("extraction_method") == "rule_tool_call" and n.get("tool_name") in {"read_source", "find_in_source"}:
-            args = n.get("tool_arguments")
-            arg_sid = ""
-            if isinstance(args, dict) and isinstance(args.get("source_id"), str):
-                arg_sid = args["source_id"].strip()
-            if not arg_sid:
-                m_sid = re.search(r'"source_id"\s*:\s*"(S[1-9]\d*)"', str(n.get("belief") or ""))
-                if m_sid:
-                    arg_sid = m_sid.group(1)
-            if arg_sid:
-                action_inspect_counts[arg_sid] += 1
+        if n.get("extraction_method") == "rule_tool_call":
+            t_call = n.get("tool_name")
+            if t_call in {"read_source", "find_in_source"}:
+                args = n.get("tool_arguments")
+                arg_sid = ""
+                if isinstance(args, dict) and isinstance(args.get("source_id"), str):
+                    arg_sid = args["source_id"].strip()
+                if not arg_sid:
+                    m_sid = re.search(r'"source_id"\s*:\s*"(S[1-9]\d*)"', str(n.get("belief") or ""))
+                    if m_sid:
+                        arg_sid = m_sid.group(1)
+                if arg_sid:
+                    action_inspect_counts[arg_sid] += 1
+            elif t_call in {"run_python_code", "bash"}:
+                args = n.get("tool_arguments")
+                code_blob = (
+                    (str(args.get("code") or args.get("command") or "") if isinstance(args, dict) else "")
+                    + "\n"
+                    + str(n.get("belief") or "")
+                )
+                for py_sid in set(re.findall(r"/sources/(S[1-9]\d*)\.txt\b", code_blob)):
+                    action_inspect_counts[py_sid] += 1
 
         sc = n.get("source_cache")
         if not isinstance(sc, dict):
@@ -1062,8 +1080,14 @@ def collect_cached_sources(
             result_inspect_keys.setdefault(sid, set()).add(call_key)
         if sc.get("preview_truncated"):
             entry["preview_truncated"] = True
+        if _BINARY_GARBLED_TEXT_RE.search(str(n.get("belief") or "")) or _BINARY_GARBLED_TEXT_RE.search(str(sc.get("title") or "")):
+            entry["is_binary"] = True
 
     for sid, entry in cached_sources.items():
+        if _BINARY_CACHE_URL_RE.search(entry["url"]):
+            entry["is_binary"] = True
+        if entry.get("is_binary"):
+            entry["preview_truncated"] = False
         calls_n = max(action_inspect_counts.get(sid, 0), len(result_inspect_keys.get(sid, ())))
         entry["inspect_calls"] = calls_n
         if calls_n > 0:
@@ -1076,8 +1100,10 @@ def collect_cached_sources(
     out: list[dict[str, Any]] = []
     for sid in sorted(cached_sources, key=_sid_key):
         entry = cached_sources[sid]
+        if entry.get("is_binary") and not entry["inspected"]:
+            continue
         lines_n = entry["total_lines"]
-        if isinstance(lines_n, int) and lines_n < min_lines and not entry["inspected"]:
+        if isinstance(lines_n, int) and lines_n < min_lines and not entry["inspected"] and not entry["preview_truncated"]:
             continue
         entry["label"] = format_cached_source_label(entry["title"], entry["url"])
         out.append(entry)
