@@ -354,8 +354,17 @@ def _collect_step_profiles(
         )
         graph_tok = max(20, graph_chars // 4 + 8) if fact_ids else 20
         has_code_tool = any(t in {"run_python_code", "bash"} for t in tool_counts)
-        is_data_dense = (not is_dead_end) and (
-            has_code_tool or (est_tok >= 1800 and est_tok >= 4 * graph_tok and bool(fact_ids))
+        is_pure_search = (
+            bool(tool_counts)
+            and not created_sids
+            and not has_code_tool
+            and all("search" in t for t in tool_counts)
+        )
+        # Mark DATA-DENSE when raw output dwarfs extracted [Bn] text (code computations or
+        # multi-thousand-token dense tables/documents), while excluding routine search hit lists.
+        is_data_dense = (not is_dead_end) and (not is_pure_search) and (
+            (has_code_tool and est_tok >= 700 and est_tok >= 3 * graph_tok)
+            or (est_tok >= 3600 and est_tok >= 8 * graph_tok and bool(fact_ids))
         )
         profiles.append({
             "step": s,
@@ -601,10 +610,19 @@ def _summarize_working_memory(
 
     raw_tokens = sum(int(p.get("est_tokens") or 0) for p in raw_steps)
     protected_tail_floor = max(1, latest_step - 2)
-    cold_steps = [
+    recent_conflict_floor = max(protected_tail_floor, latest_step - 4)
+    eligible_sweep_steps = [
         p for p in raw_steps
         if p["step"] < protected_tail_floor
-        and not p.get("has_unresolved_contradiction")
+        and not (bool(p.get("has_unresolved_contradiction")) and p["step"] >= recent_conflict_floor)
+    ]
+    eligible_sweep_save_tokens = sum(
+        max(0, int(p.get("est_tokens") or 0) - int(p.get("graph_tokens") or 20))
+        for p in eligible_sweep_steps
+    )
+    cold_steps = [
+        p for p in eligible_sweep_steps
+        if not p.get("has_unresolved_contradiction")
         and (
             bool(p.get("is_dead_end"))
             or not (
@@ -614,12 +632,20 @@ def _summarize_working_memory(
         )
     ]
     cold_tokens = sum(int(p.get("est_tokens") or 0) for p in cold_steps)
-    low_loss_cold_steps = [p for p in cold_steps if not p.get("is_data_dense")]
+    # Steps backed by persistent /sources/Sx.txt caches remain recoverable after folding,
+    # so only un-cached DATA-DENSE steps (e.g., inline computation outputs) incur irrecoverable loss.
+    low_loss_cold_steps = [
+        p for p in cold_steps
+        if not p.get("is_data_dense") or bool(p.get("created_sources"))
+    ]
     low_loss_save_tokens = sum(
         max(0, int(p.get("est_tokens") or 0) - int(p.get("graph_tokens") or 20))
         for p in low_loss_cold_steps
     )
-    dense_cold_steps = [p for p in cold_steps if p.get("is_data_dense")]
+    dense_cold_steps = [
+        p for p in cold_steps
+        if p.get("is_data_dense") and not bool(p.get("created_sources"))
+    ]
     dense_save_tokens = sum(
         max(0, int(p.get("est_tokens") or 0) - int(p.get("graph_tokens") or 20))
         for p in dense_cold_steps
@@ -674,11 +700,14 @@ def _summarize_working_memory(
     return {
         "latest_step": latest_step,
         "protected_tail_floor": protected_tail_floor,
+        "recent_conflict_floor": recent_conflict_floor,
         "compacted_set": compacted_set,
         "compacted_list": sorted(compacted_set),
         "raw_steps": raw_steps,
         "raw_tokens": raw_tokens,
         "downstream_raw": downstream_raw,
+        "eligible_sweep_steps": eligible_sweep_steps,
+        "eligible_sweep_save_tokens": eligible_sweep_save_tokens,
         "cold_steps": cold_steps,
         "cold_tokens": cold_tokens,
         "low_loss_cold_steps": low_loss_cold_steps,
@@ -713,8 +742,6 @@ def should_organize_task_state(
         return False, "disabled"
     min_turns = int(cfg.get("min_turns", 4))
     interval = int(cfg.get("interval_turns", 4))
-    if assistant_turns < min_turns:
-        return False, "before_min_turns"
     max_node_id = int(candidates.get("max_node_id", -1))
     if max_node_id <= last_organized_node_id:
         return False, "no_new_nodes"
@@ -726,21 +753,13 @@ def should_organize_task_state(
     ):
         return False, "empty_candidates"
     if cfg.get("trigger_mode") != "event":
+        if assistant_turns < min_turns:
+            return False, "before_min_turns"
         if last_organized_assistant_turn <= 0:
             return True, "initial"
         if assistant_turns - last_organized_assistant_turn >= interval:
             return True, "interval"
         return False, "cooldown"
-
-    # Model-guided event wakeup: initial setup, low headroom pressure,
-    # Graph-LLM phase_boundary flag, newly deep-read cached source Sx,
-    # or periodic heartbeat fallback aligned to interval_turns.
-    if last_organized_assistant_turn <= 0:
-        return True, "initial_event"
-
-    steps_since = assistant_turns - last_organized_assistant_turn
-    if steps_since < 2:
-        return False, "event_cooldown"
 
     profiles = candidates.get("step_profiles") or []
     ctx_limit = int(cfg.get("context_limit_tokens") or 0)
@@ -755,6 +774,50 @@ def should_organize_task_state(
     typical_headroom = wm["typical_headroom_steps"]
     realistic_pace = max(500, wm["median_step_tokens"], round(wm["recent_step_tokens"] * 0.45))
     realistic_steps_left = wm["remaining_tokens"] / realistic_pace if eff_limit > 0 else None
+
+    # Urgent high-water override: if a large tool batch suddenly pushes context near the wall
+    # while Organizer was on a 1-turn cooldown (after a "hold" turn) or at Turn >= 2 before min_turns,
+    # wake Organizer immediately so it performs one deep semantic sweep rather than falling into the
+    # mechanical safety valve.
+    if cfg.get("memory_control") and eff_limit > 0 and assistant_turns >= 2:
+        prev_ma = (previous_organized or {}).get("memory_action") if isinstance(previous_organized, dict) else None
+        prev_just_compacted = (
+            isinstance(prev_ma, dict)
+            and bool(prev_ma.get("newly_compacted_step_ids"))
+            and (assistant_turns - last_organized_assistant_turn <= 1)
+        )
+        since_comp = wm.get("steps_since_last_compaction")
+        is_urgent = (
+            (headroom_steps is not None and headroom_steps <= 1.6 and (typical_headroom is None or typical_headroom <= 3.5))
+            or wm["current_tokens"] >= int(eff_limit * 0.88)
+        )
+        if (
+            is_urgent
+            and len(wm["eligible_sweep_steps"]) >= 1
+            and (
+                last_organized_assistant_turn <= 0
+                or (
+                    assistant_turns > last_organized_assistant_turn
+                    and not prev_just_compacted
+                    and (since_comp is None or since_comp >= 2)
+                )
+            )
+        ):
+            return True, "pressure_event"
+
+    if assistant_turns < min_turns:
+        return False, "before_min_turns"
+
+    # Model-guided event wakeup: initial setup, low headroom pressure,
+    # Graph-LLM phase_boundary flag, newly deep-read cached source Sx,
+    # or periodic heartbeat fallback aligned to interval_turns.
+    if last_organized_assistant_turn <= 0:
+        return True, "initial_event"
+
+    steps_since = assistant_turns - last_organized_assistant_turn
+    if steps_since < 2:
+        return False, "event_cooldown"
+
     if (
         eff_limit > 0
         and headroom_steps is not None
@@ -962,13 +1025,14 @@ def _format_working_memory_catalog(
         if protected_tail_floor < latest_step
         else f"Step {latest_step}"
     )
+    recent_conflict_floor = wm["recent_conflict_floor"]
     catalog_lines: list[str] = [
         window_line,
         pace_line,
         f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
         f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
         f"low-loss foldable pool: {len(wm['low_loss_cold_steps'])} steps saving ~{wm['low_loss_save_tokens'] / 1000.0:.1f}K net tok; "
-        f"data-dense cold pool: {len(wm['dense_cold_steps'])} steps saving ~{wm['dense_save_tokens'] / 1000.0:.1f}K net tok; "
+        f"full eligible sweep pool: {len(wm['eligible_sweep_steps'])} steps saving ~{wm['eligible_sweep_save_tokens'] / 1000.0:.1f}K net tok; "
         f"recent active {protected_label} kept raw).",
     ]
     for p in uncompacted_raw:
@@ -987,7 +1051,10 @@ def _format_working_memory_catalog(
         if s >= protected_tail_floor:
             heat_tags.append("RECENT-TAIL(keep raw)")
         if p.get("has_unresolved_contradiction"):
-            heat_tags.append("CONFLICT(keep raw)")
+            if s >= recent_conflict_floor:
+                heat_tags.append("CONFLICT(keep raw)")
+            else:
+                heat_tags.append("OLD-CONFLICT(claims in graph)")
         if reused_by and reused_by[-1] >= max(1, latest_step - 2):
             heat_tags.append(f"HOT(reused@Step {','.join(str(x) for x in reused_by[-3:])})")
         elif reused_by:
@@ -1059,8 +1126,8 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
             "     - whenever remaining window headroom comfortably covers the next several exploration steps (settling a sub-phase is NOT a reason to fold early while headroom is ample);",
             "     - OR when research is close to final synthesis/writing (within ~1–2 steps of completion), where keeping raw evidence intact preserves exact figures and analytical depth;",
             "     - OR when total net tokens freed (`save`) would be small relative to `downstream_raw` beneath the edit (mind what lies below your edit: never fold a small early region while a much larger useful raw tail sits beneath it — wait until enough older steps cool so head + middle can be folded together, UNLESS you expect to hit the context limit soon).",
-            "   - **Batch decisively when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. When you compact, fold **all eligible settled steps in ONE large sweep** to free substantial multi-step headroom at once, rather than 1–2 step dribbles every couple of turns.",
-            "   - **Step priority** (NEVER select the latest 3 active steps or steps with active unresolved conflicts): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search steps already captured in `[Bn]` (`~raw` close to `~graph`), then (3) older settled steps backed by cached `Sx`. Keep `DATA-DENSE(raw>>graph)` steps (rich verbatim tables, multi-year series, or computation outputs) raw unless low-loss steps alone leave insufficient headroom near the limit.",
+            "   - **Deep-sweep batching when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. Once you pay the prefix-cache invalidation cost to compact, every token after your earliest folded step is re-read anyway — so **sweep deeply in ONE pass** (fold ALL eligible settled steps up to the active tail to restore a long ~6–10+ step runway / ~35%–50% free window at once, including `src:Sx`-cached steps and older `OLD-CONFLICT` or `DATA-DENSE` steps whenever low-loss steps alone would free only a shallow buffer) rather than 1–2 step dribbles or shallow trims that hit the ceiling again 1–2 turns later.",
+            "   - **Step priority** (NEVER select the latest 3 active steps `RECENT-TAIL` or recent active conflicts `CONFLICT(keep raw)`): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search/fetch steps (especially those already captured in `[Bn]` or backed by cached `src:Sx`), then (3) older `OLD-CONFLICT` or older `DATA-DENSE(raw>>graph)` steps when needed to complete a deep runway-restoring sweep.",
         ])
     return "\n".join(lines)
 
@@ -1425,9 +1492,11 @@ def parse_and_validate_organized_state(
             conflict_steps = {
                 s for s, p in p_by_step.items() if p.get("has_unresolved_contradiction")
             }
+        recent_conflict_floor = wm["recent_conflict_floor"]
+        recent_conflict_steps = {s for s in conflict_steps if s >= recent_conflict_floor}
         eligible_raw = {
             s for s in p_by_step
-            if s < protected_tail_floor and s not in prev_compacted and s not in conflict_steps
+            if s < protected_tail_floor and s not in prev_compacted and s not in recent_conflict_steps
         }
 
         raw_ma = parsed.get("memory_action")
@@ -1626,7 +1695,7 @@ def organize_task_state(
         usage_label=f"t{turn_index}.task_state_organizer",
         reasoning_effort=effort,
     )
-    return parse_and_validate_organized_state(
+    parsed = parse_and_validate_organized_state(
         raw,
         pool,
         assistant_turns=assistant_turns,
@@ -1636,3 +1705,27 @@ def organize_task_state(
         context_limit_tokens=context_limit_tokens,
         context_state=context_state,
     )
+    if parsed is None and str(effort or "").strip().lower() in {"high", "xhigh"}:
+        # Fallback retry if high-effort internal reasoning exhausted token_cap before closing JSON.
+        fallback_cap = _extraction_token_limit(model, "medium", max_tokens, json_limit)
+        raw_retry = _call_organizer_model(
+            client,
+            model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=0.0,
+            max_tokens=fallback_cap,
+            usage_label=f"t{turn_index}.task_state_organizer",
+            reasoning_effort="medium",
+        )
+        parsed = parse_and_validate_organized_state(
+            raw_retry,
+            pool,
+            assistant_turns=assistant_turns,
+            trigger_reason=trigger_reason,
+            previous_organized=previous_organized,
+            memory_control=memory_control,
+            context_limit_tokens=context_limit_tokens,
+            context_state=context_state,
+        )
+    return parsed

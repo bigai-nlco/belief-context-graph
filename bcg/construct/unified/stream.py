@@ -464,13 +464,21 @@ class StreamingBeliefBuilder:
         if not isinstance(state, dict):
             return
         cleaned: dict[str, Any] = {}
-        for k in ("current_tokens", "input_limit_tokens", "remaining_tokens", "recent_step_tokens", "steps_since_last_compaction"):
+        for k in (
+            "current_tokens",
+            "input_limit_tokens",
+            "remaining_tokens",
+            "recent_step_tokens",
+            "median_step_tokens",
+            "steps_since_last_compaction",
+        ):
             v = state.get(k)
             if type(v) is int and v >= 0:
                 cleaned[k] = v
-        hs = state.get("headroom_steps")
-        if isinstance(hs, (int, float)) and not isinstance(hs, bool) and hs >= 0:
-            cleaned["headroom_steps"] = round(float(hs), 1)
+        for fk in ("headroom_steps", "typical_headroom_steps"):
+            fv = state.get(fk)
+            if isinstance(fv, (int, float)) and not isinstance(fv, bool) and fv >= 0:
+                cleaned[fk] = round(float(fv), 1)
         cids = state.get("compacted_step_ids")
         if isinstance(cids, list):
             cleaned["compacted_step_ids"] = sorted({s for s in cids if type(s) is int and s > 0})
@@ -550,7 +558,8 @@ class StreamingBeliefBuilder:
                 context_state=self._client_context_state,
             )
         except Exception as exc:  # never fail graph ingestion on organizer hiccup
-            self._last_organized_assistant_turn = assistant_turns
+            if reason != "pressure_event":
+                self._last_organized_assistant_turn = assistant_turns
             self._events.record(
                 "task_state_organizer_failed",
                 {
@@ -563,7 +572,8 @@ class StreamingBeliefBuilder:
             return False
         elapsed = round(time.perf_counter() - started, 4)
         if organized is None:
-            self._last_organized_assistant_turn = assistant_turns
+            if reason != "pressure_event":
+                self._last_organized_assistant_turn = assistant_turns
             self._events.record(
                 "task_state_organizer_rejected",
                 {

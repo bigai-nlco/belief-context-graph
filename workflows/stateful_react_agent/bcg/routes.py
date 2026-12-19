@@ -692,11 +692,17 @@ def resolve_semantic_targeted_steps(
     )
     if need_safety:
         if force_fold_excess_tokens > 0:
-            target = max(0, est_tokens - int(force_fold_excess_tokens))
+            hard_fit_target = max(0, est_tokens - int(force_fold_excess_tokens))
             if input_limit > 0:
-                target = min(target, int(input_limit * 0.84))
+                hard_fit_target = min(hard_fit_target, int(input_limit * 0.84))
+            deep_non_tail_target = (
+                min(hard_fit_target, int(input_limit * 0.60))
+                if input_limit > 0
+                else hard_fit_target
+            )
         else:
-            target = int(input_limit * 0.78)
+            hard_fit_target = int(input_limit * 0.78)
+            deep_non_tail_target = int(input_limit * 0.60)
         raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
         p_by_step = {
             p["step"]: p
@@ -716,10 +722,13 @@ def resolve_semantic_targeted_steps(
             )
         )
         for s in candidates:
+            if s >= protected_tail_floor and est_tokens <= hard_fit_target:
+                break
             compacted.add(s)
             safety_valve_added.append(s)
             est_tokens = _estimate(compacted)
-            if est_tokens <= target:
+            step_target = deep_non_tail_target if s < protected_tail_floor else hard_fit_target
+            if est_tokens <= step_target:
                 break
 
     return compacted, {

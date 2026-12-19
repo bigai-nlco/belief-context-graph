@@ -1798,7 +1798,7 @@ def test_organizer_system_user_wire_split_no_patches_and_binary_cache_filter() -
         snapshot=snap,
         original_task="Compare A and B.",
         previous_organized=None,
-        organizer_cfg=cfg,
+        organizer_cfg={**cfg, "reasoning_effort": "high"},
         assistant_turns=4,
         turn_index=8,
         trigger_reason="initial_event",
@@ -1813,3 +1813,163 @@ def test_organizer_system_user_wire_split_no_patches_and_binary_cache_filter() -
         "Compare A and B.", cands, None, assistant_turns=4, memory_control=True
     )
     assert seen_kwargs[0]["temperature"] == 1
+
+
+def test_anti_sawtooth_data_dense_old_conflict_urgent_wakeup_and_deep_safety_valve() -> None:
+    from types import SimpleNamespace
+
+    from bcg.construct.unified.task_state_organizer import (
+        build_organizer_prompt,
+        collect_organizer_candidates,
+        normalize_organizer_config,
+        organize_task_state,
+        parse_and_validate_organized_state,
+        should_organize_task_state,
+    )
+    from workflows.stateful_react_agent.bcg.routes import resolve_semantic_targeted_steps
+
+    # 1) Search hit lists and cached fetch dumps (with source_cache S1) are NOT mislabeled DATA-DENSE,
+    #    whereas large un-cached computation / multi-excerpt reading steps ARE DATA-DENSE.
+    trajectory = [
+        {"role": "user", "content": "Audit multi-year indicators."},
+        {"role": "assistant", "content": "Search overview"},
+        {"role": "tool", "content": "Search snippet " * 600},  # Step 1: ~2.2K search
+        {"role": "assistant", "content": "Fetch primary report"},
+        {"role": "tool", "content": "Cached report preview " * 2400},  # Step 2: ~13K fetch backed by S1
+        {"role": "assistant", "content": "Compute derived regression"},
+        {"role": "tool", "content": "Regression table " * 300},  # Step 3: ~1.3K python computation
+        {"role": "assistant", "content": "Deep excerpt table"},
+        {"role": "tool", "content": "Table row " * 1600},  # Step 4: ~4K read_source without new Sx
+        {"role": "assistant", "content": "Follow-up 5"},
+        {"role": "tool", "content": "ok"},
+        {"role": "assistant", "content": "Follow-up 6"},
+        {"role": "tool", "content": "ok"},
+        {"role": "assistant", "content": "Follow-up 7"},
+        {"role": "tool", "content": "ok"},
+        {"role": "assistant", "content": "Follow-up 8"},
+        {"role": "tool", "content": "ok"},
+    ]
+    snap = {
+        "nodes": [
+            {"id": 0, "role": "user", "belief": "Audit multi-year indicators.", "source": {"turn_id": 0}},
+            {"id": 1, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search", "belief": "search", "source": {"turn_id": 1}},
+            {"id": 2, "role": "tool", "task_role": "evidence", "belief": "Claim A = 10%.", "confidence": 0.78, "source": {"turn_id": 2}},
+            {"id": 3, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch", "belief": "fetch", "source": {"turn_id": 3}},
+            {"id": 4, "role": "tool", "task_role": "evidence", "belief": "Official SEC filing S1 reports Q4 operating margin reached 14.2%.", "confidence": 0.85, "source_cache": {"source_id": "S1", "url": "https://sec.gov/a"}, "source": {"turn_id": 4}},
+            {"id": 5, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "run_python_code", "belief": "code", "source": {"turn_id": 5}},
+            {"id": 6, "role": "tool", "task_role": "evidence", "belief": "Computed CAGR = 4.2%.", "confidence": 0.80, "source": {"turn_id": 6}},
+            {"id": 7, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "read_source", "belief": "read", "source": {"turn_id": 7}},
+            {"id": 8, "role": "tool", "task_role": "evidence", "belief": "2021-2023 annual revenue rose from $12.4B to $18.9B.", "confidence": 0.86, "source": {"turn_id": 8}},
+            {"id": 9, "role": "tool", "task_role": "evidence", "belief": "Recent conflict side 1: rate is 3%.", "confidence": 0.75, "source": {"turn_id": 12}},
+            {"id": 10, "role": "tool", "task_role": "evidence", "belief": "Recent conflict side 2: rate is 5%.", "confidence": 0.75, "source": {"turn_id": 14}},
+        ],
+        "relations": [
+            {"id": 1, "type": "contradicts", "from_id": 4, "to_id": 2, "note": "14% vs 10%"},  # Old conflict on Steps 1 & 2 (<= 8 - 5 = 3)
+            {"id": 2, "type": "contradicts", "from_id": 10, "to_id": 9, "note": "5% vs 3%"},  # Recent conflict on Steps 6 & 7 (>= 8 - 4 = 4)
+        ],
+    }
+    cands = collect_organizer_candidates(snap, trajectory=trajectory)
+    p_by_s = {p["step"]: p for p in cands["step_profiles"]}
+    assert p_by_s[1]["is_data_dense"] is False  # pure search hit list -> never DATA-DENSE
+    assert p_by_s[2]["is_data_dense"] is True and p_by_s[2]["created_sources"] == ["S1"]  # dense fetch, but recoverable via S1
+    assert p_by_s[3]["is_data_dense"] is True   # un-cached python computation
+    assert p_by_s[4]["is_data_dense"] is True   # un-cached multi-thousand-token read_source table
+
+    # 2) Old conflict steps (Steps 1, 2 at latest_step=8) are tagged OLD-CONFLICT and unlocked for deep sweeps,
+    #    whereas recent conflict steps (Step 6, 7) stay protected as CONFLICT(keep raw).
+    prompt = build_organizer_prompt(
+        "Audit multi-year indicators.", cands, None, assistant_turns=8, memory_control=True, context_limit_tokens=57344
+    )
+    assert "full eligible sweep pool:" in prompt
+    assert "Step 2 (" in prompt and "OLD-CONFLICT(claims in graph)" in prompt
+    assert "Step 6 (" in prompt and "CONFLICT(keep raw)" in prompt
+
+    validated = parse_and_validate_organized_state(
+        json.dumps({
+            "deliverables": [{"item": "Indicators", "status": "partial", "evidence_ids": [2, 4, 6, 8]}],
+            "memory_action": {"decision": "compact", "compact_step_ids": [1, 2, 3, 5, 6, 7], "reason": "Deep sweep of settled steps"},
+        }),
+        cands,
+        assistant_turns=8,
+        trigger_reason="pressure_event",
+        memory_control=True,
+        context_limit_tokens=57344,
+    )
+    assert validated is not None
+    # Steps 1, 2 (old conflicts), 3, 5 fold cleanly; Steps 6, 7 (recent tail + recent conflict) are stripped!
+    assert validated["memory_action"]["newly_compacted_step_ids"] == [1, 2, 3, 5]
+
+    # 3) Urgent high-water override wakes Organizer on steps_since == 1 after a "hold" turn,
+    #    but respects cooldown right after a real compaction sweep.
+    cfg = normalize_organizer_config({
+        "enabled": True, "trigger_mode": "event", "min_turns": 3, "interval_turns": 4,
+        "memory_control": True, "context_limit_tokens": 57344,
+    })
+    prev_hold = {"as_of_node_id": 8, "memory_action": {"decision": "hold", "newly_compacted_step_ids": [], "compacted_step_ids": []}}
+    urgent_ctx = {
+        "current_tokens": 52_000, "input_limit_tokens": 57_344, "remaining_tokens": 5_344,
+        "recent_step_tokens": 9_000, "median_step_tokens": 3_000, "headroom_steps": 1.1,
+        "typical_headroom_steps": 1.8, "compacted_step_ids": [], "steps_since_last_compaction": 5,
+    }
+    assert should_organize_task_state(
+        cfg, assistant_turns=8, last_organized_assistant_turn=7, last_organized_node_id=8,
+        candidates={**cands, "max_node_id": 12}, previous_organized=prev_hold, context_state=urgent_ctx,
+    ) == (True, "pressure_event")
+
+    prev_just_folded = {"as_of_node_id": 8, "memory_action": {"decision": "compact", "newly_compacted_step_ids": [1, 2], "compacted_step_ids": [1, 2]}}
+    assert should_organize_task_state(
+        cfg, assistant_turns=8, last_organized_assistant_turn=7, last_organized_node_id=8,
+        candidates={**cands, "max_node_id": 12}, previous_organized=prev_just_folded,
+        context_state={**urgent_ctx, "steps_since_last_compaction": 1},
+    ) == (False, "event_cooldown")
+
+    # 4) Fallback retry at medium effort when high-effort internal reasoning truncates JSON.
+    calls_made: list[str] = []
+
+    class _TruncThenValid:
+        def create(self, **kwargs):
+            calls_made.append(str(kwargs.get("reasoning_effort")))
+            txt = "" if len(calls_made) == 1 else json.dumps({
+                "deliverables": [{"item": "Indicators", "status": "partial", "evidence_ids": [2, 4]}],
+                "memory_action": {"decision": "compact", "compact_step_ids": [1, 2], "reason": "Recovered deep sweep"},
+            })
+            return SimpleNamespace(
+                id="chatcmpl-r",
+                choices=[SimpleNamespace(message=SimpleNamespace(content=txt))],
+                usage=SimpleNamespace(prompt_tokens=500, completion_tokens=200, total_tokens=700, completion_tokens_details=None),
+            )
+
+    retry_res = organize_task_state(
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_TruncThenValid())),
+        model="gpt-6-luna",
+        snapshot=snap,
+        original_task="Audit multi-year indicators.",
+        previous_organized=None,
+        organizer_cfg={**cfg, "reasoning_effort": "high"},
+        assistant_turns=8,
+        turn_index=16,
+        trigger_reason="pressure_event",
+        candidates=cands,
+        context_state=urgent_ctx,
+    )
+    assert calls_made == ["high", "medium"]
+    assert retry_res is not None and retry_res["memory_action"]["newly_compacted_step_ids"] == [1, 2]
+
+    # 5) Physical safety valve sweeps settled non-tail steps deeply down to ~60% without touching the 3-step active tail.
+    msgs: list[dict] = [{"role": "user", "content": "Audit.", "bcg_origin": "user"}]
+    for idx in range(1, 9):
+        cid = f"c{idx}"
+        msgs.append({"role": "assistant", "content": f"Step {idx}", "tool_calls": [{"id": cid, "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]})
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"evidence token block {idx} " * 2200})  # ~8.8K tok each -> ~70K total > 0.94 * 57.3K
+    comp_set, meta = resolve_semantic_targeted_steps(
+        msgs,
+        {"task_state": {"organized": {"memory_action": {"decision": "hold", "compacted_step_ids": []}}}},
+        current_compacted=set(),
+        frozen_blocks={},
+        input_limit=57_344,
+        total_steps=8,
+    )
+    # All 5 non-tail settled steps (1..5) swept in one pass down to ~36.8K, while active tail Steps 6, 7, 8 stay untouched!
+    assert meta["safety_valve_added_steps"] == [1, 2, 3, 4, 5]
+    assert meta["est_tokens_after_resolve"] < 38_000
+    assert {6, 7, 8}.isdisjoint(comp_set)
