@@ -614,6 +614,16 @@ def _summarize_working_memory(
         )
     ]
     cold_tokens = sum(int(p.get("est_tokens") or 0) for p in cold_steps)
+    low_loss_cold_steps = [p for p in cold_steps if not p.get("is_data_dense")]
+    low_loss_save_tokens = sum(
+        max(0, int(p.get("est_tokens") or 0) - int(p.get("graph_tokens") or 20))
+        for p in low_loss_cold_steps
+    )
+    dense_cold_steps = [p for p in cold_steps if p.get("is_data_dense")]
+    dense_save_tokens = sum(
+        max(0, int(p.get("est_tokens") or 0) - int(p.get("graph_tokens") or 20))
+        for p in dense_cold_steps
+    )
 
     limit_tokens = int(cs.get("input_limit_tokens") or context_limit_tokens or 0)
     if type(cs.get("current_tokens")) is int and cs["current_tokens"] > 0:
@@ -671,6 +681,10 @@ def _summarize_working_memory(
         "downstream_raw": downstream_raw,
         "cold_steps": cold_steps,
         "cold_tokens": cold_tokens,
+        "low_loss_cold_steps": low_loss_cold_steps,
+        "low_loss_save_tokens": low_loss_save_tokens,
+        "dense_cold_steps": dense_cold_steps,
+        "dense_save_tokens": dense_save_tokens,
         "current_tokens": current_tokens,
         "limit_tokens": limit_tokens,
         "remaining_tokens": remaining_tokens,
@@ -953,7 +967,8 @@ def _format_working_memory_catalog(
         pace_line,
         f"Already compacted steps: {wm['compacted_list'] or 'none'}{since_part}",
         f"Uncompacted raw steps: {len(uncompacted_raw)} (~{wm['raw_tokens'] / 1000.0:.1f}K raw tok; "
-        f"~{wm['cold_tokens'] / 1000.0:.1f}K tok across {len(wm['cold_steps'])} cold/dead-end steps; "
+        f"low-loss foldable pool: {len(wm['low_loss_cold_steps'])} steps saving ~{wm['low_loss_save_tokens'] / 1000.0:.1f}K net tok; "
+        f"data-dense cold pool: {len(wm['dense_cold_steps'])} steps saving ~{wm['dense_save_tokens'] / 1000.0:.1f}K net tok; "
         f"recent active {protected_label} kept raw).",
     ]
     for p in uncompacted_raw:
@@ -984,9 +999,12 @@ def _format_working_memory_catalog(
         heat = "+".join(heat_tags) if heat_tags else "cold"
         tasks_s = f" | tasks:{','.join(f'T{t}' for t in p['task_ids'][:3])}" if p.get("task_ids") else ""
         after_k = downstream_raw.get(s, 0) / 1000.0
-        g_tok_k = int(p.get("graph_tokens") or 20) / 1000.0
+        raw_tok = int(p.get("est_tokens") or 0)
+        g_tok = int(p.get("graph_tokens") or 20)
+        save_k = max(0, raw_tok - g_tok) / 1000.0
+        g_tok_k = g_tok / 1000.0
         catalog_lines.append(
-            f"- Step {s} (~{p['est_tokens'] / 1000:.1f}K raw -> ~{g_tok_k:.1f}K graph, downstream_raw ~{after_k:.1f}K) | "
+            f"- Step {s} (save ~{save_k:.1f}K: ~{raw_tok / 1000.0:.1f}K raw -> ~{g_tok_k:.1f}K graph, downstream_raw ~{after_k:.1f}K) | "
             f"{heat} | tools: {tools_s} | facts: {facts_s}{src_s}{tasks_s}"
         )
     return catalog_lines
@@ -1036,10 +1054,13 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
     if memory_control:
         lines.extend([
             "7. `\"memory_action\"`: `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}` (`reason <= 140` chars).",
-            "   Autonomously balance **remaining research workload vs. remaining window headroom**, **step information loss**, and **prefix-cache invalidation (`downstream_raw`)**:",
-            "   - Choose `\"hold\"` (`compact_step_ids: []`) when remaining window headroom comfortably covers the exploration still needed for open deliverables, OR when research is nearly complete (within ~1–2 steps of final synthesis, where folding would discard verbatim detail and invalidate prefix cache for no gain).",
-            "   - Choose `\"compact\"` when open deliverables still require multi-step exploration/reading that approaches or exceeds remaining headroom, OR when a distinct exploration sub-phase has cleanly settled and folding low-loss steps prevents mid-analysis overflow. Batch settled steps decisively in ONE sweep rather than 1–2 step dribbles that repeatedly break prefix cache.",
-            "   - Step priority (NEVER select the latest 3 active steps or steps with active unresolved conflicts): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search steps already captured in `[Bn]` (`~raw` close to `~graph`), then (3) older settled steps backed by cached `Sx`. Keep `DATA-DENSE(raw>>graph)` steps (rich verbatim tables, multi-year series, or computation outputs) raw unless space remains critically tight after folding low-loss steps.",
+            "   `<task_state>` already refreshes at the tail without breaking prefix cache, whereas folding a step permanently discards verbatim text and forces every raw token *after* the earliest folded step (`downstream_raw`) to be re-read:",
+            "   - **Default to `\"hold\"` (`compact_step_ids: []`)**:",
+            "     - whenever remaining window headroom comfortably covers the next several exploration steps (settling a sub-phase is NOT a reason to fold early while headroom is ample);",
+            "     - OR when research is close to final synthesis/writing (within ~1–2 steps of completion), where keeping raw evidence intact preserves exact figures and analytical depth;",
+            "     - OR when total net tokens freed (`save`) would be small relative to `downstream_raw` beneath the edit (mind what lies below your edit: never fold a small early region while a much larger useful raw tail sits beneath it — wait until enough older steps cool so head + middle can be folded together, UNLESS you expect to hit the context limit soon).",
+            "   - **Batch decisively when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. When you compact, fold **all eligible settled steps in ONE large sweep** to free substantial multi-step headroom at once, rather than 1–2 step dribbles every couple of turns.",
+            "   - **Step priority** (NEVER select the latest 3 active steps or steps with active unresolved conflicts): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search steps already captured in `[Bn]` (`~raw` close to `~graph`), then (3) older settled steps backed by cached `Sx`. Keep `DATA-DENSE(raw>>graph)` steps (rich verbatim tables, multi-year series, or computation outputs) raw unless low-loss steps alone leave insufficient headroom near the limit.",
         ])
     return "\n".join(lines)
 

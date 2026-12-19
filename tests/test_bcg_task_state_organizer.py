@@ -609,9 +609,12 @@ def test_event_driven_organizer_wakeup_and_memory_action_guardrails() -> None:
     )
     assert "## UNCOMPACTED RAW STEPS (Working Memory Ledger)" in prompt
     assert "estimated headroom:" in prompt
-    assert "downstream_raw ~" in prompt
+    assert "low-loss foldable pool:" in prompt
+    assert "save ~" in prompt and "downstream_raw ~" in prompt
     assert "DEAD-END" in prompt and "CONFLICT(keep raw)" in prompt and "HOT(reused@Step 5)" in prompt
     assert '"memory_action"' in sys_mem
+    assert "settling a sub-phase is NOT a reason to fold early" in sys_mem
+    assert "distinct exploration sub-phase has cleanly settled" not in sys_mem
 
     # Guardrail 1: strips latest step (6) & conflict step (4); keeps valid targeted steps [2, 3]
     org = parse_and_validate_organized_state(
