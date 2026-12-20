@@ -363,8 +363,8 @@ def _collect_step_profiles(
         # Mark DATA-DENSE when raw output dwarfs extracted [Bn] text (code computations or
         # multi-thousand-token dense tables/documents), while excluding routine search hit lists.
         is_data_dense = (not is_dead_end) and (not is_pure_search) and (
-            (has_code_tool and est_tok >= 700 and est_tok >= 3 * graph_tok)
-            or (est_tok >= 3600 and est_tok >= 8 * graph_tok and bool(fact_ids))
+            (has_code_tool and est_tok >= 600 and est_tok >= int(2.5 * graph_tok))
+            or (est_tok >= 2200 and est_tok >= 5 * graph_tok and bool(fact_ids))
         )
         profiles.append({
             "step": s,
@@ -820,6 +820,7 @@ def should_organize_task_state(
 
     if (
         eff_limit > 0
+        and len(wm["eligible_sweep_steps"]) >= 1
         and headroom_steps is not None
         and headroom_steps <= 3.5
         and (typical_headroom is None or typical_headroom <= 6.0 or (realistic_steps_left is not None and realistic_steps_left <= 6.0))
@@ -1114,7 +1115,7 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "   - `\"missing_detail\"` (`<= 120` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
         "2. `\"verify_finding_ids\"`: array of 0 to 3 high-impact fragile `[Bn]` IDs strictly limited to `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or unbacked `assistant` numerical guesses (`indep_src=0`). Never flag untainted `high`-confidence or valid external `medium`-confidence facts.",
         "3. `\"backbone_finding_ids\"`: array of 0 to 8 highest-value `[Bn]` IDs (authoritative facts and cross-step conclusions, especially from earlier steps) forming the analytical backbone.",
-        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread primary `Sx`, verifying an open qualifier/mechanism, or pivoting to an alternative source). Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
+        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread/lightly-inspected primary `Sx`, fetching a promising primary URL already surfaced in earlier search findings, verifying an open qualifier/mechanism, or pivoting to an alternative source). Prefer reading cached `Sx` documents or fetching already-surfaced primary URLs over issuing redundant broad queries. Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
         "5. `\"synthesis_angle\"` (`<= 220` chars): overarching cross-deliverable analytical spine naming the core causal chain, structural trend, or comparative framework once verified findings exist (populate even while `\"next_explore\"` is active).",
         "6. `\"resolved_conflict_ids\"`: array of integer `[Rn]` IDs from `UNRESOLVED CONFLICTS` settled by newer authoritative evidence, where one side was an unbacked `assistant` guess (`indep_src=0`), or tied to a permanently blocked/403 source (`[]` if none).",
     ])
@@ -1124,10 +1125,10 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
             "   `<task_state>` already refreshes at the tail without breaking prefix cache, whereas folding a step permanently discards verbatim text and forces every raw token *after* the earliest folded step (`downstream_raw`) to be re-read:",
             "   - **Default to `\"hold\"` (`compact_step_ids: []`)**:",
             "     - whenever remaining window headroom comfortably covers the next several exploration steps (settling a sub-phase is NOT a reason to fold early while headroom is ample);",
-            "     - OR when research is close to final synthesis/writing (within ~1–2 steps of completion), where keeping raw evidence intact preserves exact figures and analytical depth;",
+            "     - OR when research is close to final synthesis/writing (within ~1–3 steps of completion), because retaining verbatim primary passages, tables, and calculations in raw context directly improves causal nuance and table precision (unused empty window tokens at synthesis buy zero quality);",
             "     - OR when total net tokens freed (`save`) would be small relative to `downstream_raw` beneath the edit (mind what lies below your edit: never fold a small early region while a much larger useful raw tail sits beneath it — wait until enough older steps cool so head + middle can be folded together, UNLESS you expect to hit the context limit soon).",
-            "   - **Deep-sweep batching when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. Once you pay the prefix-cache invalidation cost to compact, every token after your earliest folded step is re-read anyway — so **sweep deeply in ONE pass** (fold ALL eligible settled steps up to the active tail to restore a long ~6–10+ step runway / ~35%–50% free window at once, including `src:Sx`-cached steps and older `OLD-CONFLICT` or `DATA-DENSE` steps whenever low-loss steps alone would free only a shallow buffer) rather than 1–2 step dribbles or shallow trims that hit the ceiling again 1–2 turns later.",
-            "   - **Step priority** (NEVER select the latest 3 active steps `RECENT-TAIL` or recent active conflicts `CONFLICT(keep raw)`): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` overview/search/fetch steps (especially those already captured in `[Bn]` or backed by cached `src:Sx`), then (3) older `OLD-CONFLICT` or older `DATA-DENSE(raw>>graph)` steps when needed to complete a deep runway-restoring sweep.",
+            "   - **Selective batching when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. Once you pay the prefix-cache invalidation cost to compact, fold low-signal settled steps decisively in ONE batch (`DEAD-END` steps, pure query/overview steps, and older `cold` steps already captured in `[Bn]` / `src:Sx` dossiers) to free a ~4–7 step runway (~25%–35% free window) rather than 1–2 step dribbles — while **preserving un-cached `DATA-DENSE(raw>>graph)` deep-reading / calculation steps and active `HOT` or `CONFLICT` steps verbatim in place** unless low-loss steps alone cannot restore working headroom.",
+            "   - **Step priority** (NEVER select the latest 3 active steps `RECENT-TAIL` or recent active conflicts `CONFLICT(keep raw)`): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` query/overview steps and settled `src:Sx`-backed steps whose claims are consolidated in `[Sx]` dossiers, and only last (3) older `OLD-CONFLICT` or un-cached `DATA-DENSE(raw>>graph)` steps if low-loss steps alone leave insufficient runway.",
         ])
     return "\n".join(lines)
 

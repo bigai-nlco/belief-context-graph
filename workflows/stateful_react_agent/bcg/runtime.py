@@ -783,14 +783,13 @@ def _build_compaction_context_guide(
             )
         elif route == "semantic_targeted":
             block_desc = (
-                "Each consolidated <belief_graph> block (## Steps A–B or ## Step N) organizes findings across "
-                "its folded step span into thematic belief subgraphs (### Theme ...), grouping intermediate "
-                "syntheses and multiline calculations, empirical evidence bullets with indented cross-source "
-                "corroborations (+ [Bn] supplements [Bm]), explicit side-by-side contradiction & scope-distinction "
-                "pairs (⚠ Contradiction), first-use [Sx url] provenance (subsequent same-source refs use [Sx]), "
-                "and a compact bottom Retrieval & Source Ledger recording cached sources, executed queries, "
-                "and dead-end/blocked calls. Empty all-failed spans are omitted from <belief_graph> and tracked "
-                "in <task_state>."
+                "Each consolidated <belief_graph> block (## Steps A–B or ## Step N) organizes historical "
+                "evidence along the Source & Provenance Axis (orthogonal to trailing <task_state>'s Deliverable Axis): "
+                "(1) Primary Source Dossiers (#### [Sx] Title — URL) grouping all deduplicated facts extracted from "
+                "each cached primary document in natural reading order; (2) Verbatim Calculations & Quantitative Outputs; "
+                "(3) Search Findings & Unfetched Primary Leads (carrying [unfetched URL: ...] when a direct primary page "
+                "has not been fetched yet); (4) Cross-Source Contradictions & Grounded Syntheses; and (5) a compact "
+                "Retrieval & Dead-End Ledger. Empty all-failed spans are omitted from <belief_graph> and tracked in <task_state>."
             )
         else:
             block_desc = (
@@ -813,17 +812,23 @@ def _build_compaction_context_guide(
             f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
             f"{thought_line}"
             f"{_make_task_state_guide(has_graph_blocks=True)}"
-            "When a cached source is marked 'preview only — unread' or you need exact methodology, "
-            "mechanisms, tables, or quantitative details before synthesizing, actively inspect its full "
-            "cached text using the supplied source/file inspection tools rather than relying only on short "
-            "previews or repeating broad searches."
+            "When a cached source is marked 'preview only — unread', or a search lead carries '[unfetched URL: ...]', "
+            "or you need exact methodology, mechanisms, tables, or quantitative details before synthesizing, fetch or "
+            "inspect the full primary source directly using the supplied retrieval and source/file inspection tools "
+            "rather than relying on short previews or repeating broad queries (cite only verified primary URLs)."
             + (
                 " Call bcg_recover(belief_id=...) only when you need verbatim raw text for a compacted [Bn] "
                 "node whose full text is not already accessible as a cached source (e.g., earlier search hit lists)."
                 if settings.expose_recover_tool
                 else ""
             )
-            + "\n</context_blocks_guide>"
+            + "\nPrioritize inspecting unread cached primary sources and fetching high-value '[unfetched URL: ...]' "
+            "primary leads when core sub-dimensions or mechanisms remain open, while avoiding redundant queries once "
+            "deliverables are substantively evidenced. When synthesizing analytical or comparative responses, integrate "
+            "evidence across source dossiers and verbatim raw turns to articulate explicit causal transmission mechanisms "
+            "(how and why effects occur), direct side-by-side comparative trade-offs across frameworks/cases rather "
+            "than isolated parallel descriptions, and moderating or scope conditions, verifying full row/column "
+            "completeness and cell alignment in any requested tables.\n</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
         guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(

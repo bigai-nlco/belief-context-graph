@@ -107,8 +107,21 @@ def _clean_text(node: dict[str, Any]) -> str:
     return escape(" ".join(raw.split()), quote=False)
 
 
+_CJK_RUN_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+
 def _node_tokens(text: str) -> set[str]:
-    return {w.lower() for w in _TOKEN_RE.findall(text) if w.lower() not in _STOP}
+    out: set[str] = set()
+    for w in _TOKEN_RE.findall(text):
+        low = w.lower()
+        if low in _STOP:
+            continue
+        if _CJK_RUN_RE.match(low) and len(low) >= 3:
+            for idx in range(len(low) - 1):
+                out.add(low[idx : idx + 2])
+        else:
+            out.add(low)
+    return out
 
 
 def _dedup_node_ids(
@@ -779,14 +792,20 @@ def resolve_semantic_targeted_steps(
             hard_fit_target = max(0, est_tokens - int(force_fold_excess_tokens))
             if input_limit > 0:
                 hard_fit_target = min(hard_fit_target, int(input_limit * 0.84))
-            deep_non_tail_target = (
-                min(hard_fit_target, int(input_limit * 0.60))
+            low_loss_target = (
+                min(hard_fit_target, int(input_limit * 0.62))
+                if input_limit > 0
+                else hard_fit_target
+            )
+            dense_or_conflict_target = (
+                min(hard_fit_target, int(input_limit * 0.78))
                 if input_limit > 0
                 else hard_fit_target
             )
         else:
-            hard_fit_target = int(input_limit * 0.78)
-            deep_non_tail_target = int(input_limit * 0.60)
+            hard_fit_target = int(input_limit * 0.80)
+            low_loss_target = int(input_limit * 0.62)
+            dense_or_conflict_target = int(input_limit * 0.78)
         raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
         p_by_step = {
             p["step"]: p
@@ -806,12 +825,27 @@ def resolve_semantic_targeted_steps(
             )
         )
         for s in candidates:
-            if s >= protected_tail_floor and est_tokens <= hard_fit_target:
+            s_prof = p_by_step.get(s) or {}
+            is_high_detail = bool(s_prof.get("is_data_dense", False)) or bool(
+                s_prof.get("has_unresolved_contradiction", False)
+            )
+            step_target = (
+                hard_fit_target
+                if s >= protected_tail_floor
+                else (dense_or_conflict_target if is_high_detail else low_loss_target)
+            )
+            if (s >= protected_tail_floor or is_high_detail) and est_tokens <= step_target:
                 break
+            if s >= protected_tail_floor:
+                # Only invade the active 3-step working tail if raw retained messages alone
+                # exceed hard_fit_target; otherwise WindowRequest front-evicts oldest compacted
+                # steps cleanly without wiping out the agent's immediate working memory.
+                retained_only_est = _tokens_of(partition_targeted(messages, compacted).retained) + eff_overhead
+                if retained_only_est <= hard_fit_target:
+                    break
             compacted.add(s)
             safety_valve_added.append(s)
             est_tokens = _estimate(compacted)
-            step_target = deep_non_tail_target if s < protected_tail_floor else hard_fit_target
             if est_tokens <= step_target:
                 break
 
@@ -1307,6 +1341,89 @@ def _cluster_span_substantive_nodes(
     return clusters_out
 
 
+_SEARCH_REDIRECT_URL_RE = re.compile(
+    r"^https?://(?:www\.)?(?:google\.[a-z.]+/(?:goto|url)\b|bing\.com/ck/\b|duckduckgo\.com/l/\b|r\.search\.yahoo\.com/)",
+    re.I,
+)
+_TENTATIVE_STANCES = frozenset({"possible", "unknown", "unlikely", "doubtful"})
+
+
+def _clean_unfetched_candidate_url(
+    raw_url: str,
+    *,
+    excluded_urls: set[str],
+) -> str:
+    """Return a clean direct HTTP(S) candidate URL from search snippets, rejecting opaque redirect wrappers."""
+    u = (raw_url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    if _SEARCH_REDIRECT_URL_RE.match(u):
+        return ""
+    cleaned = _clean_display_url(u).strip()
+    if not cleaned or len(cleaned) > 180 or cleaned in excluded_urls:
+        return ""
+    if cleaned.rstrip("/") in excluded_urls:
+        return ""
+    return cleaned
+
+
+def _collect_global_source_dossier_meta(
+    nodes: dict[int, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Build per-Sx dossier metadata (title, clean URL, inspection status) and all fetched/failed URLs."""
+    smeta: dict[str, dict[str, Any]] = {}
+    excluded_urls: set[str] = set()
+    inspected_sids: set[str] = set()
+
+    for n in nodes.values():
+        if _v1_action(n):
+            tlow = str(n.get("tool_name") or "").strip().lower()
+            args = n.get("tool_arguments") if isinstance(n.get("tool_arguments"), dict) else {}
+            if tlow in {"read_source", "find_in_source"}:
+                asid = str(args.get("source_id") or "").strip()
+                if asid:
+                    inspected_sids.add(asid)
+            elif tlow in {"run_python_code", "bash"}:
+                code_blob = str(args.get("code") or args.get("command") or "") + "\n" + str(n.get("belief") or "")
+                for py_sid in re.findall(r"/sources/(S[1-9]\d*)\.txt\b", code_blob):
+                    inspected_sids.add(py_sid)
+            raw_u = str(args.get("url") or n.get("url") or "").strip()
+            if raw_u.startswith(("http://", "https://")):
+                cu = _clean_display_url(raw_u)
+                if _v1_blocked_result(n):
+                    excluded_urls.update({cu, cu.rstrip("/")})
+            continue
+
+        sc = n.get("source_cache")
+        if isinstance(sc, dict) and sc.get("source_id"):
+            sid = str(sc["source_id"]).strip()
+            raw_u = str(sc.get("url") or "").strip()
+            clean_u = _clean_display_url(raw_u) if raw_u else ""
+            if clean_u:
+                excluded_urls.update({clean_u, clean_u.rstrip("/")})
+            rec = smeta.setdefault(
+                sid,
+                {"title": "", "url": "", "total_lines": None, "inspected": False, "preview_truncated": False},
+            )
+            if clean_u and not rec["url"]:
+                rec["url"] = clean_u
+            t_raw = " ".join(str(sc.get("title") or "").split()).strip()
+            if t_raw and not rec["title"] and not t_raw.startswith(("http://", "https://")):
+                rec["title"] = t_raw[:85].rstrip()
+            if isinstance(sc.get("total_lines"), int) and rec["total_lines"] is None:
+                rec["total_lines"] = sc["total_lines"]
+            tname = str(sc.get("tool_name") or n.get("tool_name") or "").strip().lower()
+            if tname in {"read_source", "find_in_source"}:
+                rec["inspected"] = True
+            if sc.get("preview_truncated"):
+                rec["preview_truncated"] = True
+
+    for sid, rec in smeta.items():
+        if sid in inspected_sids:
+            rec["inspected"] = True
+    return smeta, excluded_urls
+
+
 def _render_consolidated_span_block(
     span_steps: list[int],
     grouped: dict[int, list[int]],
@@ -1318,11 +1435,16 @@ def _render_consolidated_span_block(
     prior_finding_records: list[tuple[set[str], frozenset[str]]] | None = None,
     prior_source_ids: set[str] | None = None,
 ) -> tuple[str, list[int], list[int], list[int]]:
-    """Render one contiguous compacted span [a..b] into a 4-layer thematic belief-subgraph block.
+    """Render one contiguous compacted span [a..b] into orthogonal Primary Source Dossiers + Leads.
 
-    Returns ``(block_text, rendered_node_ids, kept_relation_ids, absorbed_duplicate_node_ids)``.
-    Zero LLM calls; preserves 100% of distinct quantitative facts, multiline calculations,
-    cross-source corroborations, contradictions, first-use [Sx url] links, and retrieval ledger.
+    Orthogonal Dual-Axis Design:
+    - ``<belief_graph>`` organizes historical evidence along the **Source / Provenance Axis**
+      (Primary ``[Sx]`` Source Dossiers in natural document order, Verbatim Calculations,
+      Search Findings with direct ``[unfetched URL: ...]`` leads, Cross-Source Contradictions &
+      Grounded Syntheses, and Retrieval/Dead-End Ledger).
+    - Trailing ``<task_state>`` organizes progress along the **Deliverable & Causal Synthesis Axis**.
+    This prevents deliverable-heading completeness illusions while preserving 100% document coherence,
+    every distinct quantitative figure, and direct search-to-fetch URL continuity in 0 LLM calls.
     """
     if not span_steps:
         return "", [], [], []
@@ -1335,14 +1457,17 @@ def _render_consolidated_span_block(
 
     semantic_rels = [e for e in all_rels if _is_semantic_graph_edge(e, nodes)]
     contradiction_nids: set[int] = set()
-    protected_nids: set[int] = set()
+    has_ext_support_edge: set[int] = set()
     for e in semantic_rels:
-        protected_nids.add(e["from_id"])
-        protected_nids.add(e["to_id"])
         if e.get("type") == "contradicts":
             contradiction_nids.add(e["from_id"])
             contradiction_nids.add(e["to_id"])
+        elif e.get("type") == "depends_on" and (nodes.get(e["to_id"]) or {}).get("role") == "tool":
+            has_ext_support_edge.add(e["from_id"])
 
+    # Only lock explicit contradiction endpoints and Organizer-selected anchor IDs (NOT every
+    # supplements edge endpoint, so near-paraphrase multi-step repetitions collapse cleanly!).
+    locked_nids: set[int] = set(contradiction_nids)
     state = snapshot.get("task_state") if isinstance(snapshot.get("task_state"), dict) else {}
     organized = state.get("organized") if isinstance(state.get("organized"), dict) else {}
     raw_delivs = [
@@ -1352,20 +1477,22 @@ def _render_consolidated_span_block(
     for d in raw_delivs:
         for eid in (d.get("evidence_ids") or ()):
             if type(eid) is int:
-                protected_nids.add(eid)
+                locked_nids.add(eid)
     for key in ("backbone_finding_ids", "verify_finding_ids"):
         for eid in (organized.get(key) or ()):
             if type(eid) is int:
-                protected_nids.add(eid)
+                locked_nids.add(eid)
 
-    # 1. Partition span nodes into actions, failed stubs, calculations, syntheses, and candidate facts.
+    smeta_by_sid, excluded_urls = _collect_global_source_dossier_meta(nodes)
+
+    # 1. Partition span nodes into actions, failed stubs, calculations, grounded syntheses, and facts.
     action_ids: list[int] = []
     tool_result_ids: list[int] = []
     failed_tool_set: set[int] = set()
     recovery_tool_set: set[int] = set()
     calc_ids: list[int] = []
     raw_fact_ids: list[int] = []
-    synthesis_ids: list[int] = []
+    raw_synth_ids: list[int] = []
     task_anchor_ids: list[int] = []
 
     for nid in span_nids:
@@ -1405,22 +1532,61 @@ def _render_consolidated_span_block(
             ):
                 continue
             if trole in {"conclusion", "decision"}:
-                synthesis_ids.append(nid)
+                stance_low = str(n.get("stance") or "").strip().lower()
+                conf_val = n.get("confidence")
+                has_good_conf = not isinstance(conf_val, (int, float)) or isinstance(conf_val, bool) or float(conf_val) >= 0.56
+                if nid not in locked_nids:
+                    if stance_low in _TENTATIVE_STANCES:
+                        continue
+                    if raw_delivs and not (nid in has_ext_support_edge or has_good_conf):
+                        continue
+                raw_synth_ids.append(nid)
             elif trole == "evidence" and is_eligible_finding_node(n):
-                synthesis_ids.append(nid)
+                raw_synth_ids.append(nid)
             elif trole == "task" and not raw_delivs:
                 task_anchor_ids.append(nid)
 
-    # 2. Number-safe, anchor-preserving deduplication of factual tool findings (ZERO max-fact cap!).
+    # Deduplicate grounded syntheses newest-first (cap at 10 most recent/anchored to prevent early-draft clutter).
+    synthesis_ids: list[int] = []
+    synth_records: list[tuple[set[str], frozenset[str]]] = []
+    for nid in sorted(raw_synth_ids, key=lambda i: (i in locked_nids, i), reverse=True):
+        n = nodes[nid]
+        raw_txt = str(n.get("belief") or n.get("decision") or "")
+        words = _node_tokens(_clean_text(n))
+        nums = _span_numeric_tokens(raw_txt)
+        if nid not in locked_nids and len(words) >= 4 and any(
+            nums <= s_nums
+            and (
+                len(words & s_words) / len(words) >= 0.75
+                or len(words & s_words) / max(1, len(words | s_words)) >= 0.62
+            )
+            for s_words, s_nums in synth_records
+        ):
+            continue
+        synthesis_ids.append(nid)
+        if words:
+            synth_records.append((words, nums))
+        if len(synthesis_ids) >= 10 and nid not in locked_nids:
+            # Still include any remaining locked anchors
+            for rem_id in raw_synth_ids:
+                if rem_id in locked_nids and rem_id not in synthesis_ids:
+                    synthesis_ids.append(rem_id)
+            break
+    synthesis_ids.sort()
+
+    # 2. True number-safe deduplication of tool findings (collapses cross-step paraphrases while keeping
+    #    100% of distinct numbers and recording cross-source corroboration tags!).
     absorbed_nids: list[int] = []
     kept_fact_set: set[int] = set()
-    intra_records: list[tuple[set[str], frozenset[str], str]] = []
+    corroborated_by_sids: dict[int, list[str]] = {}
+    # (winner_nid, words, nums, sid)
+    intra_records: list[tuple[int, set[str], frozenset[str], str]] = []
 
     ranked_candidates = sorted(
         raw_fact_ids,
         key=lambda i: (
-            i in contradiction_nids,
-            i in protected_nids,
+            i in locked_nids,
+            bool(_node_source_id(nodes[i])),
             len(_clean_text(nodes[i])),
             i,
         ),
@@ -1433,36 +1599,44 @@ def _render_consolidated_span_block(
         words = _node_tokens(clean_txt)
         nums = _span_numeric_tokens(raw_txt)
         sid = _node_source_id(n)
-        is_locked = nid in contradiction_nids or nid in protected_nids
+        is_locked = nid in locked_nids
 
         if not is_locked and prior_finding_records:
             is_new_source = bool(sid) and (prior_source_ids is None or sid not in prior_source_ids)
             if not is_new_source and len(words) >= 5 and any(
                 nums <= p_nums
-                and len(words & p_words) / len(words) >= 0.82
-                and len(words & p_words) / max(1, len(words | p_words)) >= 0.72
+                and len(words & p_words) / len(words) >= 0.80
+                and len(words & p_words) / max(1, len(words | p_words)) >= 0.68
                 for p_words, p_nums in prior_finding_records
             ):
                 absorbed_nids.append(nid)
                 continue
 
-        if not is_locked and len(words) >= 5 and any(
-            nums <= k_nums
-            and (not sid or not k_sid or sid == k_sid)
-            and len(words & k_words) / len(words) >= 0.84
-            and len(words & k_words) / max(1, len(words | k_words)) >= 0.74
-            for k_words, k_nums, k_sid in intra_records
-        ):
+        matched_winner: int | None = None
+        if not is_locked and len(words) >= 5:
+            for win_id, k_words, k_nums, k_sid in intra_records:
+                if (
+                    nums <= k_nums
+                    and len(words & k_words) / len(words) >= 0.80
+                    and len(words & k_words) / max(1, len(words | k_words)) >= 0.68
+                ):
+                    matched_winner = win_id
+                    if sid and sid != k_sid:
+                        c_list = corroborated_by_sids.setdefault(win_id, [])
+                        if sid not in c_list:
+                            c_list.append(sid)
+                    break
+        if matched_winner is not None:
             absorbed_nids.append(nid)
             continue
 
         kept_fact_set.add(nid)
         if words:
-            intra_records.append((words, nums, sid))
+            intra_records.append((nid, words, nums, sid))
 
     fact_ids = sorted(kept_fact_set)
 
-    # 3. Pair tool results to actions for Layer 4 Retrieval & Source Ledger.
+    # 3. Pair tool results to actions for Retrieval & Dead-End Ledger and track blocked URLs.
     mech_dep_by_from: dict[int, list[int]] = {}
     for e in all_rels:
         if e.get("type") == "depends_on":
@@ -1546,6 +1720,10 @@ def _render_consolidated_span_block(
             compact_act = compact_act[:112].rstrip() + "..."
 
         if bad_reasons and not has_good:
+            raw_dead_u = str(args.get("url") or an.get("url") or "").strip()
+            if raw_dead_u.startswith(("http://", "https://")):
+                cu_dead = _clean_display_url(raw_dead_u)
+                excluded_urls.update({cu_dead, cu_dead.rstrip("/")})
             entry = f"{compact_act} ({bad_reasons[0]})"
             if entry not in seen_dead_end:
                 seen_dead_end.add(entry)
@@ -1591,7 +1769,6 @@ def _render_consolidated_span_block(
                     seen_search_norm.add(q_key)
                     executed_searches.append(escape(q_clean, quote=False))
 
-    # Preserve standalone recovery audit findings if an orphan recovery tool result had no paired action.
     for rid in sorted(recovery_tool_set):
         if not any(rid in paired_results.get(aid, ()) for aid in action_ids):
             rec_line = _clean_rule_result_body(nodes[rid], str(nodes[rid].get("belief") or ""))
@@ -1600,7 +1777,7 @@ def _render_consolidated_span_block(
 
     substantive_ids = sorted(set(fact_ids) | set(calc_ids) | set(synthesis_ids) | set(task_anchor_ids))
     span_heading = (
-        f"## Steps {s_start}–{s_end} (Consolidated Belief Subgraphs)"
+        f"## Steps {s_start}–{s_end} (Consolidated Source Dossiers & Evidence)"
         if multi_step
         else f"## Step {s_start}"
     )
@@ -1609,9 +1786,9 @@ def _render_consolidated_span_block(
         m = re.match(r"^[A-Za-z]+(\d+)$", sid)
         return (int(m.group(1)) if m else 10**9, sid)
 
-    def _build_ledger_lines() -> list[str]:
+    def _build_ledger_lines(*, include_cached_sources: bool) -> list[str]:
         l_out: list[str] = []
-        if source_ledger:
+        if include_cached_sources and source_ledger:
             s_parts: list[str] = []
             for sid in sorted(source_ledger, key=_sid_sort_key):
                 rec = source_ledger[sid]
@@ -1630,7 +1807,7 @@ def _render_consolidated_span_block(
     if not substantive_ids:
         if not has_non_failed_action:
             return "", [], [], sorted(set(absorbed_nids))
-        ledger_only = _build_ledger_lines()
+        ledger_only = _build_ledger_lines(include_cached_sources=True)
         if not ledger_only:
             return "", [], [], sorted(set(absorbed_nids))
         scope_lbl = f"Steps {s_start}–{s_end}" if multi_step else f"Step {s_start}"
@@ -1643,28 +1820,52 @@ def _render_consolidated_span_block(
         ])
         return text, [], [], sorted(set(absorbed_nids))
 
-    # 4. Layer 1: Cluster substantive nodes into thematic subgraphs.
-    clusters = _cluster_span_substantive_nodes(substantive_ids, nodes, semantic_rels, snapshot)
-
-    # 5. Layer 2 & Layer 3: Render each thematic cluster with span-wide [Sx url] first-use dedup.
+    # 4. Partition surviving facts into Primary [Sx] Source Dossiers vs Search Leads & Snippets.
     sub_set = set(substantive_ids)
+    dossier_facts_by_sid: dict[str, list[int]] = {}
+    search_lead_fact_ids: list[int] = []
+    for nid in fact_ids:
+        sid = _node_source_id(nodes[nid])
+        if sid:
+            dossier_facts_by_sid.setdefault(sid, []).append(nid)
+        else:
+            search_lead_fact_ids.append(nid)
+
     seen_sids: set[str] = set()
     seen_urls: set[str] = set()
+    seen_unfetched_urls: set[str] = set()
     kept_rids: set[int] = set()
-    handled_rids: set[int] = set()
 
     outgoing_sem: dict[int, list[dict[str, Any]]] = {nid: [] for nid in substantive_ids}
     incoming_contradicts: dict[int, list[dict[str, Any]]] = {nid: [] for nid in substantive_ids}
+    intra_span_conflicts: list[dict[str, Any]] = []
     for e in semantic_rels:
         a, b = e["from_id"], e["to_id"]
         if a in sub_set:
             outgoing_sem[a].append(e)
             kept_rids.add(e["id"])
-        if e.get("type") == "contradicts" and b in sub_set and a not in sub_set:
-            incoming_contradicts[b].append(e)
-            kept_rids.add(e["id"])
+        if e.get("type") == "contradicts":
+            if a in sub_set and b in sub_set:
+                intra_span_conflicts.append(e)
+                kept_rids.add(e["id"])
+            elif b in sub_set and a not in sub_set:
+                incoming_contradicts[b].append(e)
+                kept_rids.add(e["id"])
     for nid in outgoing_sem:
         outgoing_sem[nid].sort(key=lambda e: (0 if e.get("type") == "contradicts" else 1, e["id"]))
+
+    # Also record independent cross-source corroborations from semantic `supplements` edges.
+    for e in semantic_rels:
+        if e.get("type") != "supplements":
+            continue
+        a, b = e["from_id"], e["to_id"]
+        if a in nodes and b in sub_set:
+            sid_a = _node_source_id(nodes[a])
+            sid_b = _node_source_id(nodes[b])
+            if sid_a and sid_a != sid_b:
+                clist = corroborated_by_sids.setdefault(b, [])
+                if sid_a not in clist:
+                    clist.append(sid_a)
 
     def _target_loc(target_id: int) -> str:
         tn = nodes.get(target_id)
@@ -1672,11 +1873,12 @@ def _render_consolidated_span_block(
             return ""
         if tn.get("role") == "user":
             return "user request"
+        t_sid = _node_source_id(tn)
         ts = node_steps.get(target_id)
+        if target_id in sub_set and t_sid:
+            return f"in [{t_sid}]"
         if type(ts) is int and ts > 0:
-            if target_id not in sub_set or ts not in span_set:
-                return f"Step {ts}"
-            if multi_step:
+            if target_id not in sub_set or ts not in span_set or multi_step:
                 return f"Step {ts}"
         return ""
 
@@ -1696,13 +1898,25 @@ def _render_consolidated_span_block(
             txt = txt[:107].rstrip() + "..."
         return escape(txt, quote=False)
 
-    def _format_inline_relations(nid: int, *, skip_rids: set[int]) -> str:
+    def _format_inline_relations(nid: int, *, current_dossier_sid: str = "") -> str:
         parts: list[str] = []
+        corr_sids = [s for s in corroborated_by_sids.get(nid, ()) if s != current_dossier_sid]
+        if corr_sids:
+            parts.append(f"corroborated by {', '.join(f'[{escape(s, quote=False)}]' for s in corr_sids[:3])}")
         for e in outgoing_sem.get(nid, ()):
-            if e["id"] in skip_rids:
-                continue
             tid = e["to_id"]
             etype = e["type"]
+            t_sid = _node_source_id(nodes[tid]) if tid in nodes else ""
+            # Inside the same [Sx] dossier, document order already groups related facts together.
+            if current_dossier_sid and t_sid == current_dossier_sid and tid in sub_set:
+                if etype == "supplements":
+                    continue
+                if (
+                    etype == "depends_on"
+                    and nodes[nid].get("role") == "tool"
+                    and (nodes.get(tid) or {}).get("role") == "tool"
+                ):
+                    continue
             loc = _target_loc(tid)
             loc_str = f" ({loc})" if loc else ""
             if etype == "contradicts":
@@ -1717,8 +1931,6 @@ def _render_consolidated_span_block(
             elif etype == "supplements":
                 parts.append(f"supplements [B{tid}]{loc_str}")
         for e in incoming_contradicts.get(nid, ()):
-            if e["id"] in skip_rids:
-                continue
             fid = e["from_id"]
             loc = _target_loc(fid)
             loc_str = f" ({loc})" if loc else ""
@@ -1727,191 +1939,142 @@ def _render_consolidated_span_block(
             parts.append(f"contested by [B{fid}]{loc_str}{note_str}")
         return f" ({'; '.join(parts)})" if parts else ""
 
-    calc_set = set(calc_ids)
-    synth_set = set(synthesis_ids)
-    task_set = set(task_anchor_ids)
-
-    def _render_single_bullet(
-        nid: int,
-        *,
-        indent: str = "",
-        prefix_marker: str = "",
-        extra_tag: str = "",
-        skip_rids: set[int],
-    ) -> str:
-        n = nodes[nid]
-        s_lbl = _step_label(nid)
-        is_synth = nid in synth_set
-        is_task = nid in task_set
-        is_calc = nid in calc_set
-
-        tags: list[str] = []
-        if is_synth:
-            tags.append("Synthesis")
-        elif is_task:
-            tags.append("Subtask")
-        elif is_calc:
-            tags.append("Calculation")
-        if s_lbl:
-            tags.append(s_lbl)
-        if extra_tag:
-            tags.append(extra_tag)
-
-        has_ext_conflict = any(
-            e["type"] == "contradicts" and e["id"] not in skip_rids
-            for e in outgoing_sem.get(nid, ())
-        ) or any(e["id"] not in skip_rids for e in incoming_contradicts.get(nid, ()))
-        warn = "⚠ " if (has_ext_conflict and not prefix_marker.startswith("⚠")) else ""
-
-        body = _format_span_node_body(
-            n,
-            seen_sids=seen_sids,
-            seen_urls=seen_urls,
-            strip_self_report=(is_synth or is_task),
-        )
-        rel_suffix = _format_inline_relations(nid, skip_rids=skip_rids)
-        opening, sep, remainder = body.partition("\n")
-
-        if is_calc and sep:
-            tag_str = f" [{', '.join(tags)}]" if tags else ""
-            indented_body = "\n".join(f"{indent}  {ln}" for ln in body.splitlines())
-            return f"{indent}- {prefix_marker}{warn}[B{nid}]{tag_str}{rel_suffix}\n{indented_body}"
-
-        if is_synth or is_task or is_calc:
-            tag_str = f"[{', '.join(tags)}] " if tags else ""
-        else:
-            tag_str = f"({', '.join(tags)}) " if tags else ""
-
-        first_line = f"{indent}- {prefix_marker}{warn}[B{nid}] {tag_str}{opening}{rel_suffix}"
-        if not sep:
-            return first_line
-        indented_rem = "\n".join(f"{indent}  {ln}" for ln in remainder.splitlines())
-        return f"{first_line}\n{indented_rem}"
+    def _strip_own_dossier_tag(text: str, own_sid: str) -> str:
+        if not own_sid:
+            return text
+        pat = re.compile(rf"\s*\[{re.escape(own_sid)}(?:\s+https?://[^\]]+)?\]")
+        return pat.sub("", text).strip()
 
     lines: list[str] = ["<belief_graph>", span_heading]
-    named_theme_idx = 0
-    total_named = sum(1 for title, _, _ in clusters if title and title != "Additional Findings")
 
-    for title, c_nids, _ in clusters:
-        c_set = set(c_nids)
-        if title:
-            if title == "Additional Findings":
-                lines.append(f"### {title}")
-            elif total_named >= 2:
-                named_theme_idx += 1
-                lines.append(f"### Theme {named_theme_idx}: {escape(title, quote=False)}")
+    # (A) Primary Source Dossiers: each cached Sx document presented as one cohesive reading dossier!
+    if dossier_facts_by_sid:
+        lines.append("### Primary Source Dossiers")
+        for sid in sorted(dossier_facts_by_sid, key=_sid_sort_key):
+            meta = smeta_by_sid.get(sid) or {}
+            s_url = str(meta.get("url") or "").strip()
+            s_title = str(meta.get("title") or "").strip()
+            s_lines = meta.get("total_lines")
+            rec_ops = (source_ledger.get(sid) or {}).get("ops") or []
+            status_bits: list[str] = []
+            if isinstance(s_lines, int) and s_lines > 0:
+                status_bits.append(f"{s_lines} lines")
+            if rec_ops:
+                status_bits.append(", ".join(rec_ops[:3]))
+            elif meta.get("inspected"):
+                status_bits.append("inspected")
+            elif meta.get("preview_truncated"):
+                status_bits.append("preview only")
             else:
-                lines.append(f"### Theme: {escape(title, quote=False)}")
-        elif len(clusters) == 1:
-            lines.append("### Findings")
+                status_bits.append("fetched")
+            status_str = f" ({'; '.join(status_bits)})" if status_bits else ""
+            title_str = f" {escape(s_title, quote=False)}" if s_title else ""
+            url_str = f" — {escape(s_url, quote=False)}" if s_url else ""
+            lines.append(f"#### [{escape(sid, quote=False)}]{title_str}{url_str}{status_str}")
+            seen_sids.add(sid)
+            if s_url:
+                seen_urls.add(s_url)
 
-        # Identify intra-cluster contradiction pairs (rendered side-by-side).
-        intra_conflicts: list[dict[str, Any]] = []
-        conflict_member_ids: set[int] = set()
-        for e in semantic_rels:
-            if e.get("type") == "contradicts" and e["from_id"] in c_set and e["to_id"] in c_set:
-                intra_conflicts.append(e)
-                conflict_member_ids.add(e["from_id"])
-                conflict_member_ids.add(e["to_id"])
-
-        # Build cycle-free 1-level `supplements` parent -> leaf corroborators map inside c_set.
-        c_fact_set = {nid for nid in c_nids if nid not in synth_set and nid not in task_set and nid not in calc_set}
-        in_supp_deg: Counter[int] = Counter()
-        out_supp_edges: dict[int, list[dict[str, Any]]] = {}
-        for e in semantic_rels:
-            if e.get("type") == "supplements" and e["from_id"] in c_set and e["to_id"] in c_set:
-                in_supp_deg[e["to_id"]] += 1
-                out_supp_edges.setdefault(e["from_id"], []).append(e)
-
-        supp_children_by_parent: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-        supp_leaf_set: set[int] = set()
-        for nid in sorted(c_fact_set):
-            if nid in conflict_member_ids or in_supp_deg[nid] > 0:
-                continue
-            cand_edges = [
-                e for e in out_supp_edges.get(nid, ())
-                if e["to_id"] in c_set and e["to_id"] != nid and e["to_id"] not in calc_set
-            ]
-            if not cand_edges:
-                continue
-            # Prefer attaching to the highest-in-degree / earliest anchor in c_set.
-            chosen_e = max(cand_edges, key=lambda e: (in_supp_deg[e["to_id"]], -e["to_id"]))
-            parent_id = chosen_e["to_id"]
-            supp_children_by_parent.setdefault(parent_id, []).append((nid, chosen_e))
-            supp_leaf_set.add(nid)
-            handled_rids.add(chosen_e["id"])
-
-        rendered_here: set[int] = set()
-
-        def _emit_node_with_corroborators(nid: int, *, base_indent: str = "") -> None:
-            if nid in rendered_here:
-                return
-            rendered_here.add(nid)
-            lines.append(_render_single_bullet(nid, indent=base_indent, skip_rids=handled_rids))
-            for child_id, sup_e in supp_children_by_parent.get(nid, ()):
-                if child_id in rendered_here:
-                    continue
-                rendered_here.add(child_id)
-                lines.append(
-                    _render_single_bullet(
-                        child_id,
-                        indent=base_indent + "  ",
-                        prefix_marker="+ ",
-                        extra_tag=f"supplements [B{nid}]",
-                        skip_rids=handled_rids | {sup_e["id"]},
+            for nid in sorted(dossier_facts_by_sid[sid]):
+                n = nodes[nid]
+                s_lbl = _step_label(nid)
+                step_prefix = f"({s_lbl}) " if s_lbl else ""
+                has_conf = (
+                    nid in contradiction_nids
+                    and (
+                        any(e["type"] == "contradicts" for e in outgoing_sem.get(nid, ()))
+                        or bool(incoming_contradicts.get(nid))
                     )
                 )
+                warn = "⚠ " if has_conf else ""
+                body = _format_span_node_body(n, seen_sids=seen_sids, seen_urls=seen_urls)
+                body = _strip_own_dossier_tag(body, sid)
+                rel_suffix = _format_inline_relations(nid, current_dossier_sid=sid)
+                lines.append(f"- {warn}[B{nid}] {step_prefix}{body}{rel_suffix}")
 
-        # (2a) Syntheses / subtasks not locked inside an intra-cluster conflict pair.
-        for nid in c_nids:
-            if (nid in synth_set or nid in task_set) and nid not in conflict_member_ids and nid not in supp_leaf_set:
-                _emit_node_with_corroborators(nid)
-
-        # (2b) Side-by-side intra-cluster contradiction pairs.
-        for e in intra_conflicts:
-            a, b = e["from_id"], e["to_id"]
-            handled_rids.add(e["id"])
-            kept_rids.add(e["id"])
-            if a in rendered_here and b in rendered_here:
+    # (B) Verbatim Calculations & Quantitative Tables (with prose-dump guard & dedup)
+    if calc_ids:
+        calc_lines: list[str] = []
+        seen_calc_sigs: list[set[str]] = []
+        for nid in sorted(calc_ids):
+            n = nodes[nid]
+            body = _format_span_node_body(n, seen_sids=seen_sids, seen_urls=seen_urls)
+            if not body:
                 continue
+            c_sig = _node_tokens(body)
+            if len(c_sig) >= 8 and any(
+                len(c_sig & prev) / len(c_sig) >= 0.88
+                and len(c_sig & prev) / max(1, len(c_sig | prev)) >= 0.80
+                for prev in seen_calc_sigs
+            ):
+                absorbed_nids.append(nid)
+                continue
+            if c_sig:
+                seen_calc_sigs.append(c_sig)
+            if len(body) > 650:
+                digit_cnt = sum(1 for ch in body if ch.isdigit())
+                has_table_delim = body.count("|") >= 6 or body.count("\t") >= 4
+                if digit_cnt / max(1, len(body)) < 0.025 and not has_table_delim:
+                    body = body[:420].rstrip() + " ... [prose print excerpt; full text remains in /sources]"
+            s_lbl = _step_label(nid)
+            tags = ["Calculation", *([s_lbl] if s_lbl else [])]
+            rel_suffix = _format_inline_relations(nid)
+            if "\n" in body:
+                indented = "\n".join(f"  {ln}" for ln in body.splitlines())
+                calc_lines.append(f"- [B{nid}] [{', '.join(tags)}]{rel_suffix}\n{indented}")
+            else:
+                calc_lines.append(f"- [B{nid}] [{', '.join(tags)}] {body}{rel_suffix}")
+        if calc_lines:
+            lines.append("### Verbatim Calculations & Quantitative Outputs")
+            lines.extend(calc_lines)
+
+    # (C) Search Findings & Unfetched Primary Leads (preserving clean direct unfetched URLs!)
+    if search_lead_fact_ids:
+        lines.append("### Search Findings & Unfetched Primary Leads")
+        for nid in sorted(search_lead_fact_ids):
+            n = nodes[nid]
+            s_lbl = _step_label(nid)
+            step_prefix = f"({s_lbl}) " if s_lbl else ""
+            has_conf = any(e["type"] == "contradicts" for e in outgoing_sem.get(nid, ())) or bool(incoming_contradicts.get(nid))
+            warn = "⚠ " if has_conf else ""
+            body = _format_span_node_body(n, seen_sids=seen_sids, seen_urls=seen_urls)
+            cand_url = _clean_unfetched_candidate_url(
+                str(n.get("source_url") or ""),
+                excluded_urls=excluded_urls | seen_urls | seen_unfetched_urls,
+            )
+            url_lead = ""
+            if cand_url and cand_url not in body:
+                seen_unfetched_urls.add(cand_url)
+                url_lead = f" [unfetched URL: {escape(cand_url, quote=False)}]"
+            rel_suffix = _format_inline_relations(nid)
+            lines.append(f"- {warn}[B{nid}] {step_prefix}{body}{url_lead}{rel_suffix}")
+
+    # (D) Cross-Source Contradictions & Grounded Syntheses
+    if intra_span_conflicts or synthesis_ids or task_anchor_ids:
+        lines.append("### Cross-Source Contradictions & Grounded Syntheses")
+        for e in intra_span_conflicts:
+            a, b = e["from_id"], e["to_id"]
+            loc_a = f" ({_target_loc(a)})" if _target_loc(a) else ""
+            loc_b = f" ({_target_loc(b)})" if _target_loc(b) else ""
             note = _clip_edge_note(e.get("note") or e.get("reason"), 140)
             note_suffix = f": {note}" if note else ""
-            lines.append(f"- ⚠ Contradiction ([B{a}] vs [B{b}]){note_suffix}")
-            if a not in rendered_here:
-                _emit_node_with_corroborators(a, base_indent="  ")
-            if b not in rendered_here:
-                _emit_node_with_corroborators(b, base_indent="  ")
+            lines.append(f"- ⚠ Contradiction ([B{a}]{loc_a} vs [B{b}]{loc_b}){note_suffix}")
+        for nid in (*synthesis_ids, *task_anchor_ids):
+            n = nodes[nid]
+            s_lbl = _step_label(nid)
+            kind = "Subtask" if nid in set(task_anchor_ids) else "Synthesis"
+            tags = [kind, *([s_lbl] if s_lbl else [])]
+            has_conf = any(e["type"] == "contradicts" for e in outgoing_sem.get(nid, ())) or bool(incoming_contradicts.get(nid))
+            warn = "⚠ " if has_conf else ""
+            body = _format_span_node_body(n, seen_sids=seen_sids, seen_urls=seen_urls, strip_self_report=True)
+            rel_suffix = _format_inline_relations(nid)
+            lines.append(f"- {warn}[B{nid}] [{', '.join(tags)}] {body}{rel_suffix}")
 
-        # (2c) Backbone empirical evidence roots (corroborated hubs & primary Sx facts first, then ID order).
-        evidence_roots = [
-            nid for nid in c_nids
-            if nid not in rendered_here and nid not in supp_leaf_set and nid not in calc_set
-        ]
-        evidence_roots.sort(
-            key=lambda i: (
-                0 if supp_children_by_parent.get(i) else 1,
-                0 if _node_source_id(nodes[i]) else 1,
-                i,
-            )
-        )
-        for nid in evidence_roots:
-            _emit_node_with_corroborators(nid)
-
-        # Safety catch: any leaf whose parent was already emitted earlier or any remaining non-calc node.
-        for nid in c_nids:
-            if nid not in rendered_here and nid not in calc_set:
-                _emit_node_with_corroborators(nid)
-
-        # (2d) Verbatim calculation outputs.
-        for nid in c_nids:
-            if nid in calc_set and nid not in rendered_here:
-                _emit_node_with_corroborators(nid)
-
-    # 6. Layer 4: Bottom Retrieval & Source Ledger.
-    ledger_lines = _build_ledger_lines()
+    # (E) Compact Retrieval & Dead-End Ledger (omit cached_sources list when already shown in Primary Source Dossiers!)
+    ledger_lines = _build_ledger_lines(include_cached_sources=not bool(dossier_facts_by_sid))
     if ledger_lines:
         scope_lbl = f"Steps {s_start}–{s_end}" if multi_step else f"Step {s_start}"
-        lines.append(f"### Retrieval & Source Ledger ({scope_lbl} — already executed, do not repeat)")
+        lines.append(f"### Retrieval & Dead-End Ledger ({scope_lbl} — already executed, do not repeat)")
         lines.extend(ledger_lines)
 
     lines.append("</belief_graph>")

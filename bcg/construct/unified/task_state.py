@@ -1666,22 +1666,32 @@ def _render_organized_task_state(
         else ""
     )
     blocks_ref = (
-        "`## Steps A–B` / `## Step K` blocks and `(raw)` turns above"
+        "`#### [Sx]` source dossiers / `[Bn]` entries in `## Steps A–B` blocks and `(raw)` turns above"
         if has_compacted_steps
         else "`(raw)` turns above"
     )
     guide_body = (
-        "IMPORTANT: Each deliverable below indexes relevant findings across steps. Treat this block as your "
-        f"thematic navigation map and analytical spine — read the {blocks_ref} first for exact figures, "
-        "conditions, quotes, and tables; when finer original text or full tables are needed, inspect cached "
-        f"documents (`->Sx` / `/sources/Sx.txt`) directly via `read_source`, `find_in_source`, or `run_python_code`{recover_clause} "
-        "rather than relying solely on summaries here. "
+        "IMPORTANT: Each deliverable below indexes relevant findings across steps and cached `[Sx]` dossiers. "
+        f"Treat this block as your deliverable navigation map and analytical spine — read the {blocks_ref} "
+        "first for exact figures, causal mechanisms, qualifying conditions, quotes, and tables; when finer "
+        "original text or full tables are needed, inspect cached documents (`->Sx` / `/sources/Sx.txt`) "
+        f"directly via `read_source`, `find_in_source`, or `run_python_code`{recover_clause} (or fetch `[unfetched URL: ...]` "
+        "primary leads directly rather than repeating broad searches). "
         "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, or unread "
         "primary sources remain open; once core evidence is well covered, synthesize clear causal mechanisms, "
-        "structural trends, and comparative conclusions from high- and externally sourced medium-confidence findings "
-        "(treat medium-confidence external web/company/institutional facts as valid citable evidence — never omit or "
-        "mark them 'unverified'), and cross-check only genuinely low-confidence unbacked guesses or conflicted items."
+        "explicit transmission chains, direct cross-framework/case comparisons, and boundary conditions from high- and externally sourced "
+        "medium-confidence findings (treat medium-confidence external web/company/institutional facts as valid citable "
+        "evidence — never omit or mark them 'unverified'), and cross-check only genuinely low-confidence unbacked guesses or conflicted items."
     )
+    tool_action_counts = Counter(
+        str(n.get("tool_name") or "tool")
+        for n in nodes.values()
+        if n.get("extraction_method") == "rule_tool_call"
+    )
+    tool_telemetry_line = ""
+    if sum(tool_action_counts.values()) >= 6:
+        ordered_t = ", ".join(f"{escape(k, quote=False)}×{v}" for k, v in tool_action_counts.most_common(6))
+        tool_telemetry_line = f"\nTool calls used so far: {ordered_t}."
     lag = 0
     if type(org_step) is int and org_step > 0:
         lag = max(0, cur_step - org_step) if cur_step >= org_step else 0
@@ -1691,9 +1701,9 @@ def _render_organized_task_state(
             freshness = "assessed before your latest turn — reconcile with your last turn above"
         else:
             freshness = f"assessed {lag} turns ago — reconcile with your last {lag} turns above"
-        header = f"## Task state\nLive BCG thematic index & reasoning state ({freshness}).\n{guide_body}"
+        header = f"## Task state\nLive BCG thematic index & reasoning state ({freshness}).{tool_telemetry_line}\n{guide_body}"
     else:
-        header = f"## Task state\nLive BCG thematic index & reasoning state.\n{guide_body}"
+        header = f"## Task state\nLive BCG thematic index & reasoning state.{tool_telemetry_line}\n{guide_body}"
 
     resolved_conflicts = {i for i in organized.get("resolved_conflict_ids", ()) if type(i) is int}
     conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_conflicts)

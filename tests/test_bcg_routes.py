@@ -465,7 +465,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         "RAW_A:call-0-0",
         "BG:Step 2",
         "RAW_A:call-2-0",
-        "BG:Steps 4–5 (Consolidated Belief Subgraphs)",
+        "BG:Steps 4–5 (Consolidated Source Dossiers & Evidence)",
         "RAW_A:call-5-0",
         "TS",
     ]
@@ -506,7 +506,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         if m.get("role") == "user" and "## Steps 4–5" in str(m.get("content") or "")
     )
     assert res8[:span45_idx_in_res7] == res7[:span45_idx_in_res7]
-    assert "## Steps 4–6 (Consolidated Belief Subgraphs)" in str(res8[span45_idx_in_res7].get("content") or "")
+    assert "## Steps 4–6 (Consolidated Source Dossiers & Evidence)" in str(res8[span45_idx_in_res7].get("content") or "")
     assert res8[-1].get("role") == "developer"
     assert str(res8[-1].get("content") or "").startswith("<task_state>")
 
@@ -525,7 +525,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         if m.get("role") == "user" and str(m.get("content") or "").startswith("<belief_graph>")
     ]
     assert len(bg_blocks_9) == 1
-    assert bg_blocks_9[0].startswith("<belief_graph>\n## Steps 2–6 (Consolidated Belief Subgraphs)\n")
+    assert bg_blocks_9[0].startswith("<belief_graph>\n## Steps 2–6 (Consolidated Source Dossiers & Evidence)\n")
 
     # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
     mem_reloaded = BCGMemory(mem.settings, tmp_path, "scope-semantic_targeted", backend=mem.backend, render_style="v1")
@@ -1234,31 +1234,36 @@ async def test_semantic_targeted_window_folds_raw_steps_before_dropping_belief_g
     assert len(mem._targeted_compacted_steps) > 2  # oversized raw steps 3..5 folded automatically
     joined_wire = "\n".join(str(m.get("content") or "") for m in wire_msgs)
     assert "(Step 1)" in joined_wire and "(Step 2)" in joined_wire
-    assert "Consolidated Belief Subgraphs" in joined_wire
+    assert "Consolidated Source Dossiers & Evidence" in joined_wire
 
 
-def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
-    """Verify 4-layer pure-graph-topology consolidation: deliverable clustering, number-safe
-    time-series preservation, zero hard cap (>110 facts), syntheses + depends_on, indented
-    + supplements corroborations, side-by-side ⚠ Contradiction pairs (intra- and cross-span),
-    multiline calculations, span-wide first-use [Sx url] dedup, and Retrieval & Source Ledger.
+def test_dual_axis_source_dossier_span_consolidation_fidelity() -> None:
+    """Verify Dual-Axis Source-Dossier consolidation: cohesive #### [Sx] dossiers in reading order,
+    redundant per-bullet [Sx] tag stripping, direct [unfetched URL: ...] search lead preservation,
+    opaque Google redirect stripping, true cross-step paraphrase collapse across supplements edges,
+    tentative early-guess filtering, number-safe time-series retention, and zero max_facts cap.
     """
     from workflows.stateful_react_agent.bcg.routes import _render_consolidated_span_block
 
     nodes: dict[int, dict] = {
         1: {"id": 1, "role": "user", "task_role": "task", "belief": "Analyze lithium supply & fiscal subsidies 2019-2023."},
-        # Step 1: initial search + fetch S1 + time-series row 2019 + dead-end paywall fetch
+        # Step 1: initial search (clean unfetched URL + opaque google redirect URL) + fetch S1 + dead-end paywall fetch
         10: {"id": 10, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search",
              "tool_call_id": "tc_s1", "tool_arguments": {"query": "global lithium carbonate output 2019 2021 USGS"},
              "belief": 'web_search "global lithium carbonate output 2019 2021 USGS"'},
         11: {"id": 11, "role": "tool", "task_role": "evidence", "tool_name": "web_search", "tool_call_id": "tc_s1",
-             "source_url": "https://unfetched-snippet.example.org/li",
+             "source_url": "https://trade-assoc.example.org/li-2021-report.pdf",
              "belief": "Preliminary trade association estimate put 2021 global lithium output at 410 kt LCE."},
+        16: {"id": 16, "role": "tool", "task_role": "evidence", "tool_name": "web_search", "tool_call_id": "tc_s1",
+             "source_url": "https://www.google.com/goto?url=CAESsQEBxCJF14PM6p&gsessionid=abc123",
+             "belief": "Brine evaporation ponds in Atacama face water-table permitting caps."},
+        17: {"id": 17, "role": "assistant", "task_role": "conclusion", "stance": "possible", "confidence": 0.42,
+             "belief": "The assistant speculates that output might possibly be around 400 kt."},
         12: {"id": 12, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
              "tool_call_id": "tc_f1", "tool_arguments": {"url": "https://pubs.usgs.gov/mcs2023.pdf"},
              "belief": 'web_fetch "https://pubs.usgs.gov/mcs2023.pdf"'},
         13: {"id": 13, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f1",
-             "source_cache": {"source_id": "S1", "url": "https://pubs.usgs.gov/mcs2023.pdf"},
+             "source_cache": {"source_id": "S1", "title": "USGS Mineral Commodity Summaries 2023", "url": "https://pubs.usgs.gov/mcs2023.pdf", "total_lines": 320},
              "entities": ["USGS", "Lithium Carbonate"],
              "belief": "In 2019, global lithium carbonate output reached 310 kt LCE [S1 https://pubs.usgs.gov/mcs2023.pdf]."},
         14: {"id": 14, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
@@ -1267,7 +1272,7 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
         15: {"id": 15, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_dead",
              "belief": "[BLOCKED] Source is unavailable for this task."},
         # Step 2: read_source S1 -> 2021 row (shares 85% words with B13, differs ONLY in numbers 2021 & 490!)
-        # + true verbatim duplicate of B13 + corroboration from S2 + contradiction vs B11
+        # + exact cross-step paraphrase B22 linked by a supplements edge (must still collapse!) + corroboration from S2
         20: {"id": 20, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "read_source",
              "tool_call_id": "tc_r1", "tool_arguments": {"source_id": "S1", "start_line": 40, "end_line": 120},
              "belief": "read_source S1 L40-120"},
@@ -1283,18 +1288,18 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
              "tool_call_id": "tc_f2", "tool_arguments": {"url": "https://iea.org/critical-minerals-2023"},
              "belief": 'web_fetch "https://iea.org/critical-minerals-2023"'},
         24: {"id": 24, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f2",
-             "source_cache": {"source_id": "S2", "url": "https://iea.org/critical-minerals-2023"},
+             "source_cache": {"source_id": "S2", "title": "IEA Critical Minerals 2023", "url": "https://iea.org/critical-minerals-2023", "total_lines": 540},
              "entities": ["IEA", "Lithium Carbonate"],
              "belief": "IEA confirms brine-plus-spodumene refined supply hit 492 kt LCE in 2021 [S2 https://iea.org/critical-minerals-2023]."},
-        # Step 3: Second deliverable (fiscal subsidies) + cross-span contradiction against uncompacted Step 6 node B900 + Python table + Synthesis
-        30: {"id": 30, "role": "assistant", "task_role": "conclusion",
+        # Step 3: S3 + cross-span contradiction against uncompacted Step 6 node B900 + Python table + Grounded Synthesis
+        30: {"id": 30, "role": "assistant", "task_role": "conclusion", "stance": "confirmed", "confidence": 0.82,
              "entities": ["USGS", "IEA", "Lithium Carbonate"],
              "belief": "The assistant concludes that official USGS/IEA series establish a 58.1% expansion in global lithium supply from 2019 to 2021."},
         31: {"id": 31, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
              "tool_call_id": "tc_f3", "tool_arguments": {"url": "https://mof.gov.cn/ev-subsidy-2022"},
              "belief": 'web_fetch "https://mof.gov.cn/ev-subsidy-2022"'},
         32: {"id": 32, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f3",
-             "source_cache": {"source_id": "S3", "url": "https://mof.gov.cn/ev-subsidy-2022"},
+             "source_cache": {"source_id": "S3", "title": "MOF 2022 NEV Subsidy Circular", "url": "https://mof.gov.cn/ev-subsidy-2022", "total_lines": 180},
              "entities": ["NEV Subsidy", "MOF"],
              "belief": "MOF 2022 circular reduced central NEV purchase subsidy rates by 30% year-on-year [S3 https://mof.gov.cn/ev-subsidy-2022]."},
         33: {"id": 33, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "run_python_code",
@@ -1304,11 +1309,9 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
              "tool_name": "run_python_code", "tool_call_id": "tc_py",
              "entities": ["Lithium Carbonate"],
              "belief": "The run_python_code tool returned:\nYear | Output_kt | YoY\n2019 | 310.0 | -\n2021 | 490.0 | +58.1%"},
-        # Uncompacted raw Step 6 node for cross-span contradiction test
         900: {"id": 900, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
               "belief": "Municipal pilot cities added a local 10,000 RMB replacement voucher offsetting central phase-out."},
     }
-    # Add 105 distinct quantitative facts in Step 4 to prove ZERO max_facts=90 hard truncation!
     step4_ids: list[int] = []
     for k in range(105):
         nid = 100 + k
@@ -1325,7 +1328,7 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
         step4_ids.append(nid)
 
     grouped = {
-        1: [10, 11, 12, 13, 14, 15],
+        1: [10, 11, 12, 13, 14, 15, 16, 17],
         2: [20, 21, 22, 23, 24],
         3: [30, 31, 32, 33, 34],
         4: step4_ids,
@@ -1333,14 +1336,11 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
     }
     node_steps = {nid: s for s, nids in grouped.items() for nid in nids}
     rels = [
-        # Intra-theme contradiction: official USGS B21 contradicts preliminary snippet B11
         {"id": 1, "from_id": 21, "to_id": 11, "type": "contradicts", "note": "Official USGS final survey (490 kt, incl. brine/spodumene) revises preliminary trade estimate (410 kt)."},
-        # Cross-source corroboration: IEA B24 supplements USGS B21
         {"id": 2, "from_id": 24, "to_id": 21, "type": "supplements", "note": "Independent IEA refining balance corroborates ~490 kt."},
-        # Synthesis B30 depends on B13 and B21
+        {"id": 6, "from_id": 22, "to_id": 13, "type": "supplements", "note": "Repeated 2019 figure across read_source window."},
         {"id": 3, "from_id": 30, "to_id": 13, "type": "depends_on", "note": "2019 baseline"},
         {"id": 4, "from_id": 30, "to_id": 21, "type": "depends_on", "note": "2021 endpoint"},
-        # Cross-span contradiction from B32 to raw Step 6 node B900
         {"id": 5, "from_id": 32, "to_id": 900, "type": "contradicts", "note": "Central subsidy cut vs local municipal voucher offset"},
     ]
     snapshot = {
@@ -1367,36 +1367,40 @@ def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
         node_steps=node_steps,
     )
 
-    assert block.startswith("<belief_graph>\n## Steps 1–4 (Consolidated Belief Subgraphs)\n")
-    # Layer 1: Deliverable-clustered thematic headers
-    assert "### Theme 1: Global Lithium Output Trajectory (2019–2021)" in block
-    assert "### Theme 2: Fiscal NEV Subsidy Phase-Out &amp; Regional Settlements" in block
-    # Number-safe time series: BOTH 2019/310 kt [B13] AND 2021/490 kt [B21] survive, while exact duplicate [B22] is absorbed!
+    assert block.startswith("<belief_graph>\n## Steps 1–4 (Consolidated Source Dossiers & Evidence)\n")
+    # Orthogonal Source-Dossier headers (one URL & title per Sx dossier, zero redundant [S3] tag spam on 105 rows!)
+    assert "### Primary Source Dossiers" in block
+    assert "#### [S1] USGS Mineral Commodity Summaries 2023 — https://pubs.usgs.gov/mcs2023.pdf (320 lines; fetched, read L40-120)" in block
+    assert "#### [S3] MOF 2022 NEV Subsidy Circular — https://mof.gov.cn/ev-subsidy-2022 (180 lines; fetched)" in block
+    assert block.count("https://pubs.usgs.gov/mcs2023.pdf") == 1
+    assert block.count("https://mof.gov.cn/ev-subsidy-2022") == 1
+    assert "[S3]" not in block.split("#### [S3]")[1].split("### ")[0]  # zero redundant [S3] on 106 S3 rows!
+    # Number-safe time series: BOTH 2019/310 kt [B13] AND 2021/490 kt [B21] survive; exact paraphrase [B22] collapses even with supplements edge!
     assert 13 in kept_nids and 21 in kept_nids
     assert 22 not in kept_nids and 22 in absorbed_nids
+    # Tentative Step-1 speculation [B17] (stance='possible') is filtered out; grounded Step-3 [B30] survives!
+    assert 17 not in kept_nids and "[B17]" not in block
+    assert "[B30] [Synthesis, Step 3] Official USGS/IEA series establish a 58.1% expansion" in block
+    assert "depends_on [B13] (in [S1]): 2019 baseline" in block
+    # Cross-source corroboration tag on [B21] from [S2]
+    assert "corroborated by [S2]" in block
     # Zero hard cap: all 105 prefecture rows survive 100%!
     assert all((100 + k) in kept_nids for k in range(105))
     assert "Prefecture_0 disbursed 120.0 million RMB" in block
     assert "Prefecture_104 disbursed 484.0 million RMB" in block
-    # Layer 2: Synthesis with stripped self-report prefix + depends_on, side-by-side intra-span contradiction,
-    # indented + supplements corroboration, cross-span contradiction snippet, and multiline calculation table!
-    assert "[B30] [Synthesis, Step 3] Official USGS/IEA series establish a 58.1% expansion" in block
-    assert "depends_on [B13] (Step 1)" in block
-    assert "- ⚠ Contradiction ([B21] vs [B11]): Official USGS final survey" in block
-    assert "+ [B24] (Step 2, supplements [B21]) IEA confirms" in block
+    # Direct unfetched search lead URL preserved, while opaque google.com/goto redirect wrapper is stripped!
+    assert "### Search Findings & Unfetched Primary Leads" in block
+    assert "[unfetched URL: https://trade-assoc.example.org/li-2021-report.pdf]" in block
+    assert "google.com/goto" not in block
+    # Explicit intra-span & cross-span contradictions + multiline calculation table + Retrieval & Dead-End Ledger
+    assert "- ⚠ Contradiction ([B21] (in [S1]) vs [B11] (Step 1)): Official USGS final survey" in block
     assert 'contradicts [B900] (Step 6): Central subsidy cut vs local municipal voucher offset — vs [B900]: "Municipal pilot cities added a local 10,000 RMB' in block
-    assert "Year | Output_kt | YoY\n    2019 | 310.0 | -\n    2021 | 490.0 | +58.1%" in block or "Year | Output_kt | YoY\n  2019 | 310.0 | -" in block
-    # Layer 3: First-use full [Sx url] preserved once per Sx, subsequent uses compact [Sx]; unfetched snippet URL excluded!
-    assert block.count("https://pubs.usgs.gov/mcs2023.pdf") == 1
-    assert block.count("https://mof.gov.cn/ev-subsidy-2022") == 1
-    assert block.count("[S3]") >= 100
-    assert "unfetched-snippet.example.org" not in block
-    # Layer 4: Compact bottom Retrieval & Source Ledger with cached sources, executed search, and dead-end blocked fetch
-    assert "### Retrieval & Source Ledger (Steps 1–4 — already executed, do not repeat)" in block
-    assert "S1 (pubs.usgs.gov; fetched, read L40-120)" in block
+    assert "### Verbatim Calculations & Quantitative Outputs" in block
+    assert "Year | Output_kt | YoY\n  2019 | 310.0 | -\n  2021 | 490.0 | +58.1%" in block
+    assert "### Retrieval & Dead-End Ledger (Steps 1–4 — already executed, do not repeat)" in block
     assert '"global lithium carbonate output 2019 2021 USGS"' in block
     assert 'web_fetch "https://paywall.market.example/report" (blocked)' in block
-    assert set(kept_rids) == {1, 2, 3, 4, 5}
+    assert {1, 2, 3, 4, 5}.issubset(set(kept_rids))
 
 
 @pytest.mark.asyncio
