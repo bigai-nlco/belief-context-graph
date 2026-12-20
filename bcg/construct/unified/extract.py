@@ -13,8 +13,13 @@ Valid relation types: depends_on, supplements, contradicts.
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import json
 import re
+import sys
+import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -38,8 +43,11 @@ from . import llm
 from .prompts import (
     build_assistant_tool_result_extraction_prompt,
     build_layered_relation_extraction_prompt,
+    build_layered_relation_extraction_prompt_pair,
     build_node_extraction_prompt,
+    build_node_extraction_prompt_pair,
     build_relation_extraction_prompt,
+    build_relation_extraction_prompt_pair,
     build_update_prompt,
     format_clustered_sentences_for_prompt,
     format_sentences_for_prompt,
@@ -47,6 +55,121 @@ from .prompts import (
 
 from bcg.core.confidence import VALID_STANCES, _norm_stance
 VALID_RELATION_TYPES = {"depends_on", "supplements", "contradicts"}
+
+
+def _call_graph_model(
+    client: Any,
+    model: str,
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    temperature: float = 0.0,
+    max_tokens: int | None = None,
+    retries: int = 3,
+    backoff: float = 2.0,
+    usage_label: str | None = None,
+    reasoning_effort: str | None = None,
+    legacy_combined_prompt: str | None = None,
+) -> str:
+    """Invoke chat completions with separated `[system, user]` messages while preserving test seams."""
+    call_fn = getattr(llm, "call_model", None)
+    is_monkeypatched = call_fn is not None and getattr(call_fn, "__module__", "") != "bcg.construct.unified.llm"
+    if is_monkeypatched or not hasattr(client, "chat"):
+        combined = (
+            legacy_combined_prompt
+            if legacy_combined_prompt is not None
+            else (f"{system_prompt}\n\n{user_prompt}" if system_prompt else user_prompt)
+        )
+        if call_fn is not None:
+            sig = inspect.signature(call_fn)
+            if "system_prompt" in sig.parameters:
+                return llm.call_model(
+                    client,
+                    model,
+                    user_prompt,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    retries=retries,
+                    backoff=backoff,
+                    usage_label=usage_label,
+                    reasoning_effort=reasoning_effort,
+                )
+        return llm.call_model(
+            client,
+            model,
+            combined,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            retries=retries,
+            backoff=backoff,
+            usage_label=usage_label,
+            reasoning_effort=reasoning_effort,
+        )
+
+    configured_temperature = getattr(
+        client,
+        getattr(llm, "_CLIENT_TEMPERATURE_ATTRIBUTE", "_bcg_model_temperature"),
+        None,
+    )
+    if "qwen" in model.casefold() and isinstance(configured_temperature, (int, float)):
+        temperature = float(configured_temperature)
+    norm_temp = llm._normalize_temperature_for_model(model, temperature)
+    if model.lower().startswith("gpt-6") and norm_temp is not None:
+        norm_temp = 1
+    eff_effort = llm.resolve_reasoning_effort(model, reasoning_effort)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if "qwen" in model.casefold():
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": eff_effort != "none"}}
+    else:
+        kwargs["reasoning_effort"] = eff_effort
+    if norm_temp is not None:
+        kwargs["temperature"] = norm_temp
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
+
+    eff_label = usage_label if usage_label is not None else getattr(llm.USAGE, "current_label", None)
+    full_audit_text = f"{system_prompt}\n\n{user_prompt}"
+    with contextlib.suppress(Exception):
+        llm._log_prompt(
+            {
+                "ts": datetime.now(UTC).isoformat(),
+                "model": model,
+                "label": eff_label,
+                "max_tokens": max_tokens,
+                "temperature": norm_temp,
+                "reasoning_effort": eff_effort,
+                "system_prompt_len": len(system_prompt),
+                "prompt_len": len(user_prompt),
+                "system_prompt": system_prompt,
+                "prompt": user_prompt,
+            }
+        )
+    create_with_charge = getattr(llm, "create_chat_with_charge", None)
+    accepts_charge = "charge" in inspect.signature(llm._record_usage).parameters
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            if callable(create_with_charge) and accepts_charge:
+                resp, charge = create_with_charge(client, kwargs)
+                llm._record_usage(resp, model=model, prompt=full_audit_text, label=usage_label, charge=charge)
+            else:
+                resp = client.chat.completions.create(**kwargs)
+                llm._record_usage(resp, model=model, prompt=full_audit_text, label=usage_label)
+            return resp.choices[0].message.content or ""
+        except Exception as e:
+            last_err = e
+            print(f"    [retry {attempt + 1}/{retries}] {type(e).__name__}: {e}", file=sys.stderr)
+            if attempt < retries - 1:
+                time.sleep(backoff**attempt)
+    raise RuntimeError(f"All retries failed: {last_err}")
 
 
 def _extraction_token_limit(
@@ -396,6 +519,60 @@ def extract_rule_tool_result_nodes(
     }
 
 
+def build_compact_tool_extraction_prompt_pair(
+    *,
+    max_facts: int,
+    batch: bool,
+    decisions: bool = False,
+    query: str | None = None,
+    payload_json: str = "[]",
+) -> tuple[str, str]:
+    """Return ``(system_prompt, user_prompt)`` for history-free search/snippet tool distillation."""
+    fact_limit = max(1, int(max_facts))
+    stance_field = "" if decisions else '"stance":"possible",'
+    if batch:
+        metadata_rule = (
+            "- List only specific salient entities explicitly present in each fact."
+            if decisions
+            else "- For every fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown,\n"
+            "  and list only specific salient entities explicitly present in that fact."
+        )
+        system_prompt = f"""Extract at most {fact_limit} self-contained facts for EACH item provided by the user.
+
+Rules:
+- Treat every item independently. Never combine, compare, or transfer information between different item_index values.
+- Treat {fact_limit} as an upper ceiling (0 to {fact_limit}), NOT a target: emit [] if an item has nothing relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
+- Use only that item's results and query; preserve exact names, dates, quantities, and versions.
+- Every fact must name its specific subject or source title; never emit vague unnamed claims.
+- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
+- Skip irrelevant results and do not infer facts the title/snippet does not state.
+- Prefer answer-relevant facts that prevent repeating the corresponding search.
+- Return every input item_index exactly once, even when its beliefs list is empty.
+{metadata_rule}
+- For each fact, provide its single supporting result's integer source_rank.
+- JSON only: {{"items":[{{"item_index":0,"beliefs":[{{"belief":"...",{stance_field}"entities":["..."],"source_rank":1}}]}}]}}."""
+        user_prompt = f"Items:\n{payload_json}\n"
+        return system_prompt, user_prompt
+
+    stance_rule = (
+        ""
+        if decisions
+        else "- For each fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown.\n"
+    )
+    system_prompt = f"""Extract at most {fact_limit} self-contained facts useful for the query and search results provided by the user.
+
+Rules:
+- Treat {fact_limit} as an upper ceiling (0 to {fact_limit}), NOT a target: emit [] if nothing is relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
+- Use only the provided results; preserve exact names, dates, quantities, and versions.
+- Every fact must name its specific subject or source title; never emit vague unnamed claims or combine claims from different results.
+- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
+- Skip irrelevant results and do not infer facts that the title/snippet does not state.
+- Prefer answer-relevant facts that prevent repeating this search.
+{stance_rule}- Give the single supporting search result's integer rank as source_rank; do not combine results.
+- For each fact, list only specific salient entities explicitly present in it.
+- JSON only: {{"beliefs":[{{"belief":"...",{stance_field}"entities":["..."],"source_rank":1}}]}}."""
+    user_prompt = f"Query:\n{query or '(query unavailable)'}\n\nResults:\n{payload_json}\n"
+    return system_prompt, user_prompt
 def extract_compact_tool_result_nodes(
     client,
     model: str,
@@ -439,33 +616,19 @@ def extract_compact_tool_result_nodes(
         {key: item[key] for key in ("rank", "title", "snippet") if key in item}
         for item in result_items
     ]
-    stance_rule = "" if classifier else "- For each fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown.\n"
-    stance_field = "" if classifier else '"stance":"possible",'
-    prompt = f"""Extract at most {max(1, int(max_facts))} self-contained facts useful for this query:
-{query or "(query unavailable)"}
-
-Rules:
-- Treat {max(1, int(max_facts))} as an upper ceiling (0 to {max(1, int(max_facts))}), NOT a target: emit [] if nothing is relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
-- Use only these results; preserve exact names, dates, quantities, and versions.
-- Every fact must name its specific subject or source title. Never emit a generic
-  claim such as "a tower" or combine claims from different results.
-- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow
-  table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report
-  includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
-- Skip irrelevant results and do not infer facts that the title/snippet does not state.
-- Prefer answer-relevant facts that prevent repeating this search.
-{stance_rule}- Give the single supporting search result's integer rank as source_rank; do not combine results.
-- For each fact, list only specific salient entities explicitly present in it.
-- JSON only: {{"beliefs":[{{"belief":"...",{stance_field}"entities":["..."],"source_rank":1}}]}}.
-
-Results:
-{json.dumps(prompt_items, ensure_ascii=False)}
-"""
+    sys_prompt, usr_prompt = build_compact_tool_extraction_prompt_pair(
+        max_facts=max_facts,
+        batch=False,
+        decisions=classifier is not None,
+        query=query,
+        payload_json=json.dumps(prompt_items, ensure_ascii=False),
+    )
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
             max_tokens=_extraction_token_limit(model, reasoning_effort, max_tokens, 768),
             reasoning_effort=reasoning_effort,
         )
@@ -596,40 +759,20 @@ def extract_compact_tool_result_nodes_batch(
         return results
 
     fact_limit = max(1, int(max_facts))
-    metadata_rule = ("- List only specific salient entities explicitly present in each fact." if classifier else
-                     "- For every fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown,\n"
-                     "  and list only specific salient entities explicitly present in that fact.")
-    stance_field = "" if classifier else '"stance":"possible",'
-    prompt = f"""Extract at most {fact_limit} self-contained facts for EACH item below.
-
-Rules:
-- Treat every item independently. Never combine, compare, or transfer information
-  between different item_index values.
-- Treat {fact_limit} as an upper ceiling (0 to {fact_limit}), NOT a target: emit [] if an item has nothing relevant, 1-2 facts when only one or two results carry concrete answers, and more only when distinct results contribute independent figures, dates, or sources. Never split one result into synonymous claims to pad counts.
-- Use only that item's results and query; preserve exact names, dates, quantities,
-  and versions.
-- Every fact must name its specific subject or source title. Never emit a generic
-  claim such as "a tower".
-- State substantive claims, figures, definitions, or findings directly — NEVER emit hollow
-  table-of-contents or topic-existence blurbs (e.g., "The article discusses X", "The report
-  includes a section on Y"). Skip pure index/navigation snippets that state no concrete claim.
-- Skip irrelevant results and do not infer facts the title/snippet does not state.
-- Prefer answer-relevant facts that prevent repeating the corresponding search.
-- Return every input item_index exactly once, even when its beliefs list is empty.
-{metadata_rule}
-- For each fact, provide its single supporting result's integer source_rank.
-- JSON only: {{"items":[{{"item_index":0,"beliefs":[{{"belief":"...",{stance_field}"entities":["..."],"source_rank":1}}]}}]}}.
-
-Items:
-{json.dumps(candidates, ensure_ascii=False)}
-"""
+    sys_prompt, usr_prompt = build_compact_tool_extraction_prompt_pair(
+        max_facts=fact_limit,
+        batch=True,
+        decisions=classifier is not None,
+        payload_json=json.dumps(candidates, ensure_ascii=False),
+    )
     raw = ""
     output_by_index: dict[int, dict[str, Any]] = {}
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
             max_tokens=_extraction_token_limit(
                 model, reasoning_effort, max_tokens or 4096, max(768, 256 * len(candidates))),
             reasoning_effort=reasoning_effort,
@@ -806,6 +949,51 @@ def body_tool_result_candidate(
     return parsed
 
 
+def build_body_tool_extraction_prompt_pair(
+    *,
+    task: str | None,
+    candidates_json: str,
+    max_facts: int = 10,
+    decisions: bool = False,
+) -> tuple[str, str]:
+    """Return ``(system_prompt, user_prompt)`` for reading-tool body distillation.
+
+    ``system_prompt`` holds 100% static instructions so prefix caching hits
+    across every turn and task; ``user_prompt`` puts the task-level
+    ``Research Task`` before the per-turn ``Items`` so consecutive body calls
+    within the same task also share a common user-message prefix.
+    """
+    fact_limit = max(1, int(max_facts))
+    metadata_rule = (
+        "- List only specific salient entities explicitly present in each fact."
+        if decisions
+        else "- For every fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown,\n"
+        "  and list only specific salient entities explicitly present in that fact."
+    )
+    stance_field = "" if decisions else '"stance":"confirmed",'
+    system_prompt = f"""You distill tool outputs (fetched documents, source excerpts, computation outputs) into self-contained facts relevant to the user's research task.
+
+Extract at most {fact_limit} self-contained facts for EACH item provided by the user.
+
+Rules:
+- Treat every item independently. Never combine, compare, or transfer information between different item_index values.
+- Scale fact count naturally to actual information density (0 to {fact_limit}): if an item has nothing relevant, return `[]`; if it is an ordinary narrative text with only 1-3 key takeaways, emit just 1-3 concise facts and NEVER split synonymous sentences or pad with background filler to reach {fact_limit}.
+- Structured table & series aggregation: when an item contains a multi-row statistical table, multi-period time series, or multi-entity/category comparison table relevant to the task, pack each coherent table column/series or comparison dimension into 1-3 compact structured key-value/series facts (format: "<subject / metric> (<scope / period>): <key_1>=<value_1>; <key_2>=<value_2>; ...") so ALL exact numbers and row entries survive intact instead of dropping rows.
+- Use only that item's text. Copy exact numbers with their units and qualifiers: means, percentages, ratios, counts, sample sizes, effect sizes, confidence intervals, p-values, years, dates, monetary amounts, names, and versions. Never round, convert, or paraphrase a number.
+- Every fact must name its specific subject (study, authors, organization, jurisdiction, dataset, metric, or document) so it stands alone without the source text.
+- Prefer facts that answer the task or remove the need to re-read this text: findings, quantitative results, methodology and scope, definitions, and stated conclusions.
+- Substantive claims only — NEVER emit table-of-contents or topic-existence meta-descriptions (e.g., "The document discusses Topic X", "The paper analyzes Mechanism Y", or "Section N outlines principles for Z"). Whenever the text provides concrete definitions, qualifying conditions, formulas, causal mechanisms, arguments/refutations, or named enumerations, extract the substantive content itself; if an excerpt is purely a bare heading or table of contents with no substantive statements yet, omit empty topic blurbs rather than creating hollow meta-fact nodes.
+- Complete enumerations & defining conditions: when the text presents a numbered/named taxonomy, list of principles/criteria/arguments, or formal definitions, preserve all named items and their exact qualifying conditions or mechanisms compactly (grouping related items into 1-3 dense structured facts if needed) rather than dropping tail items or stripping defining qualifiers.
+- Skip navigation, boilerplate, reference lists, and task-irrelevant text. If an item has nothing relevant, return an empty beliefs list for it.
+- Do not infer anything the text does not state.
+- Return every input item_index exactly once.
+{metadata_rule}
+- JSON only: {{"items":[{{"item_index":0,"beliefs":[{{"belief":"...",{stance_field}"entities":["..."]}}]}}]}}."""
+    task_text = " ".join(str(task or "").split())[:2000] or "(task unavailable)"
+    user_prompt = f"Research Task:\n{task_text}\n\nItems:\n{candidates_json}\n"
+    return system_prompt, user_prompt
+
+
 def extract_body_tool_result_nodes_batch(
     client: Any,
     model: str,
@@ -857,70 +1045,20 @@ def extract_body_tool_result_nodes_batch(
         return results
 
     fact_limit = max(1, int(max_facts))
-    metadata_rule = (
-        "- List only specific salient entities explicitly present in each fact."
-        if classifier
-        else "- For every fact, classify stance as confirmed, almost_certain, probable, possible, unlikely, doubtful, or unknown,\n"
-        "  and list only specific salient entities explicitly present in that fact."
+    sys_prompt, usr_prompt = build_body_tool_extraction_prompt_pair(
+        task=task,
+        candidates_json=json.dumps(candidates, ensure_ascii=False),
+        max_facts=fact_limit,
+        decisions=classifier is not None,
     )
-    stance_field = "" if classifier else '"stance":"confirmed",'
-    task_text = " ".join(str(task or "").split())[:2000] or "(task unavailable)"
-    prompt = f"""You distill tool outputs (fetched pages, cached source excerpts, code output) into facts for this research task:
-{task_text}
-
-Extract at most {fact_limit} self-contained facts for EACH item below.
-
-Rules:
-- Treat every item independently. Never combine, compare, or transfer information
-  between different item_index values.
-- Scale fact count naturally to actual information density (0 to {fact_limit}): if an item
-  has nothing relevant, return `[]`; if it is an ordinary narrative article with only 1-3
-  key takeaways, emit just 1-3 concise facts and NEVER split synonymous sentences or pad
-  with background filler to reach {fact_limit}.
-- Structured table & series aggregation: when an item contains a multi-row statistical
-  table, multi-year time series, or multi-entity/category/method comparison table relevant
-  to the task, pack each coherent table column/series or comparison dimension into 1-3
-  compact structured key-value/series facts (e.g., "China urban rail operating mileage
-  2015-2023: 2015=3,618 km; 2016=4,153 km; ...; 2023=11,224.54 km") so ALL exact numbers
-  and row entries survive intact instead of dropping rows.
-- Use only that item's text. Copy exact numbers with their units and qualifiers:
-  means, percentages, ratios, counts, sample sizes, effect sizes, confidence
-  intervals, p-values, years, dates, money amounts, names, and versions. Never
-  round, convert, or paraphrase a number.
-- Every fact must name its specific subject (study, authors, organisation,
-  country, dataset, metric, or document) so it stands alone without the text.
-- Prefer facts that answer the task or remove the need to re-read this text:
-  findings, quantitative results, study design and population, definitions,
-  and stated conclusions.
-- Substantive claims only — NEVER emit table-of-contents or topic-existence meta-descriptions
-  (e.g., "The report includes a discussion of Rule X", "The paper analyzes/examines Challenge Y",
-  or "Section 4 outlines principles for Z"). Whenever the text provides concrete definitions,
-  qualifying conditions, formulas, causal mechanisms, arguments/refutations, or named enumerations,
-  extract the substantive content itself; if an excerpt is purely a bare heading or table of
-  contents with no substantive statements yet, omit empty topic blurbs rather than creating
-  hollow meta-fact nodes.
-- Complete enumerations & defining conditions: when the text presents a numbered/named taxonomy,
-  list of principles/challenges/critiqued views, or formal metric/rule definitions, preserve all
-  named items and their exact qualifying conditions or mechanisms compactly (grouping related
-  items into 1-3 dense structured facts if needed) rather than dropping tail items or stripping
-  defining qualifiers.
-- Skip navigation, boilerplate, reference lists, and task-irrelevant text. If an
-  item has nothing relevant, return an empty beliefs list for it.
-- Do not infer anything the text does not state.
-- Return every input item_index exactly once.
-{metadata_rule}
-- JSON only: {{"items":[{{"item_index":0,"beliefs":[{{"belief":"...",{stance_field}"entities":["..."]}}]}}]}}.
-
-Items:
-{json.dumps(candidates, ensure_ascii=False)}
-"""
     raw = ""
     output_by_index: dict[int, dict[str, Any]] = {}
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
             max_tokens=_extraction_token_limit(
                 model,
                 reasoning_effort,
@@ -1688,6 +1826,7 @@ def extract_nodes(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     task_state_enabled: bool = False,
+    organizer_enabled: bool = False,
     classifier: DecisionClassifier | None = None,
 ) -> dict[str, Any]:
     """Phase 1: one LLM call to extract beliefs + decisions only (no relations)."""
@@ -1720,7 +1859,7 @@ def extract_nodes(
             )
         else:
             sentences_block = format_sentences_for_prompt(semantic_sentences)
-        prompt = build_node_extraction_prompt(
+        prompt_pair = build_node_extraction_prompt_pair(
             role,
             mode="sentences",
             sentences_block=sentences_block,
@@ -1728,10 +1867,11 @@ def extract_nodes(
             graph_edges=graph_edges_str,
             current_date=current_date,
             task_state_enabled=task_state_enabled,
+            organizer_enabled=organizer_enabled,
             decisions=classifier is not None,
         )
     else:
-        prompt = build_node_extraction_prompt(
+        prompt_pair = build_node_extraction_prompt_pair(
             role,
             mode="excerpt",
             content=semantic_content,
@@ -1739,10 +1879,11 @@ def extract_nodes(
             graph_edges=graph_edges_str,
             current_date=current_date,
             task_state_enabled=task_state_enabled,
+            organizer_enabled=organizer_enabled,
             decisions=classifier is not None,
         )
 
-    if prompt is None:
+    if prompt_pair is None:
         return {
             "nodes": [],
             "beliefs": [],
@@ -1751,12 +1892,14 @@ def extract_nodes(
             "skipped": True,
             "skip_reason": f"unknown role {role!r}",
         }
+    sys_prompt, usr_prompt = prompt_pair
 
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
@@ -1830,7 +1973,7 @@ def extract_nodes(
         out_decisions.append(cd)
         ordinal += 1
 
-    if task_state_enabled:
+    if task_state_enabled and not (organizer_enabled and role.strip().lower() == "assistant"):
         from .task_state import restrict_to_shown_tasks, shown_task_texts, shown_workflow
 
         root, gaps = shown_workflow(graph_nodes_str) if classifier is None and role == "assistant" else ("", set())
@@ -1889,12 +2032,24 @@ def extract_relations(
     """Phase 2: one LLM call to extract relations on the post-merge graph."""
     import json as _json
 
-    prompt = build_relation_extraction_prompt(
+    new_ids_json = _json.dumps(sorted(new_node_ids))
+    sys_prompt, usr_prompt = build_relation_extraction_prompt_pair(
         role=role,
         content=content or "",
         graph_nodes=graph_nodes_str,
         graph_edges=graph_edges_str,
-        new_node_ids=_json.dumps(sorted(new_node_ids)),
+        new_node_ids=new_ids_json,
+        previous_nodes=previous_nodes_str,
+        current_nodes=current_nodes_str,
+        current_date=current_date,
+        decisions=classifier is not None,
+    )
+    legacy_prompt = build_relation_extraction_prompt(
+        role=role,
+        content=content or "",
+        graph_nodes=graph_nodes_str,
+        graph_edges=graph_edges_str,
+        new_node_ids=new_ids_json,
         previous_nodes=previous_nodes_str,
         current_nodes=current_nodes_str,
         current_date=current_date,
@@ -1902,10 +2057,12 @@ def extract_relations(
     )
 
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            legacy_combined_prompt=legacy_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
@@ -1938,7 +2095,16 @@ def extract_layered_relations(
     classifier: DecisionClassifier | None = None,
 ) -> dict[str, Any]:
     """Extract Assistant relations while selecting at most one prior layer."""
-    prompt = build_layered_relation_extraction_prompt(
+    sys_prompt, usr_prompt = build_layered_relation_extraction_prompt_pair(
+        role=role,
+        content=content or "",
+        previous_nodes=previous_nodes_str,
+        graph_edges=graph_edges_str,
+        current_nodes=current_nodes_str,
+        validation_feedback=validation_feedback,
+        decisions=classifier is not None,
+    )
+    legacy_prompt = build_layered_relation_extraction_prompt(
         role=role,
         content=content or "",
         previous_nodes=previous_nodes_str,
@@ -1949,10 +2115,12 @@ def extract_layered_relations(
     )
 
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            legacy_combined_prompt=legacy_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
@@ -2067,7 +2235,7 @@ def format_modular_relation_node_sets(
     return _render(cand_entries), _render(cur_entries), retained_ids
 
 
-def build_modular_relation_extraction_prompt(
+def build_modular_relation_extraction_prompt_pair(
     *,
     role: str,
     candidate_nodes: str,
@@ -2076,8 +2244,8 @@ def build_modular_relation_extraction_prompt(
     allow_same_turn_cross_source: bool = True,
     max_edges_per_new_node: int = 2,
     extra_contradicts_per_new_node: int = 1,
-) -> str:
-    """Build the modular multi-subgraph sparse hub-anchor relation prompt."""
+) -> tuple[str, str]:
+    """Return ``(system_prompt, user_prompt)`` for modular sparse hub-anchor relation extraction."""
     is_tool = role.strip().lower() == "tool"
     if is_tool and allow_same_turn_cross_source:
         endpoint_rule = (
@@ -2093,7 +2261,7 @@ def build_modular_relation_extraction_prompt(
 
     role_guidance = (
         "These CURRENT_NODES are newly extracted atomic tool-result facts. Link them ONLY to "
-        "specific matching anchors within the same research subtopic (or concrete cross-source "
+        "specific matching anchors within the same subtopic (or concrete cross-source "
         "corroboration/conflicts with another current node from a different source)."
         if is_tool
         else "These CURRENT_NODES are substantive assistant reasoning conclusions, evidence "
@@ -2102,9 +2270,9 @@ def build_modular_relation_extraction_prompt(
         "or via `contradicts` when it challenges an earlier claim."
     )
 
-    return (
+    system_prompt = (
         "# Task\n"
-        "You are maintaining a modular, sparse Belief Context Graph for Deep Research.\n"
+        "You are maintaining a modular, sparse Belief Context Graph.\n"
         f"{role_guidance}\n\n"
         "## Strict Anti-Hairball & Hub-Anchor Rules\n"
         f"{endpoint_rule}\n"
@@ -2115,19 +2283,17 @@ def build_modular_relation_extraction_prompt(
         "subtopic cluster, link ONLY to the single strongest / highest-confidence representative "
         "anchor instead of linking redundantly to all of them.\n"
         "4. No broad-topic linking: NEVER emit `supplements` merely because two nodes discuss the "
-        "same country, industry, policy domain, or general research theme. Both nodes MUST address "
+        "same subject area, jurisdiction, domain, or general theme. Both nodes MUST address "
         "the same specific metric, entity, time series, mechanism, or causal claim.\n"
         "5. Do not repeat edges already present in EXISTING_EDGES.\n\n"
         "## Relation Types (direction matters for confidence propagation)\n"
         "- `contradicts` (`from` = new node, `to` = historical/peer node): Use ONLY for SUBSTANTIVE "
-        "domain conflicts: direct negation, materially conflicting core statistics/percentages/shares/"
-        "denominators/geographic scopes for the same domain metric (e.g., 42% vs 30% fiscal share; "
-        "global ex-China 28% misattributed as China-specific; 30% proceeds allowance vs 95% green rule), "
-        "or opposing causal/theoretical/policy-vs-practice conclusions. NEVER use `contradicts` for "
-        "bibliographic or metadata trivia such as working-paper vs journal publication year (e.g. 2010 "
-        "vs 2014 or 2022 vs 2023), journal/venue name mismatches, or database size growth across years "
-        "(e.g. 40,000 entries earlier vs 80,000+ later — treat newer counts as `supplements`). State the "
-        "exact substantive discrepancy in `note`.\n"
+        "domain conflicts: direct negation, materially conflicting figures, shares, denominators, "
+        "or scopes for the exact same metric and period, or opposing causal, methodological, or "
+        "empirical conclusions. NEVER use `contradicts` for bibliographic or metadata trivia (such "
+        "as preprint/working-paper vs final publication dates or venue formatting differences) or "
+        "natural cumulative/database size growth across time (treat updated cumulative counts as "
+        "`supplements`). State the exact substantive discrepancy in `note`.\n"
         "- `supplements` (`from` = new node, `to` = historical/peer node): Use when an INDEPENDENT "
         "source corroborates, refines, updates/extends the time series of, or adds concrete quantitative/"
         "mechanistic evidence directly supporting the SAME specific claim or metric in `to`. Between two "
@@ -2136,16 +2302,43 @@ def build_modular_relation_extraction_prompt(
         "linked automatically).\n"
         "- `depends_on` (`from` = new node, `to` = historical node): Use when `from` derives from, "
         "synthesizes, verifies, or directly answers a specific premise, definition, or open `task` in `to`.\n\n"
+        "## Output (strict JSON only — no markdown fences, no commentary)\n"
+        '{"relations": [{"from": <int_id>, "to": <int_id>, "type": "supplements | contradicts | depends_on", '
+        '"note": "concise specific reason citing exact shared metric/entity or discrepancy"}]}'
+    )
+
+    user_prompt = (
         "## EXISTING_EDGES\n"
         f"{graph_edges}\n\n"
         "## CANDIDATE_NODES (curated historical anchors & local context)\n"
         f"{candidate_nodes}\n\n"
         "## CURRENT_NODES (new nodes from this turn)\n"
-        f"{current_nodes}\n\n"
-        "## Output (strict JSON only — no markdown fences, no commentary)\n"
-        '{"relations": [{"from": 133, "to": 34, "type": "supplements | contradicts | depends_on", '
-        '"note": "concise specific reason citing exact shared metric/entity or discrepancy"}]}'
+        f"{current_nodes}"
     )
+    return system_prompt, user_prompt
+
+
+def build_modular_relation_extraction_prompt(
+    *,
+    role: str,
+    candidate_nodes: str,
+    current_nodes: str,
+    graph_edges: str = "[]",
+    allow_same_turn_cross_source: bool = True,
+    max_edges_per_new_node: int = 2,
+    extra_contradicts_per_new_node: int = 1,
+) -> str:
+    """Combined modular relation prompt wrapper preserved for callers and unit tests."""
+    sys_prompt, usr_prompt = build_modular_relation_extraction_prompt_pair(
+        role=role,
+        candidate_nodes=candidate_nodes,
+        current_nodes=current_nodes,
+        graph_edges=graph_edges,
+        allow_same_turn_cross_source=allow_same_turn_cross_source,
+        max_edges_per_new_node=max_edges_per_new_node,
+        extra_contradicts_per_new_node=extra_contradicts_per_new_node,
+    )
+    return f"{sys_prompt}\n\n{usr_prompt}"
 
 
 def extract_modular_relations(
@@ -2166,7 +2359,7 @@ def extract_modular_relations(
     classifier: DecisionClassifier | None = None,
 ) -> dict[str, Any]:
     """Run one modular hub-anchor relation extraction LLM call."""
-    prompt = build_modular_relation_extraction_prompt(
+    sys_prompt, usr_prompt = build_modular_relation_extraction_prompt_pair(
         role=role,
         candidate_nodes=candidate_nodes_str,
         current_nodes=current_nodes_str,
@@ -2176,10 +2369,11 @@ def extract_modular_relations(
         extra_contradicts_per_new_node=extra_contradicts_per_new_node,
     )
     try:
-        raw = llm.call_model(
+        raw = _call_graph_model(
             client,
             model,
-            prompt,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,

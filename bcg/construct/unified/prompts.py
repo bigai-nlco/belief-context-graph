@@ -138,7 +138,7 @@ _COMPACT_BELIEF_DETAILS = (
     "## Granularity\n"
     "Merge clauses that jointly define one setup, condition, event, or causal step. Split only propositions that can be independently confirmed, contradicted, or reused. Do not merge independently searchable numbered clues solely because they describe the same target. Keep claims with different epistemic status separate.\n\n"
     "## Entities\n"
-    "For each belief, list specific named or uniquely qualified people, organizations, places, products, files, tools, models, APIs, datasets, and concepts explicitly present in it. Exclude pronouns, temporal expressions, bare generic nouns, vague concepts, and duplicates. Include task-defining qualified roles when they distinguish reusable constraints, such as \"winning team\", \"first poet\", or \"target ODI match\". Use [] when none exists.\n"
+    "For each belief, list specific named or uniquely qualified people, organizations, places, products, files, tools, models, APIs, datasets, and concepts explicitly present in it. Exclude pronouns, temporal expressions, bare generic nouns, vague concepts, and duplicates. Include task-defining qualified roles or target descriptors when they distinguish reusable constraints. Use [] when none exists.\n"
 )
 
 _ASSISTANT_BELIEF_DETAILS = (
@@ -203,11 +203,9 @@ CRITICAL — do NOT copy old node content as new output merely because it appear
 {GRAPH_NODES_PLACEHOLDER}
 """
 
-_ASSISTANT_NODE_GRAPH_CONTEXT_BLOCK = (
-    "## Earlier belief context (read only)\n"
-    "The nodes below come from earlier turns. Use them only to resolve references in the current Assistant turn and keep entity wording consistent. They are context, not evidence.\n\n"
-    "Extract only beliefs and decisions directly supported by the current turn. Never copy an earlier node solely because it appears below. If the current turn explicitly restates, confirms, corrects, or updates an earlier belief, emit a new evidence-bearing node; downstream merge/deduplication may reconcile it.\n\n"
-    f"### Earlier nodes\n{GRAPH_NODES_PLACEHOLDER}\n"
+_NODE_READONLY_HISTORY_RULE = (
+    "## Read-only historical context rule\n"
+    "When earlier belief nodes are provided in the user message, use them strictly as read-only context to resolve pronouns or references and keep entity wording consistent. They are context, not evidence. Extract only beliefs and decisions directly supported by the current turn; never copy an earlier node solely because it appears in context (emit a new node only when the current turn explicitly restates, confirms, corrects, or updates a claim).\n"
 )
 
 
@@ -339,7 +337,7 @@ _OUTPUT_FORMAT_SENTENCES = """\
 
 _HARD_CONSTRAINTS_EXCERPT = """\
 ## Hard constraints
-1. Preserve named entities, numbers, dates, quantities EXACTLY as written (incl. unusual punctuation like "!Kung").
+1. Preserve named entities, numbers, dates, quantities, and exact symbols/punctuation as written.
 2. Do NOT add information not present in the content. No outside knowledge.
 3. Every belief and decision MUST have at least one supporting excerpt — a VERBATIM, CONTIGUOUS substring copied
    character-for-character from the content. No excerpt → drop that node.
@@ -350,7 +348,7 @@ _HARD_CONSTRAINTS_EXCERPT = """\
 
 _HARD_CONSTRAINTS_SENTENCES = """\
 ## Hard constraints
-1. Preserve named entities, numbers, dates, quantities EXACTLY as written (incl. unusual punctuation like "!Kung").
+1. Preserve named entities, numbers, dates, quantities, and exact symbols/punctuation as written.
 2. Do NOT add information not present in the sentences. No outside knowledge.
 3. Every belief and decision MUST list the indices of the COMPLETE sentence(s) that support it in
    "supporting_sentence_indices" (use the [k] indices shown). Evidence is always a whole sentence.
@@ -513,6 +511,11 @@ _CHILD_TASK_FIELDS = """      "task_role": "<task | plan | evidence | progress |
       "task_ids": [42],
       "task_refinements": [{"parent_id": 42, "kind": "narrower_scope", "parent_quote": "<exact span from shown parent's content>", "child_quote": "<exact span from the current source for this belief>"}],
 """
+_ORGANIZER_ASSISTANT_TASK_FIELDS = (
+    '      "task_role": "<required: task | plan | evidence | progress | conclusion | other>",\n'
+    '      "task_status": "<progress only: open | in_progress | blocked | reported_complete | cancelled>",\n'
+    '      "gap_quote": "<optional: verbatim span naming specific subject and missing substantive evidence>",\n'
+)
 
 
 def _grounded_output_fields(*, parents: bool, gaps: bool) -> str:
@@ -610,7 +613,7 @@ _OUTPUT_FORMAT_SENTENCES_USER_NODES = """\
 
 _HARD_CONSTRAINTS_EXCERPT_NODES = """\
 ## Hard constraints
-1. Preserve named entities, numbers, dates, quantities EXACTLY as written (incl. unusual punctuation like "!Kung").
+1. Preserve named entities, numbers, dates, quantities, and exact symbols/punctuation as written.
 2. Do NOT add information not present in the content. No outside knowledge.
 3. Every belief and decision MUST have at least one supporting excerpt — a VERBATIM, CONTIGUOUS substring copied
    character-for-character from the content. No excerpt → drop that node.
@@ -619,7 +622,7 @@ _HARD_CONSTRAINTS_EXCERPT_NODES = """\
 
 _HARD_CONSTRAINTS_SENTENCES_NODES = """\
 ## Hard constraints
-1. Preserve named entities, numbers, dates, quantities EXACTLY as written (incl. unusual punctuation like "!Kung").
+1. Preserve named entities, numbers, dates, quantities, and exact symbols/punctuation as written.
 2. Do NOT add information not present in the sentences. No outside knowledge.
 3. Every belief and decision MUST list the indices of the COMPLETE sentence(s) that support it in
    "supporting_sentence_indices" (use the [k] indices shown). Evidence is always a whole sentence.
@@ -654,7 +657,7 @@ _HARD_CONSTRAINTS_SENTENCES_USER_NODES = (
 )
 
 
-def build_node_extraction_prompt(
+def build_node_extraction_prompt_pair(
     role: str,
     *,
     mode: str = "sentences",
@@ -664,17 +667,23 @@ def build_node_extraction_prompt(
     graph_edges: str = "[]",
     current_date: str | None = None,
     task_state_enabled: bool = False,
+    organizer_enabled: bool = False,
     decisions: bool = False,
-) -> str | None:
-    """Phase 1 prompt: extract beliefs + decisions only (no relations).
-    Returns None for an unknown role."""
+) -> tuple[str, str] | None:
+    """Return ``(system_prompt, user_prompt)`` for Phase-1 node extraction.
+
+    ``system_prompt`` contains 100% static instructions, role definitions,
+    hard constraints, and JSON output schema so consecutive calls hit prefix
+    caching; ``user_prompt`` contains only the read-only historical node
+    context (when present) followed by the current turn input.
+    """
     key = _resolve_role(role)
     if key is None:
         return None
     task_line, guidance, _stance_hint = _GUIDANCE[key]
 
     has_existing_nodes = _has_existing_nodes(graph_nodes)
-    if key == "user" and not has_existing_nodes:
+    if key == "user":
         task_intro = (
             "Extract coherent, self-contained beliefs from the current USER turn only. "
             "Preserve distinct constraints without fragmenting one coherent request."
@@ -682,13 +691,12 @@ def build_node_extraction_prompt(
     else:
         task_intro = task_line
 
-    parts: list[str] = [f"# Task\n{task_intro}"]
-    if key != "user" or has_existing_nodes:
-        node_kinds = "belief" if key == "user" else "belief/decision"
-        parts.append(
-            f"Maintain the belief graph incrementally. Output only NEW {node_kinds} nodes from the CURRENT turn; "
-            "relation extraction is separate. Do not repeat existing nodes."
-        )
+    sys_parts: list[str] = [f"# Task\n{task_intro}"]
+    node_kinds = "belief" if key == "user" else "belief/decision"
+    sys_parts.append(
+        f"Maintain the belief graph incrementally. Output only NEW {node_kinds} nodes from the CURRENT turn; "
+        "relation extraction is separate. Do not repeat existing nodes."
+    )
     belief_definition = _BELIEF_DEFINITION
     decision_definition = ""
     belief_details = ""
@@ -708,7 +716,7 @@ def build_node_extraction_prompt(
                 "Skip politeness, self-questions, and procedural narration unless it contains a substantive claim, hypothesis, dependency, or conclusion.",
                 "Skip politeness, self-questions and generic procedural filler. Preserve explicit bounded plans, next actions and progress as well as substantive reasoning.",
             )
-    parts.extend(
+    sys_parts.extend(
         part
         for part in (
             belief_definition,
@@ -716,51 +724,58 @@ def build_node_extraction_prompt(
             belief_details,
             "" if decisions else stance_definition,
             role_guidance,
+            _NODE_READONLY_HISTORY_RULE,
         )
         if part
     )
     task_fields = ""
     phase_boundary_field = ""
+    has_parents = False
     if task_state_enabled and key in {"user", "assistant"}:
         from .task_state import extraction_guidance, shown_task_texts, shown_workflow
 
-        has_parents = bool(shown_task_texts(graph_nodes))
-        if decisions:
-            parts.append(
-                "Retain explicit requested outcomes, bounded plans, constraints, evidence, conclusions and "
-                "progress reports. Preserve separately checkable deliverables and subjects. Do not invent "
-                "subtasks or mistake proposed methods for completed work."
+        if organizer_enabled and key == "assistant" and not decisions:
+            sys_parts.append(extraction_guidance(False, organizer_enabled=True))
+            sys_parts.append(
+                "Also set top-level \"phase_boundary\": true ONLY if this turn marks a clear phase transition "
+                "(completed a deliverable/subtask, reached a substantive synthesis/conclusion, shifted to a "
+                "distinct topic/source thread, or hit a dead end requiring a pivot); otherwise set false."
             )
-            if has_parents:
-                parts.append(
-                    "If a candidate explicitly addresses a shown historical task, copy its actual id(s) into task_ids. "
-                    "For a proposed child, supply one task_refinements item per proposed parent: parent_id, "
-                    "parent_quote (exact span naming the wider objective or remaining work), child_quote (exact "
-                    "span naming the bounded work or new deliverable in this turn). Do not assign a refinement kind. "
-                    "Do not invent a child from a restatement. Otherwise omit the proof; use [] for uncertain targets."
-                )
+            phase_boundary_field = ',\n  "phase_boundary": false'
+            task_fields = _ORGANIZER_ASSISTANT_TASK_FIELDS
         else:
-            root, open_gaps = shown_workflow(graph_nodes) if key == "assistant" else ("", set())
-            parts.append(extraction_guidance(has_parents, grounded_assistant=bool(root)))
-            if key == "assistant":
-                parts.append(
-                    "Also set top-level \"phase_boundary\": true ONLY if this turn marks a clear phase transition "
-                    "(completed a deliverable/subtask, reached a substantive synthesis/conclusion, shifted to a "
-                    "distinct topic/source thread, or hit a dead end requiring a pivot); otherwise set false."
+            has_parents = bool(shown_task_texts(graph_nodes))
+            if decisions:
+                sys_parts.append(
+                    "Retain explicit requested outcomes, bounded plans, constraints, evidence, conclusions and "
+                    "progress reports. Preserve separately checkable deliverables and subjects. Do not invent "
+                    "subtasks or mistake proposed methods for completed work."
                 )
-                phase_boundary_field = ',\n  "phase_boundary": false'
-            if root:
-                task_fields = _grounded_output_fields(parents=has_parents, gaps=bool(open_gaps))
-            elif has_parents:
-                task_fields = _CHILD_TASK_FIELDS
-    if has_existing_nodes:
-        parts.append(
-            _ASSISTANT_NODE_GRAPH_CONTEXT_BLOCK
-            if key == "assistant"
-            else _NODE_GRAPH_CONTEXT_BLOCK
-        )
+                if has_parents:
+                    sys_parts.append(
+                        "If a candidate explicitly addresses a shown historical task, copy its actual id(s) into task_ids. "
+                        "For a proposed child, supply one task_refinements item per proposed parent: parent_id, "
+                        "parent_quote (exact span naming the wider objective or remaining work), child_quote (exact "
+                        "span naming the bounded work or new deliverable in this turn). Do not assign a refinement kind. "
+                        "Do not invent a child from a restatement. Otherwise omit the proof; use [] for uncertain targets."
+                    )
+            else:
+                root, open_gaps = shown_workflow(graph_nodes) if key == "assistant" else ("", set())
+                sys_parts.append(extraction_guidance(has_parents, grounded_assistant=bool(root)))
+                if key == "assistant":
+                    sys_parts.append(
+                        "Also set top-level \"phase_boundary\": true ONLY if this turn marks a clear phase transition "
+                        "(completed a deliverable/subtask, reached a substantive synthesis/conclusion, shifted to a "
+                        "distinct topic/source thread, or hit a dead end requiring a pivot); otherwise set false."
+                    )
+                    phase_boundary_field = ',\n  "phase_boundary": false'
+                if root:
+                    task_fields = _grounded_output_fields(parents=has_parents, gaps=bool(open_gaps))
+                elif has_parents:
+                    task_fields = _CHILD_TASK_FIELDS
+
     if mode == "excerpt":
-        parts.append(
+        sys_parts.append(
             _HARD_CONSTRAINTS_EXCERPT_USER_NODES
             if key == "user"
             else (
@@ -769,20 +784,20 @@ def build_node_extraction_prompt(
                 else _HARD_CONSTRAINTS_EXCERPT_NODES
             )
         )
-        parts.append(
+        sys_parts.append(
             _OUTPUT_FORMAT_EXCERPT_USER_NODES
             if key == "user"
             else _OUTPUT_FORMAT_EXCERPT_NODES
         )
-        parts.append(f"## Current turn content\n{CONTENT_PLACEHOLDER}\n")
+        turn_input_block = f"## Current turn content\n{content or ''}"
     else:
         if key == "tool":
-            parts.append(
+            sys_parts.append(
                 "## Sentence input\n"
                 "The current turn's content was split into COMPLETE sentences with stable indices [k]. "
                 "Reference them in supporting_sentence_indices; evidence is always a whole sentence.\n"
             )
-        parts.append(
+        sys_parts.append(
             _HARD_CONSTRAINTS_SENTENCES_USER_NODES
             if key == "user"
             else (
@@ -791,42 +806,69 @@ def build_node_extraction_prompt(
                 else _HARD_CONSTRAINTS_SENTENCES_NODES
             )
         )
-        parts.append(
+        sys_parts.append(
             _OUTPUT_FORMAT_SENTENCES_USER_NODES
             if key == "user"
             else _OUTPUT_FORMAT_SENTENCES_NODES
         )
-        parts.append(f"## Current turn sentences\n{SENTENCES_PLACEHOLDER}\n")
+        turn_input_block = f"## Current turn sentences\n{sentences_block or ''}"
 
     if decisions:
-        # Replace only the schema; never rewrite evidence or historical node content.
-        # The baseline hard constraints end with a description of its separate output lists.
-        # Keep every grounding requirement, but match the new neutral candidate schema.
-        parts[-3] = parts[-3].split('Empty "beliefs"')[0].split("4. Empty beliefs")[0].replace(
+        sys_parts[-2] = sys_parts[-2].split('Empty "beliefs"')[0].split("4. Empty beliefs")[0].replace(
             "An empty beliefs list is valid", "An empty nodes list is valid").rstrip(" \n-")
         evidence = ('"supporting_excerpts":["<exact contiguous quote>"]' if mode == "excerpt"
                     else '"supporting_sentence_indices":[0]')
         refs = (', "task_ids":[42], "task_refinements":[{"parent_id":42,"parent_quote":"...",'
                 '"child_quote":"..."}]' if task_state_enabled and key in {"user", "assistant"} and has_parents else '')
-        parts[-2] = ('## Output (JSON only)\nReturn one nodes list for all extracted units, including any final answer. '
-                     'Return [] inside nodes when empty. Do not label them; classification is separate. '
-                     'IDs below are examples, never default IDs.\n{"nodes":[{"text":"<self-contained claim '
-                     'or final answer>","entities":["..."],' + evidence + refs + '}]}\n')
-    prompt = (
-        "\n\n".join(p.strip() for p in parts if p and p.strip()) + "\n"
-    ).replace(_TASK_FIELDS, task_fields).replace("{PHASE_BOUNDARY_FIELD}", phase_boundary_field)
-    # Kept in the function signature for caller compatibility. Event metadata is
-    # assigned deterministically when the graph node is created, not by the LLM.
+        sys_parts[-1] = ('## Output (JSON only)\nReturn one nodes list for all extracted units, including any final answer. '
+                         'Return [] inside nodes when empty. Do not label them; classification is separate. '
+                         'IDs below are examples, never default IDs.\n{"nodes":[{"text":"<self-contained claim '
+                         'or final answer>","entities":["..."],' + evidence + refs + '}]}\n')
+
     _ = current_date
-    prompt = prompt.replace(GRAPH_NODES_PLACEHOLDER, graph_nodes or "[]")
-    # Node extraction intentionally receives historical nodes but no historical
-    # relations. Relations are handled by the separate edge-extraction phase.
     _ = graph_edges
-    if mode == "excerpt":
-        prompt = prompt.replace(CONTENT_PLACEHOLDER, content or "")
-    else:
-        prompt = prompt.replace(SENTENCES_PLACEHOLDER, sentences_block or "")
-    return prompt
+    system_prompt = (
+        "\n\n".join(p.strip() for p in sys_parts if p and p.strip())
+    ).replace(_TASK_FIELDS, task_fields).replace("{PHASE_BOUNDARY_FIELD}", phase_boundary_field)
+
+    user_parts: list[str] = []
+    if has_existing_nodes:
+        user_parts.append(f"## Current turn context — earlier belief nodes (read only)\n{graph_nodes or '[]'}")
+    user_parts.append(turn_input_block)
+    user_prompt = "\n\n".join(user_parts) + "\n"
+    return system_prompt, user_prompt
+
+
+def build_node_extraction_prompt(
+    role: str,
+    *,
+    mode: str = "sentences",
+    content: str | None = None,
+    sentences_block: str | None = None,
+    graph_nodes: str = "[]",
+    graph_edges: str = "[]",
+    current_date: str | None = None,
+    task_state_enabled: bool = False,
+    organizer_enabled: bool = False,
+    decisions: bool = False,
+) -> str | None:
+    """Phase 1 combined prompt wrapper preserved for legacy callers and unit tests."""
+    pair = build_node_extraction_prompt_pair(
+        role,
+        mode=mode,
+        content=content,
+        sentences_block=sentences_block,
+        graph_nodes=graph_nodes,
+        graph_edges=graph_edges,
+        current_date=current_date,
+        task_state_enabled=task_state_enabled,
+        organizer_enabled=organizer_enabled,
+        decisions=decisions,
+    )
+    if pair is None:
+        return None
+    system_prompt, user_prompt = pair
+    return f"{system_prompt}\n\n{user_prompt}"
 
 
 def build_assistant_tool_result_extraction_prompt(
@@ -1073,6 +1115,59 @@ def _candidate_edge_schema(*, layered: bool = False) -> str:
             + layer + '"relations":[{"from":<int>, "to":<int>, "note":"<short reason>"}]}\n')
 
 
+def build_relation_extraction_prompt_pair(
+    *,
+    role: str,
+    content: str,
+    graph_nodes: str = "[]",
+    graph_edges: str = "[]",
+    new_node_ids: str = "[]",
+    previous_nodes: str | None = None,
+    current_nodes: str | None = None,
+    current_date: str | None = None,
+    decisions: bool = False,
+) -> tuple[str, str]:
+    """Return ``(system_prompt, user_prompt)`` for Phase-2 relation extraction."""
+    _ = current_date
+    if normalize_role(role) == "tool":
+        sys_parts = [
+            "# Task",
+            "Link current Tool Result beliefs to the prior Assistant Thinking beliefs they semantically support, refine, or contradict.",
+            _TOOL_RESULT_RELATION_RULES,
+            _TOOL_RESULT_RELATION_HARD_CONSTRAINTS,
+            _candidate_edge_schema() if decisions else _TOOL_RESULT_RELATION_OUTPUT_FORMAT,
+        ]
+        usr_parts = [
+            "## Candidate prior Thinking nodes\n" + (previous_nodes or graph_nodes or "[]"),
+            "## Existing relations\n" + (graph_edges or "[]"),
+            "## Current Tool Result nodes\n" + (current_nodes or "[]"),
+        ]
+        return "\n".join(sys_parts).strip(), "\n\n".join(usr_parts) + "\n"
+
+    sys_parts = [
+        "# Task",
+        "Extract typed relations for the belief graph based on the current turn.",
+        "\nBelief and decision nodes have already been extracted from the current turn and merged "
+        "into the graph. Identify meaningful semantic relations inside the candidate node window "
+        "provided by the user: current-turn surviving new nodes plus at most one candidate prior "
+        "turn, or current-turn nodes only.\n",
+        _RELATION_EDGE_RULES,
+        _candidate_edge_schema() if decisions else _RELATION_OUTPUT_FORMAT,
+    ]
+    usr_parts = []
+    if content.strip():
+        usr_parts.append(f"## Current turn ({role})\n{content}")
+    usr_parts.append(
+        "## Candidate node window\n"
+        "The graph below is deliberately limited to the current turn's surviving new nodes "
+        "and one candidate prior turn's surviving nodes. It is not the full graph.\n\n"
+        f"### Candidate nodes\n{graph_nodes or '[]'}\n\n"
+        f"### Existing relations\n{graph_edges or '[]'}"
+    )
+    usr_parts.append(f"## Nodes from this turn\n{new_node_ids or '[]'}")
+    return "\n".join(sys_parts).strip(), "\n\n".join(usr_parts) + "\n"
+
+
 def build_relation_extraction_prompt(
     *,
     role: str,
@@ -1085,7 +1180,7 @@ def build_relation_extraction_prompt(
     current_date: str | None = None,
     decisions: bool = False,
 ) -> str:
-    """Phase 2 prompt: extract relations only (on post-merge graph)."""
+    """Phase 2 combined prompt wrapper preserved for legacy callers and unit tests."""
     if normalize_role(role) == "tool":
         parts = [
             "# Task",
@@ -1174,6 +1269,42 @@ _LAYERED_RELATION_HARD_CONSTRAINTS = """\
 - Prefer 0-4 high-value relations per current node.
 - Empty relations are valid: {"selected_previous_layer": null, "relations": []}.
 """
+
+
+def build_layered_relation_extraction_prompt_pair(
+    *,
+    role: str,
+    content: str,
+    previous_nodes: str = "[]",
+    graph_edges: str = "[]",
+    current_nodes: str = "[]",
+    validation_feedback: str | None = None,
+    decisions: bool = False,
+) -> tuple[str, str]:
+    """Return ``(system_prompt, user_prompt)`` for layered relation extraction."""
+    sys_parts = [
+        "# Task",
+        "Link the current Assistant belief nodes to the most relevant prior layer.",
+        "Each candidate previous node contains its node id, previous-layer number (Layer 1 is nearest; larger numbers are older), and belief content.",
+        _LAYERED_RELATION_EDGE_RULES,
+        _LAYERED_RELATION_HARD_CONSTRAINTS,
+        _candidate_edge_schema(layered=True) if decisions else _LAYERED_RELATION_OUTPUT_FORMAT,
+    ]
+    usr_parts: list[str] = []
+    if content.strip():
+        usr_parts.append(f"## Current Assistant reasoning ({role})\n{content}")
+    usr_parts.append(
+        f"## Candidate previous nodes\n{previous_nodes or '[]'}\n\n"
+        f"## Existing relations\n{graph_edges or '[]'}"
+    )
+    usr_parts.append(f"## Current-turn nodes\n{current_nodes or '[]'}")
+    if validation_feedback:
+        usr_parts.append(
+            "## Validation feedback from the previous attempt\n"
+            + validation_feedback
+            + "\nReturn a corrected complete JSON response."
+        )
+    return "\n\n".join(p.strip() for p in sys_parts if p.strip()), "\n\n".join(usr_parts) + "\n"
 
 
 def build_layered_relation_extraction_prompt(

@@ -627,8 +627,15 @@ class StreamingBeliefBuilder:
         )
         return True
 
+    def _organizer_enabled(self) -> bool:
+        return bool(
+            self.options.task_state_enabled
+            and isinstance(self.options.task_state_organizer, dict)
+            and self.options.task_state_organizer.get("enabled")
+        )
+
     def _formatted_node_extraction_history(self, *, include_task_state: bool = True, assistant: bool = False) -> str:
-        if self.options.task_state_enabled and include_task_state:
+        if self.options.task_state_enabled and include_task_state and not (assistant and self._organizer_enabled()):
             from .task_state import task_history
 
             return task_history(self._node_extraction_history(), self.graph.active(), self.options.context_chars,
@@ -1091,6 +1098,7 @@ class StreamingBeliefBuilder:
                 max_tokens=self.max_tokens,
                 reasoning_effort=opt.reasoning_effort,
                 task_state_enabled=opt.task_state_enabled,
+                organizer_enabled=self._organizer_enabled(),
             )
             thinking_nodes = [dict(node) for node in thinking_result.get("nodes", [])]
             tool_call_nodes = [dict(node) for node in tool_call_result.get("nodes", [])]
@@ -1486,6 +1494,7 @@ class StreamingBeliefBuilder:
                 max_tokens=self.max_tokens,
                 reasoning_effort=opt.reasoning_effort,
                 task_state_enabled=annotate_tasks,
+                organizer_enabled=self._organizer_enabled(),
                 classifier=self.classifier,
             )
         local_node_seconds = time.perf_counter() - _t_nodes
@@ -3138,8 +3147,13 @@ class StreamingBeliefBuilder:
             supported = supported and bool(evid) and all(
                 ev.get("match") in {"exact", "normalized"} for ev in evid
             )
-            classify_node(node, cleaned if supported else {}, self.graph.active(),
-                          original_task=self._workflow_root() if role == "assistant" else "")
+            classify_node(
+                node,
+                cleaned if supported else {},
+                self.graph.active(),
+                original_task=self._workflow_root() if role == "assistant" else "",
+                organizer_enabled=self._organizer_enabled(),
+            )
             if (self.classifier and supported and role in {"user", "assistant"}
                     and cleaned.get("task_role") == node.get("task_role")
                     and node["task_role"] != "decision"

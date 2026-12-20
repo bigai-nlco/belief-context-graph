@@ -36,7 +36,7 @@ _ASSISTANT_WORKFLOW = (
     "## Task-state annotations\n"
     "First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures, and unresolved questions separate; a progress summary does not replace these facts. Then label EVERY belief with task_role:\n"
     "- task = a substantive knowledge question, verification target, contradiction to resolve, or checkable deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even if phrased as \"I need to check/verify/clarify X\").\n"
-    "- plan = an operational tool, source-channel, or search tactic for the immediate next step (HOW to fetch or inspect right now: e.g., \"use English queries\", \"call read_source on S5\", \"broaden search keywords\", \"check PMC/Nature\", \"fetch URL ...\").\n"
+    "- plan = an operational retrieval, query, or processing tactic for the immediate next step (HOW to retrieve, inspect, or compute right now: e.g., adjusting query terms or language, inspecting an already-retrieved source, or choosing a lookup channel).\n"
     "- evidence = reported observation or attributed fact.\n"
     "- progress = explicit change in work status.\n"
     "- conclusion = inference, synthesis, or claim derived from evidence.\n"
@@ -45,10 +45,25 @@ _ASSISTANT_WORKFLOW = (
     "CRITICAL BOUNDARY (task vs plan):\n"
     "- Do NOT put substantive research questions into plan just because they start with \"I need to / will / should check...\".\n"
     "- If the statement specifies WHAT domain fact, distinction, calculation, or contradiction must be established -> task.\n"
-    "- Use plan ONLY for HOW to operate tools, cached sources (S1/S5), query language/broadening, or source channels right now.\n\n"
+    "- Use plan ONLY for HOW to execute immediate retrieval, inspection, query phrasing, or computation actions right now.\n\n"
     "ROOT is the original assignment, a read-only reference. Restating it or listing all of its requested outputs is not a new task (label other). Selecting a bounded research subgoal IS a task: cite this choice and the part of ROOT still outstanding (narrower_scope), or the new research question / checkable output and the ROOT objective it serves (new_deliverable), in root_refinement. Omit generic intentions to keep searching.\n\n"
     "For a task, plan, gap or progress update, identify its target: use task_ids for a shown task it addresses; use task_scope=\"root\" when it addresses the original assignment (including a specific subject's gap or first-level task when no shown child task covers it); leave unattached if uncertain. When the assistant explicitly notes missing substantive evidence for a named subject, program, country or analytical dimension, preserve the belief and attach a verbatim gap_quote that includes both the subject and what is missing (do not bury per-subject gaps inside generic progress, and do not mark routine tool/fetch error counts without a missing subject as gap_quote). Copy quotes verbatim from a cited current sentence.\n\n"
     "Only explicit reported progress sets task_status. A gap is not necessarily a blocker. A tool result, confidence or report submission never proves completion. Only close a shown gap when the current speaker explicitly answers that same gap; cite the answer. The output shows the available fields: use only applicable ones, never copy placeholders, and do not create nodes just to populate a field."
+)
+
+_ORGANIZER_ASSISTANT_WORKFLOW = (
+    "## Task-state annotations\n"
+    "Extract substantive beliefs from THIS turn first, keeping independently checkable findings, figures, derived conclusions, and unresolved questions separate. Label EVERY belief with task_role:\n"
+    "- task = a substantive domain question, verification target, contradiction to resolve, or checkable deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even when phrased as \"need to check/verify/clarify X\").\n"
+    "- plan = an immediate operational tactic (HOW to query, retrieve, inspect, or compute in the next action, rather than WHAT domain claim must be established).\n"
+    "- evidence = reported observation or attributed fact.\n"
+    "- progress = explicit update on work status.\n"
+    "- conclusion = inference, synthesis, or claim derived from evidence.\n"
+    "- other = prompt restatements, general constraints, or generic procedural filler (omit pure \"keep searching\" intentions).\n"
+    "Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.\n\n"
+    "Optional per-belief fields (include ONLY when directly supported; omit otherwise):\n"
+    "- task_status: for task_role=\"progress\" only — open | in_progress | blocked | reported_complete | cancelled.\n"
+    "- gap_quote: verbatim span copied from a cited current sentence ONLY when the assistant explicitly notes missing substantive evidence for a specific named subject or analytical dimension (never for routine fetch/error retries without a missing subject)."
 )
 
 _USER_DELIVERABLES = (
@@ -195,8 +210,15 @@ def shown_task_texts(graph_nodes: str) -> dict[int, str]:
             and canonical_task_role(r.get("task_role")) in ANCHOR_ROLES}
 
 
-def extraction_guidance(has_parents: bool, *, grounded_assistant: bool = False) -> str:
+def extraction_guidance(
+    has_parents: bool,
+    *,
+    grounded_assistant: bool = False,
+    organizer_enabled: bool = False,
+) -> str:
     # An Assistant chooses work; a user listing desired outcomes is not a decomposition.
+    if organizer_enabled:
+        return _ORGANIZER_ASSISTANT_WORKFLOW
     if grounded_assistant:
         return _ASSISTANT_WORKFLOW + ("\n" + _REFINEMENT_GUIDANCE if has_parents else "")
     return _ROLE_GUIDANCE + (_REFINEMENT_GUIDANCE if has_parents else "") + _STATUS_GUIDANCE
@@ -270,7 +292,7 @@ def _valid_refinement(proof: dict[str, Any], child: dict[str, Any], parent: dict
 
 
 def classify_node(node: dict[str, Any], annotation: dict[str, Any], previous: list[dict[str, Any]], *,
-                  original_task: str = "") -> None:
+                  original_task: str = "", organizer_enabled: bool = False) -> None:
     """Accept semantic labels only from source-backed user/assistant extraction."""
     role = node.get("role")
     if node.get("node_type") == "decision":
@@ -284,51 +306,67 @@ def classify_node(node: dict[str, Any], annotation: dict[str, Any], previous: li
         if role not in {"user", "assistant"}:
             parsed = {}
         node.update(parsed or {"task_role": "other"})
-        allowed = {n["id"]: n for n in previous if canonical_task_role(n.get("task_role")) in ANCHOR_ROLES}
-        raw_ids = node.get("task_ids", [])
-        node["task_ids"] = [i for i in raw_ids if i in allowed]
-        rejected = set(annotation.get("task_rejected_ids", [])) | {i for i in raw_ids if i not in allowed}
-        if rejected:
-            node["task_rejected_ids"] = sorted(rejected)
-        proofs = node.pop("task_refinements", [])
-        if node["task_role"] == "task" and (raw_ids or rejected):
-            valid = {}
-            for proof in proofs:
-                i = proof["parent_id"]
-                if i in node["task_ids"] and _valid_refinement(proof, node, allowed[i]):
-                    valid.setdefault(i, proof)
-            unproven = sorted(set(node["task_ids"]) - valid.keys())
-            if unproven:
-                node["task_unproven_parent_ids"] = unproven
-            if valid:
-                node["task_ids"] = sorted(valid)
-                node["task_refinements"] = [valid[i] for i in sorted(valid)]
-            else:
-                # Keep the sourced belief and its valid addresses links, but do
-                # not create a child OR silently promote it to a top-level task.
-                node["task_role"] = "other"
-        if original_task and role == "assistant" and parsed:
+        if organizer_enabled and role == "assistant":
             cited = node.get("supporting_excerpts", [])
-            if node["task_role"] == "task" and not node["task_ids"]:
-                proof = node.get("root_refinement")
-                focus = proof.get("child_quote", "") if isinstance(proof, dict) else ""
-                if (node.get("task_scope") != "root" or not proof
-                        or focus.endswith((":", "：")) or _is_generic_action(focus)
-                        or not _valid_refinement(proof, node, {"belief": original_task})):
+            if node["task_role"] == "task":
+                claim_txt = str(node.get("belief") or "").strip()
+                if (
+                    claim_txt.endswith((":", "："))
+                    or _is_generic_action(claim_txt)
+                    or (cited and all(str(ex).strip().endswith((":", "：")) for ex in cited))
+                ):
                     node["task_role"] = "other"
-            if node["task_role"] != "task" or node.get("task_ids"):
-                node.pop("root_refinement", None)
             if "gap_quote" in node and not any(_has_quote(s, node["gap_quote"]) for s in cited):
-                node.pop("gap_quote")
-            if "closes_gaps" in node:
-                node["closes_gaps"] = [p for p in node["closes_gaps"] if any(_has_quote(s, p["quote"]) for s in cited)]
-            # Never promote an invalid named target to ROOT, even after filtering.
-            if rejected or node.get("task_ids"):
-                node.pop("task_scope", None)
-        else:
-            # Disabled, legacy and classifier paths cannot volunteer workflow-v4 annotations.
-            for field in ("task_scope", "root_refinement", "gap_quote", "next_action_quote", "closes_gaps"):
+                node.pop("gap_quote", None)
+            node["task_ids"] = []
+            for field in ("task_scope", "root_refinement", "task_refinements", "next_action_quote", "closes_gaps", "task_rejected_ids"):
                 node.pop(field, None)
+        else:
+            allowed = {n["id"]: n for n in previous if canonical_task_role(n.get("task_role")) in ANCHOR_ROLES}
+            raw_ids = node.get("task_ids", [])
+            node["task_ids"] = [i for i in raw_ids if i in allowed]
+            rejected = set(annotation.get("task_rejected_ids", [])) | {i for i in raw_ids if i not in allowed}
+            if rejected:
+                node["task_rejected_ids"] = sorted(rejected)
+            proofs = node.pop("task_refinements", [])
+            if node["task_role"] == "task" and (raw_ids or rejected):
+                valid = {}
+                for proof in proofs:
+                    i = proof["parent_id"]
+                    if i in node["task_ids"] and _valid_refinement(proof, node, allowed[i]):
+                        valid.setdefault(i, proof)
+                unproven = sorted(set(node["task_ids"]) - valid.keys())
+                if unproven:
+                    node["task_unproven_parent_ids"] = unproven
+                if valid:
+                    node["task_ids"] = sorted(valid)
+                    node["task_refinements"] = [valid[i] for i in sorted(valid)]
+                else:
+                    # Keep the sourced belief and its valid addresses links, but do
+                    # not create a child OR silently promote it to a top-level task.
+                    node["task_role"] = "other"
+            if original_task and role == "assistant" and parsed:
+                cited = node.get("supporting_excerpts", [])
+                if node["task_role"] == "task" and not node["task_ids"]:
+                    proof = node.get("root_refinement")
+                    focus = proof.get("child_quote", "") if isinstance(proof, dict) else ""
+                    if (node.get("task_scope") != "root" or not proof
+                            or focus.endswith((":", "：")) or _is_generic_action(focus)
+                            or not _valid_refinement(proof, node, {"belief": original_task})):
+                        node["task_role"] = "other"
+                if node["task_role"] != "task" or node.get("task_ids"):
+                    node.pop("root_refinement", None)
+                if "gap_quote" in node and not any(_has_quote(s, node["gap_quote"]) for s in cited):
+                    node.pop("gap_quote")
+                if "closes_gaps" in node:
+                    node["closes_gaps"] = [p for p in node["closes_gaps"] if any(_has_quote(s, p["quote"]) for s in cited)]
+                # Never promote an invalid named target to ROOT, even after filtering.
+                if rejected or node.get("task_ids"):
+                    node.pop("task_scope", None)
+            else:
+                # Disabled, legacy and classifier paths cannot volunteer workflow-v4 annotations.
+                for field in ("task_scope", "root_refinement", "gap_quote", "next_action_quote", "closes_gaps"):
+                    node.pop(field, None)
     node["task_annotation_source"] = (
         "graph_model" if role in {"user", "assistant"} and annotation.get("task_role")
         and node.get("task_role") not in {"decision", "other"} else "source_role"

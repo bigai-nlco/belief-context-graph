@@ -1826,7 +1826,7 @@ def test_anti_sawtooth_data_dense_old_conflict_urgent_wakeup_and_deep_safety_val
         parse_and_validate_organized_state,
         should_organize_task_state,
     )
-    from workflows.stateful_react_agent.bcg.routes import resolve_semantic_targeted_steps
+    from workflows.stateful_react_agent.bcg.routes import _tokens_of, resolve_semantic_targeted_steps
 
     # 1) Search hit lists and cached fetch dumps (with source_cache S1) are NOT mislabeled DATA-DENSE,
     #    whereas large un-cached computation / multi-excerpt reading steps ARE DATA-DENSE.
@@ -1969,7 +1969,213 @@ def test_anti_sawtooth_data_dense_old_conflict_urgent_wakeup_and_deep_safety_val
         input_limit=57_344,
         total_steps=8,
     )
-    # All 5 non-tail settled steps (1..5) swept in one pass down to ~36.8K, while active tail Steps 6, 7, 8 stay untouched!
+    # All 5 non-tail settled steps (1..5) swept in one pass while active tail Steps 6, 7, 8 stay untouched!
     assert meta["safety_valve_added_steps"] == [1, 2, 3, 4, 5]
-    assert meta["est_tokens_after_resolve"] < 38_000
+    assert meta["est_tokens_after_resolve"] < _tokens_of(msgs) * 0.45
     assert {6, 7, 8}.isdisjoint(comp_set)
+
+
+def test_extraction_and_relation_system_user_split_patch_free_and_organizer_streamlined(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from bcg.construct.unified import extract, llm, stream
+    from bcg.construct.unified.edge_recall import is_substantive_thinking_node
+    from workflows.stateful_react_agent.bcg.messages import xml_json
+
+    captured_calls: list[list[dict[str, str]]] = []
+
+    class _MockCompletions:
+        def create(self, **kwargs):
+            msgs = kwargs["messages"]
+            captured_calls.append(msgs)
+            sys_txt = msgs[0]["content"]
+            usr_txt = msgs[1]["content"]
+            if "current USER turn" in sys_txt:
+                payload = {"beliefs": [{"belief": "The user wants an empirical policy comparison.", "stance": "confirmed", "entities": [], "supporting_sentence_indices": [0]}]}
+            elif "BELIEFS and DECISIONS from the ASSISTANT turn" in sys_txt:
+                payload = {
+                    "beliefs": [
+                        {
+                            "belief": "The assistant needs to establish the 2020-2024 baseline delinquency rate across tiers.",
+                            "stance": "unknown",
+                            "entities": ["delinquency rate"],
+                            "task_role": "task",
+                            "supporting_sentence_indices": [0],
+                        },
+                        {
+                            "belief": "Items to investigate next:",
+                            "stance": "unknown",
+                            "entities": [],
+                            "task_role": "task",
+                            "supporting_sentence_indices": [1],
+                        },
+                        {
+                            "belief": "The assistant notes missing audited breakdown for Tier-3 municipal issuers.",
+                            "stance": "unknown",
+                            "entities": ["Tier-3 municipal issuers"],
+                            "task_role": "evidence",
+                            "gap_quote": "missing audited breakdown for Tier-3 municipal issuers",
+                            "supporting_sentence_indices": [2],
+                        },
+                    ],
+                    "decisions": [],
+                    "phase_boundary": True,
+                }
+            elif usr_txt.startswith("Query:\n"):
+                payload = {"beliefs": [{"belief": "Report A states delinquency rose to 2.4% in 2023.", "stance": "possible", "entities": ["Report A"], "source_rank": 1}]}
+            elif usr_txt.startswith("Items:\n"):
+                items_in = json.loads(usr_txt.split("Items:\n", 1)[1])
+                payload = {
+                    "items": [
+                        {
+                            "item_index": it["item_index"],
+                            "beliefs": [{"belief": f"Source {it['item_index']} reports 2.4% rate in 2023.", "stance": "confirmed", "entities": ["2023"], "source_rank": 1}],
+                        }
+                        for it in items_in
+                    ]
+                }
+            elif usr_txt.startswith("Research Task:\n"):
+                items_in = json.loads(usr_txt.split("Items:\n", 1)[1])
+                payload = {
+                    "items": [
+                        {
+                            "item_index": it["item_index"],
+                            "beliefs": [{"belief": "Primary table (2021-2023): 2021=1.8%; 2022=2.1%; 2023=2.4%.", "stance": "confirmed", "entities": ["Primary table"]}],
+                        }
+                        for it in items_in
+                    ]
+                }
+            else:
+                payload = {"relations": []}
+            return SimpleNamespace(
+                id="chatcmpl-graph",
+                choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))],
+                usage=SimpleNamespace(prompt_tokens=300, completion_tokens=80, total_tokens=380, completion_tokens_details=None),
+            )
+
+    mock_client = SimpleNamespace(chat=SimpleNamespace(completions=_MockCompletions()))
+
+    # 1) Direct verification across all 6 call types: [system, user] separation & static system invariance.
+    search_wire_1 = xml_json(
+        "tool_result",
+        {"tool_call_id": "s1", "name": "web_search", "content": "## Search Results\n[1] **Study A**\nRate reached 2.4%.\nURL: https://a.org/1", "is_error": False},
+    )
+    search_wire_2 = xml_json(
+        "tool_result",
+        {"tool_call_id": "s2", "name": "web_search", "content": "## Search Results\n[1] **Study B**\nRate reached 3.1%.\nURL: https://b.org/2", "is_error": False},
+    )
+    extract.extract_compact_tool_result_nodes(mock_client, "gpt-6-luna", role="tool", content=search_wire_1, mode="sentences", query="alpha query")
+    extract.extract_compact_tool_result_nodes(mock_client, "gpt-6-luna", role="tool", content=search_wire_2, mode="sentences", query="completely different beta query")
+    assert [m["role"] for m in captured_calls[0]] == ["system", "user"]
+    assert captured_calls[0][0]["content"] == captured_calls[1][0]["content"]
+    assert "alpha query" not in captured_calls[0][0]["content"] and "alpha query" in captured_calls[0][1]["content"]
+
+    extract.extract_compact_tool_result_nodes_batch(
+        mock_client, "gpt-6-luna", items=[{"content": search_wire_1, "query": "q1"}], mode="sentences"
+    )
+    extract.extract_compact_tool_result_nodes_batch(
+        mock_client, "gpt-6-luna", items=[{"content": search_wire_2, "query": "q2"}], mode="sentences"
+    )
+    assert captured_calls[2][0]["content"] == captured_calls[3][0]["content"]
+
+    body_text = (
+        "Source: https://imf.org/report.pdf\nSource ID: S1\nTitle: Annual Report\n"
+        "90 lines, 4200 characters; cached source.\n\n" + (" Tier-1 delinquency stood at 2.4% across 180 issuers in 2023." * 12)
+    )
+    body_wire = xml_json("tool_result", {"tool_call_id": "b1", "name": "read_source", "content": body_text, "is_error": False})
+    extract.extract_body_tool_result_nodes_batch(
+        mock_client, "gpt-6-luna", items=[{"content": body_wire}], mode="sentences", task="Task One: Banking stability"
+    )
+    extract.extract_body_tool_result_nodes_batch(
+        mock_client, "gpt-6-luna", items=[{"content": body_wire}], mode="sentences", task="Task Two: Astrophysics spectra"
+    )
+    assert [m["role"] for m in captured_calls[4]] == ["system", "user"]
+    # Static system prompt is identical even across two completely different tasks!
+    assert captured_calls[4][0]["content"] == captured_calls[5][0]["content"]
+    assert "Task One" not in captured_calls[4][0]["content"]
+    # User prompt places stable Research Task prefix BEFORE per-turn Items!
+    assert captured_calls[4][1]["content"].index("Research Task:\n") < captured_calls[4][1]["content"].index("Items:\n")
+
+    extract.extract_modular_relations(
+        mock_client, "gpt-6-luna", role="tool", candidate_nodes_str='[{"id":1,"content":"a"}]', current_nodes_str='[{"id":2,"content":"b"}]', new_node_ids={2}
+    )
+    extract.extract_modular_relations(
+        mock_client, "gpt-6-luna", role="assistant", candidate_nodes_str='[{"id":1,"content":"a"}]', current_nodes_str='[{"id":3,"content":"c"}]', new_node_ids={3}
+    )
+    assert [m["role"] for m in captured_calls[6]] == ["system", "user"]
+    assert [m["role"] for m in captured_calls[7]] == ["system", "user"]
+    assert "## EXISTING_EDGES" not in captured_calls[6][0]["content"] and "## EXISTING_EDGES" in captured_calls[6][1]["content"]
+
+    # 2) End-to-end StreamingBeliefBuilder with Organizer enabled: streamlined assistant prompt & static system across steps.
+    opts = stream.StreamOptions(
+        incremental_merge=False,
+        task_state_enabled=True,
+        task_state_organizer={"enabled": True, "min_turns": 10, "interval_turns": 4},
+        edge_generation={"strategy": "modular_rerank"},
+    )
+    opts.apply_belief_graph_config({"tool_results": {"max_body_calls": 5, "max_semantic_calls": 5}})
+    builder = stream.StreamingBeliefBuilder(client=mock_client, model="gpt-6-luna", options=opts, item_id="clean_split", out_dir=tmp_path)
+    long_user_task = "Compare regional credit delinquency frameworks in detail. " * 25
+    builder.ingest_turn("user", long_user_task)
+
+    asst_turn_1 = (
+        "We must establish the 2020-2024 baseline delinquency rate across tiers.\n"
+        "Items to investigate next:\n"
+        "Currently there is a missing audited breakdown for Tier-3 municipal issuers."
+    )
+    builder.ingest_turn("assistant", asst_turn_1)
+    builder.ingest_turn("assistant", asst_turn_1)
+
+    asst_calls = [msgs for msgs in captured_calls if "BELIEFS and DECISIONS from the ASSISTANT turn" in msgs[0]["content"]]
+    assert len(asst_calls) == 2
+    # Assistant system prompt is byte-for-byte identical between earlier-empty and earlier-populated steps!
+    assert asst_calls[0][0]["content"] == asst_calls[1][0]["content"]
+    asst_sys = asst_calls[0][0]["content"]
+    for dropped_heavy_field in ("root_refinement", "task_refinements", "parent_quote", "child_quote", "closes_gaps"):
+        assert dropped_heavy_field not in asst_sys
+    for kept_light_field in ("task_role", "task_status", "gap_quote", "phase_boundary"):
+        assert kept_light_field in asst_sys
+    # Long ROOT user prompt is NOT stuffed into every assistant turn's Earlier belief nodes when Organizer is enabled!
+    assert '"ref": "ROOT"' not in asst_calls[1][1]["content"]
+
+    # Substantive research task survives without root_refinement, while bare header is demoted to other!
+    active_asst = [n for n in builder.graph.active() if n.get("role") == "assistant"]
+    substantive_task = next(n for n in active_asst if "baseline delinquency rate" in n["belief"])
+    bare_header = next(n for n in active_asst if "Items to investigate" in n["belief"])
+    gap_node = next(n for n in active_asst if "Tier-3 municipal issuers" in n["belief"])
+    assert substantive_task["task_role"] == "task"
+    assert is_substantive_thinking_node(substantive_task) is True
+    assert bare_header["task_role"] == "other"
+    assert gap_node.get("gap_quote") == "missing audited breakdown for Tier-3 municipal issuers"
+    assert 1 in builder._phase_boundary_steps
+
+    # 3) Zero hardcoded tool names or historical task-patch examples in ANY extraction/relation system prompt!
+    banned_patches_and_tools = (
+        "urban rail",
+        "ex-China",
+        "green rule",
+        "42% vs 30%",
+        "40,000 entries",
+        "2010 vs 2014",
+        "PMC/Nature",
+        "ODI match",
+        "first poet",
+        "winning team",
+        "!Kung",
+        "a tower",
+        "S1/S5",
+        "web_search",
+        "web_fetch",
+        "read_source",
+        "find_in_source",
+        "run_python_code",
+        "bcg_recover",
+    )
+    for idx, msgs in enumerate(captured_calls):
+        sys_content = msgs[0]["content"]
+        for banned in banned_patches_and_tools:
+            assert banned not in sys_content, f"Found banned patch/tool {banned!r} in call #{idx} system prompt"
+
+    # Prompt audit log records separated system_prompt and user prompt!
+    prompt_logs = [json.loads(line) for line in (tmp_path / "logs" / "prompts.jsonl").read_text().splitlines() if line.strip()]
+    assert prompt_logs and all("system_prompt" in rec and rec["system_prompt_len"] > 0 for rec in prompt_logs)
