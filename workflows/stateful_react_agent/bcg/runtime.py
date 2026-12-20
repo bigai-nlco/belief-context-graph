@@ -756,9 +756,11 @@ def _build_compaction_context_guide(
             "directly in your synthesis/answer (never discard or label externally sourced medium-confidence facts as "
             "'unverified'); cross-check against cached sources or an official statistical release only when macro/multi-definition "
             "figures could diverge and search budget remains.\n"
-            "  - low confidence / contested: unverified assistant inference without external source yet, weak source, or "
-            "affected by an unresolved external contradiction; verify against primary sources before relying on it, or state "
-            "the uncertainty/scope boundary explicitly.\n"
+            "  - low confidence: unverified assistant inference without external source yet or weak uncorroborated source; "
+            "verify against primary sources before relying on it.\n"
+            "  - contested: competing external claims, measurement definitions, or empirical conditionality across sources; "
+            "verify definitions and scope, then articulate both the core mechanism/principle and the moderating conditions, "
+            "trade-offs, or scope boundaries clearly rather than omitting or over-hedging established mechanisms.\n"
             "Treat <task_state> as your thematic navigation map and analytical scaffold, never a substitute for full node "
             f"details: {lookup_desc}\n"
         )
@@ -837,12 +839,14 @@ def _build_compaction_context_guide(
                 if settings.expose_recover_tool
                 else ""
             )
-            + "\nWhen synthesizing analytical or comparative sections, connect evidence across steps and raw "
-            "sources to explain complete causal chains (how a mechanism operates AND what functional purpose, "
-            "rationale, or downstream consequence it produces), make direct side-by-side comparisons across "
-            "competing frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and "
-            "operating conditions rather than isolated parallel summaries), and verify full row/column "
-            "completeness in any requested tables.\n</context_blocks_guide>"
+            + "\nPrioritize epistemic completeness over finishing in fewer steps (there is no penalty for extra research steps "
+            "within budget: keep investigating until every requested sub-dimension, named entity/case, quantitative series, "
+            "and readable primary source is verified). When producing your final response, write thorough, unabbreviated "
+            "synthesis across all sections: connect evidence across steps and raw sources to explain complete causal chains "
+            "(how a mechanism operates AND what functional purpose, rationale, or downstream consequence it produces), make "
+            "direct side-by-side comparisons across competing frameworks, rules, or cases (contrasting objectives, mechanisms, "
+            "trade-offs, and moderating/operating conditions rather than isolated parallel summaries), and verify full "
+            "row/column completeness and unrounded precision in any requested tables.\n</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
         guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(

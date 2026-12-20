@@ -1969,9 +1969,9 @@ def test_anti_sawtooth_data_dense_old_conflict_urgent_wakeup_and_deep_safety_val
         input_limit=57_344,
         total_steps=8,
     )
-    # All 5 non-tail settled steps (1..5) swept in one pass while active tail Steps 6, 7, 8 stay untouched!
+    # High-retention safety valve folds non-tail settled steps down to ~82% while keeping Steps 6, 7, 8 untouched!
     assert meta["safety_valve_added_steps"] == [1, 2, 3, 4, 5]
-    assert meta["est_tokens_after_resolve"] < _tokens_of(msgs) * 0.45
+    assert meta["est_tokens_after_resolve"] <= int(57_344 * 0.82)
     assert {6, 7, 8}.isdisjoint(comp_set)
 
 

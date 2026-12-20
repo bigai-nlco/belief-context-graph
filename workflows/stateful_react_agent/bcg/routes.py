@@ -783,7 +783,7 @@ def resolve_semantic_targeted_steps(
     need_safety = (
         total_steps >= 2
         and (
-            (input_limit > 0 and est_tokens > int(input_limit * 0.94))
+            (input_limit > 0 and est_tokens > int(input_limit * 0.97))
             or force_fold_excess_tokens > 0
         )
     )
@@ -791,21 +791,17 @@ def resolve_semantic_targeted_steps(
         if force_fold_excess_tokens > 0:
             hard_fit_target = max(0, est_tokens - int(force_fold_excess_tokens))
             if input_limit > 0:
-                hard_fit_target = min(hard_fit_target, int(input_limit * 0.84))
+                hard_fit_target = min(hard_fit_target, int(input_limit * 0.88))
             low_loss_target = (
-                min(hard_fit_target, int(input_limit * 0.62))
+                min(hard_fit_target, int(input_limit * 0.84))
                 if input_limit > 0
                 else hard_fit_target
             )
-            dense_or_conflict_target = (
-                min(hard_fit_target, int(input_limit * 0.80))
-                if input_limit > 0
-                else hard_fit_target
-            )
+            dense_or_conflict_target = hard_fit_target
         else:
-            hard_fit_target = int(input_limit * 0.80)
-            low_loss_target = int(input_limit * 0.62)
-            dense_or_conflict_target = int(input_limit * 0.80)
+            hard_fit_target = int(input_limit * 0.86)
+            low_loss_target = int(input_limit * 0.82)
+            dense_or_conflict_target = int(input_limit * 0.86)
         raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
         p_by_step = {
             p["step"]: p

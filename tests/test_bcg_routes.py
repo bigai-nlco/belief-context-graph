@@ -1635,90 +1635,49 @@ async def test_bcg_epistemic_finalization_audit_direct_revision_and_tool_resumpt
     assert any("Chang'e-8 targets Leibnitz Beta plateau." in t.get("content", "") for t in latest_turns)
 
 
-def test_task_state_dereferences_compacted_deliverable_findings_and_submodular_novel_entities() -> None:
-    """Verify trailing <task_state> dereferences compacted-step deliverable findings inline (skipping
-    raw steps), surfaces unmapped multi-entity compacted findings via greedy entity set cover, and
-    emits pre-synthesis readiness guidance once next_explore converges.
+def test_safety_valve_preserves_high_utilization_raw_context_when_organizer_holds() -> None:
+    """Verify resolve_semantic_targeted_steps respects Organizer 'hold' at ~90-96% utilization
+    (preventing premature wipeouts right before synthesis) and trims conservatively (~82-86%)
+    only when est_tokens genuinely approaches/exceeds the physical limit (>97%).
     """
-    from bcg.construct.unified.task_state import render_task_state
+    from workflows.stateful_react_agent.bcg.routes import resolve_semantic_targeted_steps
 
-    snap = {
-        "nodes": [
-            {"id": 1, "role": "user", "task_role": "task", "belief": "Review lunar programs and orbits."},
+    msgs: list[dict] = [{"role": "user", "content": "Audit.", "bcg_origin": "user"}]
+    for idx in range(1, 9):
+        cid = f"c{idx}"
+        msgs.append(
             {
-                "id": 10,
-                "role": "tool",
-                "task_role": "evidence",
-                "belief": "NASA states Low Lunar Orbit (LLO) enables high-resolution surface mapping due to low altitude [S1 https://nasa.gov/llo].",
-                "entities": ["NASA", "Low Lunar Orbit"],
-                "source_category": "primary_official",
-                "confidence": 0.85,
-                "source_cache": {"source_id": "S1", "url": "https://nasa.gov/llo", "total_lines": 80},
-            },
-            {
-                "id": 20,
-                "role": "tool",
-                "task_role": "evidence",
-                "belief": "The Lunar Polar Exploration Mission (LUPEX / Chandrayaan-5) is a joint ISRO and JAXA south-pole mission.",
-                "entities": ["LUPEX", "Chandrayaan-5", "ISRO", "JAXA"],
-                "source_category": "general_web",
-                "source_url": "https://example.org/lupex",
-                "confidence": 0.58,
-            },
-            {
-                "id": 30,
-                "role": "tool",
-                "task_role": "evidence",
-                "belief": "Raw Step 3 finding on Chang'e-6 far-side sample return of 1,935.3 grams [S2 https://cnsa.gov.cn/ce6].",
-                "entities": ["Chang'e-6", "CNSA"],
-                "source_category": "primary_official",
-                "confidence": 0.88,
-                "source_cache": {"source_id": "S2", "url": "https://cnsa.gov.cn/ce6", "total_lines": 90},
-            },
-        ],
-        "relations": [],
-        "task_state": {
-            "version": 2,
-            "root": {"belief_id": 1, "status": "in_progress"},
-            "nodes": [],
-            "organized": {
-                "version": 1,
-                "as_of_node_id": 30,
-                "assistant_turns": 3,
-                "deliverables": [
-                    {
-                        "item": "Lunar orbits and mission outcomes",
-                        "status": "strong",
-                        "evidence_ids": [10, 30],
-                        "synthesis": "Orbit selection balances proximity vs relay stability [B10][B30].",
-                        "missing_detail": "",
-                    }
-                ],
-                "verify_finding_ids": [],
-                "backbone_finding_ids": [10],
-                "next_explore": "",
-                "synthesis_angle": "Contrast LLO mapping precision with polar relay architectures.",
-                "resolved_conflict_ids": [],
-            },
-        },
-    }
-    rendered, r_nids, *_ = render_task_state(
-        snap,
-        None,
-        already_visible_node_ids={10, 20, 30},
-        current_step=3,
-        node_steps={10: 1, 20: 2, 30: 3},
-        compacted_step_ids={1, 2},
+                "role": "assistant",
+                "content": f"Step {idx}",
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "web_search", "arguments": "{}"}}],
+            }
+        )
+        msgs.append({"role": "tool", "tool_call_id": cid, "content": f"evidence token block {idx} " * 1450})
+
+    # At ~49K..54K (< 97% of 57,344): Organizer 'hold' is respected with ZERO safety-valve wipeout!
+    comp_hold, meta_hold = resolve_semantic_targeted_steps(
+        msgs,
+        {"task_state": {"organized": {"memory_action": {"decision": "hold", "compacted_step_ids": []}}}},
+        current_compacted=set(),
+        frozen_blocks={},
+        input_limit=68_000,
+        total_steps=8,
     )
-    assert "- Key compacted findings:" in rendered
-    assert "[B10, Step 1->S1] NASA states Low Lunar Orbit (LLO) enables high-resolution surface mapping" in rendered
-    # Step 3 is raw, so [B30] is NOT duplicated in Key compacted findings
-    assert "1,935.3 grams" not in rendered
-    # Unmapped Step 2 finding [B20] with 4 uncovered entities (LUPEX, Chandrayaan-5, ISRO, JAXA) is surfaced!
-    assert "- Additional compacted findings covering distinct entities:" in rendered
-    assert "[B20, Step 2] The Lunar Polar Exploration Mission (LUPEX / Chandrayaan-5)" in rendered
-    assert 20 in r_nids
-    # Converged next_explore == "" triggers pre-synthesis readiness guidance
-    assert "- Synthesis readiness (core evidence converged — produce complete final response now):" in rendered
+    assert comp_hold == set()
+    assert meta_hold["safety_valve_added_steps"] == []
+
+    # When est_tokens exceeds 97% of 48,000, safety valve trims only enough non-tail steps to fit ~82-86%
+    comp_fit, meta_fit = resolve_semantic_targeted_steps(
+        msgs,
+        {"task_state": {"organized": {"memory_action": {"decision": "hold", "compacted_step_ids": []}}}},
+        current_compacted=set(),
+        frozen_blocks={},
+        input_limit=48_000,
+        total_steps=8,
+    )
+    assert meta_fit["safety_valve_added_steps"]
+    assert {6, 7, 8}.isdisjoint(comp_fit)
+    assert meta_fit["est_tokens_after_resolve"] >= int(48_000 * 0.65)
+
 
 

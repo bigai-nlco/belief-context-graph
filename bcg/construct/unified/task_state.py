@@ -1823,33 +1823,6 @@ def _render_organized_task_state(
         excluded_verify_ids=pure_low_verify,
     )
 
-    def _nents_for_cover(nid: int) -> set[str]:
-        return {
-            _text_key(str(ent))
-            for ent in (nodes[nid].get("entities") or ())
-            if isinstance(ent, str) and len(ent.strip()) >= 3
-        }
-
-    def _format_compacted_deref_bullet(nid: int, *, prefix: str = "     * ", max_chars: int = 320) -> str:
-        s_n = int(step_by_nid.get(nid) or 0)
-        sid_n = _node_cached_source_id(nodes[nid])
-        if sid_n and valid_cached_sids and sid_n not in valid_cached_sids:
-            sid_n = None
-        loc_parts = [f"B{nid}"]
-        if s_n > 0:
-            loc_parts.append(f"Step {s_n}->{sid_n}" if sid_n else f"Step {s_n}")
-        elif sid_n:
-            loc_parts.append(f"->{sid_n}")
-        claim_txt = _clip_state_text(_display(nodes[nid]), max_chars)
-        return f"{prefix}[{', '.join(loc_parts)}] {claim_txt}"
-
-    shown_compacted_deref: set[int] = set()
-    covered_entities: set[str] = set()
-    for m_ev in expanded_map:
-        for aid_m in m_ev["all_ids"]:
-            if aid_m in nodes:
-                covered_entities.update(_nents_for_cover(aid_m))
-
     for idx, (entry, ev_map) in enumerate(zip(raw_delivs, expanded_map), start=1):
         d_status = str(entry.get("status") or "missing")
         core_ids = ev_map["core_ids"]
@@ -1873,45 +1846,6 @@ def _render_organized_task_state(
             step_dir = _format_step_directory(all_ids)
             if step_dir:
                 entry_lines.append(f"   - Cross-step findings by step: {step_dir}")
-        if compacted_set:
-            # Dereference compacted-step findings inline at the tail so the agent sees concrete
-            # figures, dates, mechanisms, and named entities without losing recency attention
-            # (skipping uncompacted raw steps which already sit verbatim right above <task_state>).
-            comp_cands: list[int] = []
-            for cand_nid in (*core_ids, *ev_map["related_ids"]):
-                if (
-                    cand_nid in shown_compacted_deref
-                    or cand_nid not in nodes
-                    or cand_nid in conflict_endpoints
-                    or cand_nid in pure_low_verify
-                ):
-                    continue
-                s_cand = int(step_by_nid.get(cand_nid) or 0)
-                if s_cand not in compacted_set:
-                    continue
-                if nodes[cand_nid].get("role") != "tool" and nodes[cand_nid].get("task_role") != "conclusion":
-                    continue
-                if not is_eligible_finding_node(nodes[cand_nid], _display(nodes[cand_nid])):
-                    continue
-                comp_cands.append(cand_nid)
-            comp_distinct = _distinct(
-                comp_cands,
-                nodes,
-                cover_threshold=0.62,
-                jaccard_threshold=0.52,
-                extra_stop=_INVENTORY_WORDS,
-            )
-            core_set_d = set(core_ids)
-            ordered_deref = [i for i in comp_distinct if i in core_set_d] + [
-                i for i in comp_distinct if i not in core_set_d
-            ]
-            picked_deref = ordered_deref[:5]
-            if picked_deref:
-                entry_lines.append("   - Key compacted findings:")
-                for p_nid in picked_deref:
-                    shown_compacted_deref.add(p_nid)
-                    covered_entities.update(_nents_for_cover(p_nid))
-                    entry_lines.append(_format_compacted_deref_bullet(p_nid))
         synth_txt = _replace_edge_refs(str(entry.get("synthesis") or "").strip(), edges)
         if synth_txt and d_status not in {"missing"}:
             entry_lines.append(f"   - Cross-step synthesis: {escape(synth_txt, quote=False)}")
@@ -1924,54 +1858,6 @@ def _render_organized_task_state(
         elif d_status not in {"strong", "covered"} and raw_missing:
             entry_lines.append(f"   - Open gap to investigate: {escape(raw_missing, quote=False)}")
         add(0, 0, idx, entry_lines, set(all_ids))
-
-    # Submodular greedy entity-cover safety net over compacted tool findings: surface up to 7
-    # distinct compacted findings carrying proper-noun entities not yet covered by deliverables.
-    if compacted_set and raw_delivs:
-        all_mapped_ids = set().union(*(set(m_ev["all_ids"]) for m_ev in expanded_map), set())
-        unmapped_compacted = [
-            nid
-            for nid, n in nodes.items()
-            if nid not in all_mapped_ids
-            and nid not in shown_compacted_deref
-            and nid not in conflict_endpoints
-            and nid not in pure_low_verify
-            and int(step_by_nid.get(nid) or 0) in compacted_set
-            and n.get("role") == "tool"
-            and (epistemic.get(nid) or {}).get("independent_sources", 0) >= 1
-            and not (epistemic.get(nid) or {}).get("tainted_by_conflicts")
-            and is_eligible_finding_node(n, _display(n))
-        ]
-        unmapped_distinct = set(
-            _distinct(
-                unmapped_compacted,
-                nodes,
-                cover_threshold=0.72,
-                jaccard_threshold=0.62,
-                extra_stop=_INVENTORY_WORDS,
-            )
-        )
-        novel_entity_picks: list[int] = []
-        for _ in range(5):
-            best_pick: tuple[float, int, set[str]] | None = None
-            for nid in unmapped_distinct:
-                nov = _nents_for_cover(nid) - covered_entities
-                if len(nov) < 2:
-                    continue
-                conf_v = float((epistemic.get(nid) or {}).get("confidence") or 0.0)
-                sc_v = min(5.0, float(len(nov))) + 1.2 * conf_v
-                if best_pick is None or (sc_v, nid) > (best_pick[0], best_pick[1]):
-                    best_pick = (sc_v, nid, nov)
-            if best_pick is None:
-                break
-            novel_entity_picks.append(best_pick[1])
-            unmapped_distinct.remove(best_pick[1])
-            covered_entities.update(best_pick[2])
-        if novel_entity_picks:
-            nov_lines = ["- Additional compacted findings covering distinct entities:"]
-            for nov_nid in novel_entity_picks:
-                nov_lines.append(_format_compacted_deref_bullet(nov_nid, prefix="  * ", max_chars=280))
-            add(0, 0, 990, nov_lines, set(novel_entity_picks))
 
     next_explore = _replace_edge_refs(
         str(
@@ -1990,18 +1876,6 @@ def _render_organized_task_state(
         elif lag > 1 and type(org_step) is int and org_step > 0:
             lag_note = f" (from Step {org_step}; skip actions already completed in Steps {org_step + 1}-{cur_step} above)"
         add(0, 0, 1000, [f"- Next explore: {escape(next_explore, quote=False)}{lag_note}"], set())
-    elif raw_delivs:
-        add(
-            0,
-            0,
-            1000,
-            [
-                "- Synthesis readiness (core evidence converged — produce complete final response now):",
-                "  * Causal & functional depth: wherever mechanisms, policies, designs, or drivers are analyzed, explain the complete chain (HOW the mechanism operates -> WHY it exists / what functional purpose, rationale, or downstream consequence it produces).",
-                "  * Comparative & factual completeness: integrate all verified dereferenced [Bn] figures, dates, named cases/entities, and qualifying conditions above plus verbatim raw turns, make direct side-by-side A vs B comparisons (objectives, mechanisms, trade-offs, boundary conditions), verify full table row/column completeness, and cite original verified URLs.",
-            ],
-            set(),
-        )
     synthesis_angle = _replace_edge_refs(str(organized.get("synthesis_angle") or "").strip(), edges)
     if synthesis_angle:
         add(0, 0, 1001, [f"- Overall synthesis: {escape(synthesis_angle, quote=False)}"], set())
