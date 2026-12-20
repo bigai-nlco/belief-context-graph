@@ -271,6 +271,7 @@ def _render_immutable_step_delta(
     node_steps: dict[int, int] | None = None,
     step_block_style: str = "v1",
     prior_finding_sigs: list[set[str]] | None = None,
+    prior_finding_records: list[tuple[set[str], frozenset[str]]] | None = None,
     prior_source_ids: set[str] | None = None,
 ) -> tuple[str, list[int], list[int]]:
     """Render one immutable block for a compacted step (``v1`` Markdown B1 or ``flat`` v2)."""
@@ -295,20 +296,30 @@ def _render_immutable_step_delta(
             raw_b = str(n.get("belief") or n.get("decision") or "")
             if _FAILED_TOOL_STUB_RE.search(raw_b):
                 continue
-            # Cache-safe cross-step duplicate pruning: only skip a repeated finding when it
-            # matches an already-frozen earlier finding, carries no new cached source, and is
-            # not involved in any contradiction.
-            if prior_finding_sigs is not None and nid not in contradiction_nids:
+            # Cache-safe number-preserving cross-step duplicate pruning: only skip a repeated
+            # finding when it matches an already-frozen earlier finding, introduces zero new
+            # numbers, carries no new cached source, and is not involved in any contradiction.
+            if (prior_finding_records is not None or prior_finding_sigs is not None) and nid not in contradiction_nids:
                 sid = _node_source_id(n)
                 is_new_source = bool(sid) and (prior_source_ids is None or sid not in prior_source_ids)
                 if not is_new_source:
                     sig = _node_tokens(_clean_text(n))
-                    if len(sig) >= 5 and any(
-                        len(sig & prev) / len(sig) >= 0.80
-                        and len(sig & prev) / max(1, len(sig | prev)) >= 0.70
-                        for prev in prior_finding_sigs
-                    ):
-                        continue
+                    nums = _span_numeric_tokens(raw_b)
+                    if prior_finding_records is not None:
+                        if len(sig) >= 5 and any(
+                            nums <= prev_nums
+                            and len(sig & prev_sig) / len(sig) >= 0.80
+                            and len(sig & prev_sig) / max(1, len(sig | prev_sig)) >= 0.70
+                            for prev_sig, prev_nums in prior_finding_records
+                        ):
+                            continue
+                    elif prior_finding_sigs is not None:
+                        if len(sig) >= 5 and any(
+                            len(sig & prev) / len(sig) >= 0.80
+                            and len(sig & prev) / max(1, len(sig | prev)) >= 0.70
+                            for prev in prior_finding_sigs
+                        ):
+                            continue
         sorted_nids.append(nid)
     if not sorted_nids:
         return "", [], []
@@ -331,6 +342,7 @@ def _render_immutable_step_delta(
         markdown_layout=True,
         omit_empty_actions=True,
         edge_target_labels=target_labels,
+        append_search_source_urls=True,
     )
     if not block_text:
         return "", [], []
@@ -406,7 +418,7 @@ def _project_compacted_step_blocks(
     visible_nodes: list[int] = []
     visible_rels: list[int] = []
 
-    prior_finding_sigs: list[set[str]] = []
+    prior_finding_records: list[tuple[set[str], frozenset[str]]] = []
     prior_source_ids: set[str] = set()
 
     def _record_prior(nids: Collection[int]) -> None:
@@ -416,12 +428,13 @@ def _project_compacted_step_blocks(
                 continue
             sig = _node_tokens(_clean_text(n))
             if len(sig) >= 5:
-                prior_finding_sigs.append(sig)
+                nums = _span_numeric_tokens(str(n.get("belief") or n.get("decision") or ""))
+                prior_finding_records.append((sig, nums))
             sid = _node_source_id(n)
             if sid:
                 prior_source_ids.add(sid)
 
-    for prev_step in sorted(frozen_blocks):
+    for prev_step in sorted(k for k in frozen_blocks if type(k) is int):
         if prev_step <= omit_through:
             continue
         _record_prior(frozen_blocks[prev_step].get("node_ids") or ())
@@ -441,7 +454,7 @@ def _project_compacted_step_blocks(
                 step_rels,
                 node_steps=node_steps,
                 step_block_style=step_block_style,
-                prior_finding_sigs=prior_finding_sigs,
+                prior_finding_records=prior_finding_records,
                 prior_source_ids=prior_source_ids,
             )
             cached = {"content": block_text, "node_ids": kept_nids, "relation_ids": kept_rids}
@@ -798,14 +811,14 @@ def resolve_semantic_targeted_steps(
                 else hard_fit_target
             )
             dense_or_conflict_target = (
-                min(hard_fit_target, int(input_limit * 0.78))
+                min(hard_fit_target, int(input_limit * 0.80))
                 if input_limit > 0
                 else hard_fit_target
             )
         else:
             hard_fit_target = int(input_limit * 0.80)
             low_loss_target = int(input_limit * 0.62)
-            dense_or_conflict_target = int(input_limit * 0.78)
+            dense_or_conflict_target = int(input_limit * 0.80)
         raw_profiles = org.get("step_profiles") if isinstance(org, dict) else None
         p_by_step = {
             p["step"]: p
@@ -2252,18 +2265,23 @@ def project_semantic_targeted(
         and e.get("from_id") in nodes and e.get("to_id") in nodes
     ]
 
-    compacted, replacements, visible_nodes, visible_rels, absorbed_nodes = _project_consolidated_span_blocks(
+    compacted, replacements, visible_nodes, visible_rels = _project_compacted_step_blocks(
         step_nums,
         plan,
         grouped,
         nodes,
         all_rels,
-        snapshot,
         frozen_blocks=frozen_blocks,
         node_steps=owners,
         omit_through=omit_through,
         step_block_style=step_block_style,
     )
+    absorbed_nodes: list[int] = [
+        nid
+        for snum in step_nums
+        if snum > omit_through
+        for nid in grouped.get(snum, ())
+    ]
 
     # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>
     # span blocks (including absorbed near-duplicates) OR verbatim in uncompacted raw steps;

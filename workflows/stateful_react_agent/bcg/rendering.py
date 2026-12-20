@@ -284,6 +284,12 @@ def _clean_rule_result_body(node: dict[str, Any], raw_body: str) -> str:
     return compact[: _RULE_RESULT_MAX_CHARS - 3].rstrip() + "..."
 
 
+_SEARCH_REDIRECT_URL_RE = re.compile(
+    r"^https?://(?:www\.)?(?:google\.[a-z.]+/(?:goto|url)\b|bing\.com/ck/\b|duckduckgo\.com/l/\b|r\.search\.yahoo\.com/)",
+    re.I,
+)
+
+
 def _format_v1_node_body(
     node: dict[str, Any],
     content: str,
@@ -294,6 +300,7 @@ def _format_v1_node_body(
     compact_source_tags: bool,
     clean_rule_results: bool,
     seen_source_urls: set[str] | None,
+    append_search_source_urls: bool = False,
 ) -> str:
     """Format the textual body of a v1 node (compact action or clean finding)."""
     if action:
@@ -328,6 +335,18 @@ def _format_v1_node_body(
 
     sc = node.get("source_cache")
     if not isinstance(sc, dict):
+        if append_search_source_urls and node.get("role") == "tool":
+            raw_u = str(node.get("source_url") or "").strip()
+            if (
+                raw_u.startswith(("http://", "https://"))
+                and len(raw_u) <= 180
+                and not _SEARCH_REDIRECT_URL_RE.match(raw_u)
+                and raw_u not in raw_body
+            ):
+                if seen_source_urls is None or raw_u not in seen_source_urls:
+                    if seen_source_urls is not None:
+                        seen_source_urls.add(raw_u)
+                    return f"{body} [URL: {escape(raw_u, quote=False)}]"
         return body
     sid = str(sc.get("source_id") or "").strip()
     if not sid or f"[{sid}" in body or f"({sid}" in body:
@@ -386,6 +405,7 @@ def v1_node_line(
     clean_rule_results: bool = False,
     edge_target_labels: dict[int, str] | None = None,
     seen_source_urls: set[str] | None = None,
+    append_search_source_urls: bool = False,
 ) -> str:
     """A v1 node with optional confidence and outgoing relations in its header.
 
@@ -404,6 +424,7 @@ def v1_node_line(
         compact_source_tags=compact_source_tags,
         clean_rule_results=clean_rule_results,
         seen_source_urls=seen_source_urls,
+        append_search_source_urls=append_search_source_urls,
     )
     label = confidence_label(node) if include_confidence else None
     metadata = ([label] if label else []) + _format_v1_edge_metadata(
@@ -461,6 +482,7 @@ def render_v1_block(
     markdown_layout: bool = False,
     omit_empty_actions: bool = False,
     edge_target_labels: dict[int, str] | None = None,
+    append_search_source_urls: bool = False,
 ) -> tuple[str, list[int]]:
     """Chronological step -> assistant thought -> calls -> paired tool findings.
 
@@ -585,6 +607,7 @@ def render_v1_block(
             clean_rule_results=clean_rule_results,
             edge_target_labels=edge_target_labels,
             seen_source_urls=seen_urls,
+            append_search_source_urls=append_search_source_urls,
         )
 
     def _action_source_suffix(action_id: int) -> str:
@@ -618,7 +641,9 @@ def render_v1_block(
             continue
 
         any_step_rendered = True
-        step_seen_urls: set[str] | None = set() if (dedup_step_urls and not compact_source_tags) else None
+        step_seen_urls: set[str] | None = (
+            set() if ((dedup_step_urls and not compact_source_tags) or append_search_source_urls) else None
+        )
         if step_seen_urls is not None:
             for aid in step_actions:
                 args = nodes[aid].get("tool_arguments")

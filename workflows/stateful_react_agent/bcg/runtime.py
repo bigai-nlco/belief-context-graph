@@ -762,8 +762,8 @@ def _build_compaction_context_guide(
         if route == "semantic_targeted":
             mode_desc = (
                 "Settled, superseded, or dead-end completed steps are selectively folded in-place "
-                "into consolidated <belief_graph> blocks (merging contiguous folded runs into ## Steps A–B, "
-                "while keeping actively referenced working steps verbatim in their original positions)."
+                "into immutable <belief_graph> step blocks (while keeping actively referenced or "
+                "data-dense working steps verbatim in their original positions)."
             )
         elif route == "watermark":
             mode_desc = (
@@ -781,24 +781,14 @@ def _build_compaction_context_guide(
                 "deltas carrying [Sx url] provenance and inline semantic relations (depends_on, "
                 "supplements, contradicts)."
             )
-        elif route == "semantic_targeted":
-            block_desc = (
-                "Each consolidated <belief_graph> block (## Steps A–B or ## Step N) organizes historical "
-                "evidence along the Source & Provenance Axis (orthogonal to trailing <task_state>'s Deliverable Axis): "
-                "(1) Primary Source Dossiers (#### [Sx] Title — URL) grouping all deduplicated facts extracted from "
-                "each cached primary document in natural reading order; (2) Verbatim Calculations & Quantitative Outputs; "
-                "(3) Search Findings & Unfetched Primary Leads (carrying [unfetched URL: ...] when a direct primary page "
-                "has not been fetched yet); (4) Cross-Source Contradictions & Grounded Syntheses; and (5) a compact "
-                "Retrieval & Dead-End Ledger. Empty all-failed spans are omitted from <belief_graph> and tracked in <task_state>."
-            )
         else:
             block_desc = (
                 "Each <belief_graph> block uses Markdown headings (## Step N, optional ### Thought, "
                 "and ### Actions & Findings), pairing compact tool actions with indented finding bullets "
-                "(tagged [Sx] when linked to a cached source) and inline semantic relations ([Bfrom] "
-                "depends_on|supplements|contradicts [Bto]: note; cross-step targets carry (Step K) "
-                "or (user request)). Empty or all-failed steps are omitted from <belief_graph> and "
-                "tracked in <task_state>."
+                "(tagged [Sx] when linked to a cached source, or [URL: ...] when a search finding carries "
+                "a direct primary link) and inline semantic relations ([Bfrom] depends_on|supplements|contradicts "
+                "[Bto]: note; cross-step targets carry (Step K) or (user request)). Empty or all-failed steps "
+                "are omitted from <belief_graph> and tracked in <task_state>."
             )
         thought_line = (
             "Before issuing tool calls on EVERY research step, first write 1–2 concise sentences of "
@@ -812,23 +802,23 @@ def _build_compaction_context_guide(
             f"All user inputs remain verbatim. {mode_desc} {block_desc}\n"
             f"{thought_line}"
             f"{_make_task_state_guide(has_graph_blocks=True)}"
-            "When a cached source is marked 'preview only — unread', or a search lead carries '[unfetched URL: ...]', "
-            "or you need exact methodology, mechanisms, tables, or quantitative details before synthesizing, fetch or "
-            "inspect the full primary source directly using the supplied retrieval and source/file inspection tools "
-            "rather than relying on short previews or repeating broad queries (cite only verified primary URLs)."
+            "When a cached source is marked 'preview only — unread', or an earlier search finding carries "
+            "'[URL: ...]' for an unfetched primary page, or you need exact methodology, mechanisms, tables, "
+            "or quantitative details before synthesizing, fetch or inspect the full primary source directly "
+            "using the supplied retrieval and source/file inspection tools rather than relying on short "
+            "previews or repeating broad queries (cite only verified primary URLs)."
             + (
                 " Call bcg_recover(belief_id=...) only when you need verbatim raw text for a compacted [Bn] "
                 "node whose full text is not already accessible as a cached source (e.g., earlier search hit lists)."
                 if settings.expose_recover_tool
                 else ""
             )
-            + "\nPrioritize inspecting unread cached primary sources and fetching high-value '[unfetched URL: ...]' "
-            "primary leads when core sub-dimensions or mechanisms remain open, while avoiding redundant queries once "
-            "deliverables are substantively evidenced. When synthesizing analytical or comparative responses, integrate "
-            "evidence across source dossiers and verbatim raw turns to articulate explicit causal transmission mechanisms "
-            "(how and why effects occur), direct side-by-side comparative trade-offs across frameworks/cases rather "
-            "than isolated parallel descriptions, and moderating or scope conditions, verifying full row/column "
-            "completeness and cell alignment in any requested tables.\n</context_blocks_guide>"
+            + "\nWhen synthesizing analytical or comparative sections, connect evidence across steps and raw "
+            "sources to explain complete causal chains (how a mechanism operates AND what functional purpose, "
+            "rationale, or downstream consequence it produces), make direct side-by-side comparisons across "
+            "competing frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and "
+            "operating conditions rather than isolated parallel summaries), and verify full row/column "
+            "completeness in any requested tables.\n</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
         guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(

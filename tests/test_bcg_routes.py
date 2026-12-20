@@ -465,7 +465,8 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         "RAW_A:call-0-0",
         "BG:Step 2",
         "RAW_A:call-2-0",
-        "BG:Steps 4–5 (Consolidated Source Dossiers & Evidence)",
+        "BG:Step 4",
+        "BG:Step 5",
         "RAW_A:call-5-0",
         "TS",
     ]
@@ -501,21 +502,21 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     }
     h8 = [*h7, *step(7)]
     res8 = await mem.prepare(h8)
-    span45_idx_in_res7 = next(
+    step5_idx_in_res7 = next(
         i for i, m in enumerate(res7)
-        if m.get("role") == "user" and "## Steps 4–5" in str(m.get("content") or "")
+        if m.get("role") == "user" and "## Step 5" in str(m.get("content") or "")
     )
-    assert res8[:span45_idx_in_res7] == res7[:span45_idx_in_res7]
-    assert "## Steps 4–6 (Consolidated Source Dossiers & Evidence)" in str(res8[span45_idx_in_res7].get("content") or "")
+    assert res8[: step5_idx_in_res7 + 1] == res7[: step5_idx_in_res7 + 1]
+    assert "## Step 6\n" in str(res8[step5_idx_in_res7 + 1].get("content") or "")
     assert res8[-1].get("role") == "developer"
     assert str(res8[-1].get("content") or "").startswith("<task_state>")
 
-    # Phase 4b: Once hot Step 3 also settles ([2, 3, 4, 5, 6]), the two spans immediately coalesce into Steps 2–6!
+    # Phase 4b: Once hot Step 3 also settles ([2, 3, 4, 5, 6]), all 5 immutable step blocks sit in chronological order!
     mem.backend.memory_action = {
         "decision": "compact",
         "newly_compacted_step_ids": [3],
         "compacted_step_ids": [2, 3, 4, 5, 6],
-        "reason": "Step 3 settled; merge contiguous span 2..6",
+        "reason": "Step 3 settled; fold Step 3",
     }
     h9 = [*h8, *step(8)]
     res9 = await mem.prepare(h9)
@@ -524,8 +525,14 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         for m in res9
         if m.get("role") == "user" and str(m.get("content") or "").startswith("<belief_graph>")
     ]
-    assert len(bg_blocks_9) == 1
-    assert bg_blocks_9[0].startswith("<belief_graph>\n## Steps 2–6 (Consolidated Source Dossiers & Evidence)\n")
+    assert len(bg_blocks_9) == 5
+    assert [b.splitlines()[1] for b in bg_blocks_9] == [
+        "## Step 2",
+        "## Step 3",
+        "## Step 4",
+        "## Step 5",
+        "## Step 6",
+    ]
 
     # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
     mem_reloaded = BCGMemory(mem.settings, tmp_path, "scope-semantic_targeted", backend=mem.backend, render_style="v1")
@@ -705,7 +712,7 @@ def test_immutable_step_delta_v1_hierarchy_no_confidence_and_cross_step_tags() -
     assert "https://lincolninst.edu/paper" not in block
     assert "Land share rose to 43.5% in 2008. [S1]" in block
     assert "Owner-occupied housing was excluded from tax base. [S1]" in block
-    assert "rand.org/search-snippet-only" not in block
+    assert "[URL: https://rand.org/search-snippet-only]" in block
 
     # Mutating confidence later yields byte-identical output (KV-cache safe)
     nodes[25]["confidence"] = 0.31
@@ -1233,8 +1240,7 @@ async def test_semantic_targeted_window_folds_raw_steps_before_dropping_belief_g
     assert {1, 2}.issubset(mem._targeted_compacted_steps)
     assert len(mem._targeted_compacted_steps) > 2  # oversized raw steps 3..5 folded automatically
     joined_wire = "\n".join(str(m.get("content") or "") for m in wire_msgs)
-    assert "(Step 1)" in joined_wire and "(Step 2)" in joined_wire
-    assert "Consolidated Source Dossiers & Evidence" in joined_wire
+    assert "## Step 1\n" in joined_wire and "## Step 2\n" in joined_wire
 
 
 def test_dual_axis_source_dossier_span_consolidation_fidelity() -> None:
@@ -1436,15 +1442,15 @@ async def test_consolidated_span_supports_step_granular_window_floor_trimming(tm
 
     mem.backend.push = push_all_folded
     h8 = history(8)
-    # Full unfiltered projection has Steps 1–7 consolidated
+    # Full unfiltered projection has 7 discrete immutable step blocks (Steps 1..7)
     full_proj = await mem.prepare(h8)
     full_bg = [str(m.get("content") or "") for m in full_proj if str(m.get("content") or "").startswith("<belief_graph>")]
-    assert len(full_bg) == 1 and "## Steps 1–7" in full_bg[0]
+    assert len(full_bg) == 7 and "## Step 1" in full_bg[0] and "## Step 7" in full_bg[-1]
     untrimmed_Msgs, untrimmed_win = await mem.prepare_window(
         h8, tail=[], tools=None, limits=WindowLimits(max_input=50000, default_output=256), max_tokens=256
     )
     assert untrimmed_win is not None and untrimmed_win.floor == 0
-    # Choose a tight cap slightly below untrimmed_win.tokens so 1..3 steps trim off the front, keeping the suffix span!
+    # Choose a tight cap slightly below untrimmed_win.tokens so 1..3 steps trim off the front, keeping the suffix blocks!
     tight_cap = untrimmed_win.tokens - 250
     wire_msgs, tight_win = await mem.prepare_window(
         h8, tail=[], tools=None, limits=WindowLimits(max_input=tight_cap, default_output=256), max_tokens=256
@@ -1452,7 +1458,6 @@ async def test_consolidated_span_supports_step_granular_window_floor_trimming(tm
     assert tight_win is not None
     assert 0 < tight_win.floor < 7
     wire_bg = [str(m.get("content") or "") for m in wire_msgs if str(m.get("content") or "").startswith("<belief_graph>")]
-    assert len(wire_bg) == 1
     expected_start = tight_win.floor + 1
-    expected_heading = f"## Steps {expected_start}–7" if expected_start < 7 else "## Step 7"
-    assert expected_heading in wire_bg[0]
+    assert len(wire_bg) == 7 - tight_win.floor
+    assert f"## Step {expected_start}" in wire_bg[0] and "## Step 7" in wire_bg[-1]

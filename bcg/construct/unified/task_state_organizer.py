@@ -354,17 +354,19 @@ def _collect_step_profiles(
         )
         graph_tok = max(20, graph_chars // 4 + 8) if fact_ids else 20
         has_code_tool = any(t in {"run_python_code", "bash"} for t in tool_counts)
+        has_deep_inspect = any(t in {"read_source", "find_in_source"} for t in tool_counts)
         is_pure_search = (
             bool(tool_counts)
             and not created_sids
             and not has_code_tool
             and all("search" in t for t in tool_counts)
         )
-        # Mark DATA-DENSE when raw output dwarfs extracted [Bn] text (code computations or
-        # multi-thousand-token dense tables/documents), while excluding routine search hit lists.
+        # Mark DATA-DENSE for inline computations, targeted multi-thousand-token deep-inspection
+        # passages/tables, or genuinely oversized raw pages (>=3.6K tok & >=8x graph), excluding search hit lists.
         is_data_dense = (not is_dead_end) and (not is_pure_search) and (
             (has_code_tool and est_tok >= 600 and est_tok >= int(2.5 * graph_tok))
-            or (est_tok >= 2200 and est_tok >= 5 * graph_tok and bool(fact_ids))
+            or (has_deep_inspect and est_tok >= 2400 and est_tok >= 5 * graph_tok and bool(fact_ids))
+            or (est_tok >= 3600 and est_tok >= 8 * graph_tok and bool(fact_ids))
         )
         profiles.append({
             "step": s,
@@ -820,11 +822,10 @@ def should_organize_task_state(
 
     if (
         eff_limit > 0
-        and len(wm["eligible_sweep_steps"]) >= 1
+        and (not profiles or len(wm["eligible_sweep_steps"]) >= 1)
         and headroom_steps is not None
-        and headroom_steps <= 3.5
-        and (typical_headroom is None or typical_headroom <= 6.0 or (realistic_steps_left is not None and realistic_steps_left <= 6.0))
-        and (typical_headroom is None or typical_headroom <= 8.0)
+        and headroom_steps <= 3.0
+        and (typical_headroom is None or typical_headroom <= 5.5 or (realistic_steps_left is not None and realistic_steps_left <= 5.5))
     ):
         return True, "pressure_event"
 
@@ -1094,10 +1095,10 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "",
         "## CORE EPISTEMIC & OPERATIONAL PRINCIPLES",
         "- **Rigorous Closure (`\"strong\"` vs `\"partial\"`)**: Mark a deliverable `\"strong\"` ONLY when:",
-        "  (a) every requested sub-dimension, entity/cohort, temporal bound, and strict eligibility qualifier in `ROOT` for that deliverable is explicitly verified (never inferred from surface snippets alone);",
-        "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict;",
+        "  (a) every requested sub-dimension, named entity/framework/cohort, temporal bound, and strict eligibility qualifier in `ROOT` for that deliverable is explicitly verified (never inferred from surface snippets alone);",
+        "  (b) core factual, statistical, and multi-year quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources verified against primary official agencies, filings, standards, or original studies rather than relying solely on a single secondary aggregator/summary when primary sources are accessible, and with no unresolved `[Rn]` conflict;",
         "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`); and",
-        "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
+        "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the complete causal chain (how the mechanism operates AND what functional purpose, rationale, or downstream consequence it serves) and direct comparative trade-offs/boundary conditions are substantiated by evidence rather than isolated facts alone.",
         "  Otherwise keep `\"partial\"` and name the highest-value open check.",
         "- **Stop-Loss & Pivot Discipline**:",
         "  - Once a cached source `Sx` is marked `thoroughly searched` (`>= 4` inspection calls), treat missing details as absent from `Sx` and never ask to query `Sx` again.",
@@ -1110,7 +1111,7 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "1. `\"deliverables\"`: array of 3 to 7 checkable knowledge, data, or analytical deliverables required by `ROOT` (keep decomposition stable when `PREVIOUS ORGANIZED STATE` is given; never list formatting or section-layout instructions as deliverables).",
         "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
         "   - `\"evidence_ids\"`: 3 to 8 strongest supporting `[Bn]` IDs.",
-        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — stating concrete causal mechanisms, trends, or comparative differences (never bare `R...` IDs).",
+        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — stating complete `mechanism -> functional purpose / downstream consequence` causal links and direct `A vs B` comparative contrasts (objective, mechanism, scope/trade-off) rather than mere topic lists (never bare `R...` IDs).",
         "   - `\"status\"`: `\"strong\"`, `\"partial\"`, `\"contested\"` (active external conflict or `TAINTED_BY` premise; retire conflicts caused solely by an early unbacked `assistant` guess `indep_src=0` or an unobtainable `>= 2-3x` blocked source), `\"missing\"` (untried), or `\"blocked\"`.",
         "   - `\"missing_detail\"` (`<= 120` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
         "2. `\"verify_finding_ids\"`: array of 0 to 3 high-impact fragile `[Bn]` IDs strictly limited to `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or unbacked `assistant` numerical guesses (`indep_src=0`). Never flag untainted `high`-confidence or valid external `medium`-confidence facts.",
@@ -1127,8 +1128,8 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
             "     - whenever remaining window headroom comfortably covers the next several exploration steps (settling a sub-phase is NOT a reason to fold early while headroom is ample);",
             "     - OR when research is close to final synthesis/writing (within ~1–3 steps of completion), because retaining verbatim primary passages, tables, and calculations in raw context directly improves causal nuance and table precision (unused empty window tokens at synthesis buy zero quality);",
             "     - OR when total net tokens freed (`save`) would be small relative to `downstream_raw` beneath the edit (mind what lies below your edit: never fold a small early region while a much larger useful raw tail sits beneath it — wait until enough older steps cool so head + middle can be folded together, UNLESS you expect to hit the context limit soon).",
-            "   - **Selective batching when `\"compact\"` IS needed**: Compact ONLY when open deliverables still require multi-step exploration that approaches or exceeds remaining headroom. Once you pay the prefix-cache invalidation cost to compact, fold low-signal settled steps decisively in ONE batch (`DEAD-END` steps, pure query/overview steps, and older `cold` steps already captured in `[Bn]` / `src:Sx` dossiers) to free a ~4–7 step runway (~25%–35% free window) rather than 1–2 step dribbles — while **preserving un-cached `DATA-DENSE(raw>>graph)` deep-reading / calculation steps and active `HOT` or `CONFLICT` steps verbatim in place** unless low-loss steps alone cannot restore working headroom.",
-            "   - **Step priority** (NEVER select the latest 3 active steps `RECENT-TAIL` or recent active conflicts `CONFLICT(keep raw)`): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` query/overview steps and settled `src:Sx`-backed steps whose claims are consolidated in `[Sx]` dossiers, and only last (3) older `OLD-CONFLICT` or un-cached `DATA-DENSE(raw>>graph)` steps if low-loss steps alone leave insufficient runway.",
+            "   - **Selective batching when `\"compact\"` IS needed**: Compact ONLY when free window capacity is genuinely becoming tight relative to multi-step open exploration still ahead (do NOT over-compact early while large free token capacity remains). Once compaction is needed, fold older low-loss settled steps in ONE clean batch (`DEAD-END` steps, older `cold` query/overview steps, and older settled fetch-preview steps already backed by `/sources/Sx.txt`) to restore a moderate working runway (~10K–16K free tokens) rather than 1–2 step dribbles — while **preserving `DATA-DENSE(raw>>graph)` computation / deep-inspection steps and active `HOT` or `CONFLICT` steps verbatim in place** so final synthesis retains rich verbatim primary context.",
+            "   - **Step priority** (NEVER select the latest 3 active steps `RECENT-TAIL` or recent active conflicts `CONFLICT(keep raw)`): fold (1) `DEAD-END` zero-fact steps first, (2) older `cold` query/overview steps and older settled `src:Sx` fetch-preview steps, and only last (3) older `OLD-CONFLICT` or `DATA-DENSE(raw>>graph)` steps if low-loss steps alone cannot fit upcoming work.",
         ])
     return "\n".join(lines)
 
