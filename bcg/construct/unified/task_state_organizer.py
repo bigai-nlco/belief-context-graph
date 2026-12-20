@@ -1114,16 +1114,16 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "Return ONLY one valid raw JSON object with these exact keys (all natural-language strings MUST use the SAME language as `ROOT`; never invent `[Bn]` or `[Rn]` IDs outside the provided lists):",
         "1. `\"deliverables\"`: array of 3 to 7 checkable knowledge, data, or analytical deliverables required by `ROOT` (keep decomposition stable when `PREVIOUS ORGANIZED STATE` is given; never list formatting or section-layout instructions as deliverables).",
         "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
-        "   - `\"evidence_ids\"`: 3 to 8 strongest supporting `[Bn]` IDs.",
-        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — preserving concrete technical parameters/exemplars/classifications while stating complete `mechanism -> functional purpose / downstream consequence` causal links and direct `A vs B` comparative contrasts (never bare `R...` IDs).",
+        "   - `\"evidence_ids\"`: 3 to 10 strongest supporting `[Bn]` IDs.",
+        "   - `\"synthesis\"` (`<= 450` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — preserving concrete technical parameters/exemplars/classifications while stating complete `mechanism -> functional purpose / downstream consequence` causal links and direct `A vs B` comparative contrasts (never bare `R...` IDs).",
         "   - `\"status\"`: `\"strong\"`, `\"partial\"`, `\"contested\"` (active external conflict or `TAINTED_BY` premise; retire conflicts caused solely by an early unbacked `assistant` guess `indep_src=0` or an unobtainable `>= 2-3x` blocked source), `\"missing\"` (untried), or `\"blocked\"`.",
-        "   - `\"missing_detail\"` (`<= 120` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
+        "   - `\"missing_detail\"` (`<= 180` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
         "2. `\"verify_finding_ids\"`: array of 0 to 3 high-impact fragile `[Bn]` IDs strictly limited to `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or unbacked `assistant` numerical guesses (`indep_src=0`). Never flag untainted `high`-confidence or valid external `medium`-confidence facts.",
         "3. `\"backbone_finding_ids\"`: array of 0 to 8 highest-value `[Bn]` IDs (authoritative facts and cross-step conclusions, especially from earlier steps) forming the analytical backbone.",
-        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread/lightly-inspected primary `Sx`, fetching a promising primary URL already surfaced in earlier search findings, verifying an open qualifier/mechanism, or pivoting to an alternative source). Prefer reading cached `Sx` documents or fetching already-surfaced primary URLs in batches over issuing redundant broad queries or single-slice scrolling. Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
-        "5. `\"synthesis_angle\"` (`<= 220` chars): overarching cross-deliverable analytical spine naming the core causal chain, structural trend, or comparative framework once verified findings exist (populate even while `\"next_explore\"` is active).",
+        "4. `\"next_explore\"` (`<= 260` chars): 1–2 highest-information-gain next actions (inspecting an unread/lightly-inspected primary `Sx`, fetching a promising primary URL already surfaced in earlier search findings, verifying an open qualifier/mechanism, or pivoting to an alternative source). Prefer reading cached `Sx` documents or fetching already-surfaced primary URLs in batches over issuing redundant broad queries or single-slice scrolling. Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
+        "5. `\"synthesis_angle\"` (`<= 320` chars): overarching cross-deliverable analytical spine naming the core causal chain, structural trend, or comparative framework once verified findings exist (populate even while `\"next_explore\"` is active).",
         "6. `\"resolved_conflict_ids\"`: array of integer `[Rn]` IDs from `UNRESOLVED CONFLICTS` settled by newer authoritative evidence, where one side was an unbacked `assistant` guess (`indep_src=0`), or tied to a permanently blocked/403 source (`[]` if none).",
-        "7. `\"output_contract\"` (`<= 280` chars): concise verbatim reminder of any explicit section headings/count, required entity/role labels (e.g. `(A)`/`(B)`), numerical precision/unit rules, or exact table column headers specified in `ROOT` (keep stable from `PREVIOUS ORGANIZED STATE`; `\"\"` if `ROOT` leaves layout open).",
+        "7. `\"output_contract\"` (`<= 360` chars): concise verbatim reminder of any explicit section headings/count, required entity/role labels (e.g. `(A)`/`(B)`), numerical precision/unit rules, or exact table column headers specified in `ROOT` (keep stable from `PREVIOUS ORGANIZED STATE`; `\"\"` if `ROOT` leaves layout open).",
     ])
     if memory_control:
         lines.extend([
@@ -1298,7 +1298,20 @@ def _sanitize_note(
         return match.group(0) if bid in allowed_all_ids else ""
 
     text = " ".join(_BREF_RE.sub(_check_ref, text).split()).strip(" ,;:-")
-    return text[:max_chars]
+    if len(text) <= max_chars:
+        return text
+    clipped = text[:max_chars]
+    # Remove any dangling incomplete [B... citation token at the boundary.
+    open_b = clipped.rfind("[")
+    close_b = clipped.rfind("]")
+    if open_b > close_b:
+        clipped = clipped[:open_b].rstrip()
+    # Prefer cutting at a clean whitespace or CJK sentence/clause boundary inside the tail 20%.
+    min_cut = int(max_chars * 0.80)
+    last_space = max(clipped.rfind(" "), clipped.rfind("；"), clipped.rfind("，"), clipped.rfind("。"), clipped.rfind(";"))
+    if last_space >= min_cut:
+        clipped = clipped[:last_space].rstrip(" ,;:-，；")
+    return clipped
 
 
 def parse_and_validate_organized_state(
@@ -1343,7 +1356,7 @@ def parse_and_validate_organized_state(
         for entry in raw_deliverables[:8]:
             if not isinstance(entry, dict):
                 continue
-            item = _sanitize_note(entry.get("item"), allowed_all, 140, conflict_pair_by_id)
+            item = _sanitize_note(entry.get("item"), allowed_all, 220, conflict_pair_by_id)
             if not item:
                 continue
             raw_eids = entry.get("evidence_ids")
@@ -1351,8 +1364,8 @@ def parse_and_validate_organized_state(
                 i for i in (raw_eids if isinstance(raw_eids, list) else [])
                 if type(i) is int and i in allowed_evidence
             })
-            if len(eids) > 8:
-                eids = eids[-8:]
+            if len(eids) > 12:
+                eids = eids[-12:]
             status = str(entry.get("status") or "missing").strip().lower()
             if status == "covered":
                 status = "strong"
@@ -1369,11 +1382,11 @@ def parse_and_validate_organized_state(
                 status = "missing"
             synthesis = (
                 "" if status == "missing"
-                else _sanitize_note(entry.get("synthesis"), allowed_all, 260, conflict_pair_by_id)
+                else _sanitize_note(entry.get("synthesis"), allowed_all, 640, conflict_pair_by_id)
             )
             missing_detail = (
                 "" if status == "strong"
-                else _sanitize_note(entry.get("missing_detail"), allowed_all, 120, conflict_pair_by_id)
+                else _sanitize_note(entry.get("missing_detail"), allowed_all, 260, conflict_pair_by_id)
             )
             clean_deliverables.append({
                 "item": item,
@@ -1392,14 +1405,14 @@ def parse_and_validate_organized_state(
         or parsed.get("readiness_reason")
         or parsed.get("strategy_note"),
         allowed_all,
-        200,
+        360,
         conflict_pair_by_id,
     )
-    synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220, conflict_pair_by_id)
+    synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 460, conflict_pair_by_id)
     raw_contract = parsed.get("output_contract")
     if not (isinstance(raw_contract, str) and raw_contract.strip()) and isinstance(previous_organized, dict):
         raw_contract = previous_organized.get("output_contract")
-    output_contract = _sanitize_note(raw_contract, allowed_all, 280, conflict_pair_by_id)
+    output_contract = _sanitize_note(raw_contract, allowed_all, 520, conflict_pair_by_id)
 
     raw_verify = parsed.get("verify_finding_ids")
     verify_finding_ids: list[int] = []
@@ -1695,7 +1708,7 @@ def organize_task_state(
         context_state=context_state,
     )
     effort = organizer_cfg.get("reasoning_effort") or default_reasoning_effort
-    json_limit = int(organizer_cfg.get("max_output_tokens", 3584))
+    json_limit = int(organizer_cfg.get("max_output_tokens", 4096))
     token_cap = _extraction_token_limit(model, effort, max_tokens, json_limit)
     raw = _call_organizer_model(
         client,

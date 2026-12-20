@@ -839,18 +839,21 @@ def _build_compaction_context_guide(
                 if settings.expose_recover_tool
                 else ""
             )
-            + "\nBatch independent lookups and source inspections efficiently per step rather than single-slice scrolling, "
-            "and transition cleanly to synthesis once core deliverables and readable primary sources are verified or remaining "
-            "queries hit diminishing returns. When producing your final response, write thorough, unabbreviated synthesis across "
-            "all requested sections without self-compressing to fit a single turn: preserve concrete technical and empirical "
-            "specificity from <belief_graph> and raw sources (retaining exact parameter bounds, complete multi-item enumerations, "
-            "canonical domain terminology, specific named works/protocols/exemplars alongside general principles, and faithful "
-            "source-reported or user-requested numerical precision rather than generic paraphrases), explain complete causal chains (how a mechanism operates AND "
-            "what functional purpose, rationale, or downstream consequence it produces), make direct side-by-side comparisons "
-            "across frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and operating conditions), "
-            "follow any user-specified section headings, role/entity labels, and table column headers verbatim, and if your "
-            "response continues across an output-length boundary, resume at the exact cut point without repeating partially "
-            "emitted headings or table rows.\n</context_blocks_guide>"
+            + "\nPrioritize epistemic completeness over finishing in fewer steps (there is no penalty for extra research steps "
+            "within budget: keep investigating until every requested sub-dimension, named entity/case, quantitative series, "
+            "and readable primary source is verified, batching independent lookups and source inspections per step rather than "
+            "single-slice scrolling; once a cached source is already thoroughly searched or a target is confirmed unavailable "
+            "after repeated failures, pivot or synthesize rather than re-reading the same source endlessly). When producing your "
+            "final response, write thorough, unabbreviated synthesis across all requested sections without self-compressing to "
+            "fit a single turn: preserve concrete technical and empirical specificity from <belief_graph> and raw sources "
+            "(retaining exact parameter bounds, complete multi-item enumerations, canonical domain terminology, specific named "
+            "works/protocols/exemplars alongside general principles, and faithful source-reported or user-requested numerical "
+            "precision rather than generic paraphrases), explain complete causal chains (how a mechanism operates AND what "
+            "functional purpose, rationale, or downstream consequence it produces), make direct side-by-side comparisons across "
+            "frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and operating conditions), follow any "
+            "user-specified section headings, role/entity labels, and table column headers verbatim, and if your response "
+            "continues across an output-length boundary, resume at the exact cut point without repeating partially emitted "
+            "headings or table rows.\n</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
         guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(
