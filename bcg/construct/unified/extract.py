@@ -114,10 +114,10 @@ def _call_graph_model(
     )
     if "qwen" in model.casefold() and isinstance(configured_temperature, (int, float)):
         temperature = float(configured_temperature)
-    norm_temp = llm._normalize_temperature_for_model(model, temperature)
-    if model.lower().startswith("gpt-6") and norm_temp is not None:
-        norm_temp = 1
     eff_effort = llm.resolve_reasoning_effort(model, reasoning_effort)
+    norm_temp = llm._normalize_temperature_for_model(model, temperature)
+    if model.lower().startswith("gpt-6") and eff_effort != "none" and norm_temp is not None:
+        norm_temp = 1
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -971,17 +971,17 @@ def build_body_tool_extraction_prompt_pair(
         "  and list only specific salient entities explicitly present in that fact."
     )
     stance_field = "" if decisions else '"stance":"confirmed",'
-    system_prompt = f"""You distill tool outputs (fetched documents, source excerpts, computation outputs) into self-contained facts relevant to the user's research task.
+    system_prompt = f"""You distill tool outputs (fetched documents, source excerpts, computation outputs) into thorough, self-contained facts aligned with the Research Task provided at the start of the user message.
 
 Extract at most {fact_limit} self-contained facts for EACH item provided by the user.
 
 Rules:
 - Treat every item independently. Never combine, compare, or transfer information between different item_index values.
-- Scale fact count naturally to actual information density (0 to {fact_limit}): if an item has nothing relevant, return `[]`; if it is an ordinary narrative text with only 1-3 key takeaways, emit just 1-3 concise facts and NEVER split synonymous sentences or pad with background filler to reach {fact_limit}.
-- Structured table & series aggregation: when an item contains a multi-row statistical table, multi-period time series, or multi-entity/category comparison table relevant to the task, pack each coherent table column/series or comparison dimension into 1-3 compact structured key-value/series facts (format: "<subject / metric> (<scope / period>): <key_1>=<value_1>; <key_2>=<value_2>; ...") so ALL exact numbers and row entries survive intact instead of dropping rows.
+- Scale fact count naturally to actual information density (0 to {fact_limit}): if an item has nothing relevant, return `[]`; if it is an ordinary narrative text with only 1-3 key takeaways, emit 1-3 concise facts without padding; when an item contains rich task-relevant quantitative findings, distinct mechanisms, or multi-part definitions, extract all distinct substantive facts up to {fact_limit} rather than dropping figures.
+- Structured table & series aggregation: when an item contains a multi-row statistical table, multi-period time series, or multi-entity/category comparison table relevant to the Research Task, pack each coherent table column/series or comparison dimension into 1-3 compact structured key-value/series facts (e.g., "Indicator A (2018-2020): 2018=12.4%; 2019=13.1%; 2020=14.8%") so ALL exact numbers and row entries survive intact instead of dropping rows.
 - Use only that item's text. Copy exact numbers with their units and qualifiers: means, percentages, ratios, counts, sample sizes, effect sizes, confidence intervals, p-values, years, dates, monetary amounts, names, and versions. Never round, convert, or paraphrase a number.
 - Every fact must name its specific subject (study, authors, organization, jurisdiction, dataset, metric, or document) so it stands alone without the source text.
-- Prefer facts that answer the task or remove the need to re-read this text: findings, quantitative results, methodology and scope, definitions, and stated conclusions.
+- Prefer facts that directly answer the Research Task or remove the need to re-read this text: findings, quantitative results, methodology and scope, definitions, and stated conclusions.
 - Substantive claims only — NEVER emit table-of-contents or topic-existence meta-descriptions (e.g., "The document discusses Topic X", "The paper analyzes Mechanism Y", or "Section N outlines principles for Z"). Whenever the text provides concrete definitions, qualifying conditions, formulas, causal mechanisms, arguments/refutations, or named enumerations, extract the substantive content itself; if an excerpt is purely a bare heading or table of contents with no substantive statements yet, omit empty topic blurbs rather than creating hollow meta-fact nodes.
 - Complete enumerations & defining conditions: when the text presents a numbered/named taxonomy, list of principles/criteria/arguments, or formal definitions, preserve all named items and their exact qualifying conditions or mechanisms compactly (grouping related items into 1-3 dense structured facts if needed) rather than dropping tail items or stripping defining qualifiers.
 - Skip navigation, boilerplate, reference lists, and task-irrelevant text. If an item has nothing relevant, return an empty beliefs list for it.

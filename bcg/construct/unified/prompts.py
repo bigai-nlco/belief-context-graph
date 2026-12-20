@@ -513,8 +513,8 @@ _CHILD_TASK_FIELDS = """      "task_role": "<task | plan | evidence | progress |
 """
 _ORGANIZER_ASSISTANT_TASK_FIELDS = (
     '      "task_role": "<required: task | plan | evidence | progress | conclusion | other>",\n'
+    '      "gap_quote": "<if missing substantive evidence for a named subject/aspect: verbatim span naming both subject and missing evidence; otherwise omit>",\n'
     '      "task_status": "<progress only: open | in_progress | blocked | reported_complete | cancelled>",\n'
-    '      "gap_quote": "<optional: verbatim span naming specific subject and missing substantive evidence>",\n'
 )
 
 

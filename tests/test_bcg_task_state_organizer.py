@@ -1983,11 +1983,13 @@ def test_extraction_and_relation_system_user_split_patch_free_and_organizer_stre
     from workflows.stateful_react_agent.bcg.messages import xml_json
 
     captured_calls: list[list[dict[str, str]]] = []
+    captured_kwargs: list[dict] = []
 
     class _MockCompletions:
         def create(self, **kwargs):
             msgs = kwargs["messages"]
             captured_calls.append(msgs)
+            captured_kwargs.append(kwargs)
             sys_txt = msgs[0]["content"]
             usr_txt = msgs[1]["content"]
             if "current USER turn" in sys_txt:
@@ -2176,6 +2178,11 @@ def test_extraction_and_relation_system_user_split_patch_free_and_organizer_stre
         for banned in banned_patches_and_tools:
             assert banned not in sys_content, f"Found banned patch/tool {banned!r} in call #{idx} system prompt"
 
-    # Prompt audit log records separated system_prompt and user prompt!
+    # Prompt audit log records separated system_prompt and user prompt, and effort=none keeps greedy temperature=0.0!
+    assert all(kw.get("temperature") == 0.0 and kw.get("reasoning_effort") == "none" for kw in captured_kwargs)
+    extract.extract_modular_relations(
+        mock_client, "gpt-6-luna", role="tool", candidate_nodes_str='[{"id":1,"content":"a"}]', current_nodes_str='[{"id":2,"content":"b"}]', new_node_ids={2}, reasoning_effort="low"
+    )
+    assert captured_kwargs[-1].get("temperature") == 1 and captured_kwargs[-1].get("reasoning_effort") == "low"
     prompt_logs = [json.loads(line) for line in (tmp_path / "logs" / "prompts.jsonl").read_text().splitlines() if line.strip()]
     assert prompt_logs and all("system_prompt" in rec and rec["system_prompt_len"] > 0 for rec in prompt_logs)

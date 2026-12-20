@@ -53,17 +53,17 @@ _ASSISTANT_WORKFLOW = (
 
 _ORGANIZER_ASSISTANT_WORKFLOW = (
     "## Task-state annotations\n"
-    "Extract substantive beliefs from THIS turn first, keeping independently checkable findings, figures, derived conclusions, and unresolved questions separate. Label EVERY belief with task_role:\n"
-    "- task = a substantive domain question, verification target, contradiction to resolve, or checkable deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even when phrased as \"need to check/verify/clarify X\").\n"
+    "First extract the substantive beliefs of THIS turn. Keep independently checkable findings, figures, derived conclusions, and unresolved questions separate; a progress summary never replaces these facts. Then label EVERY belief with task_role:\n"
+    "- task = a substantive domain question, verification target, contradiction to resolve, or checkable deliverable the assistant decides to establish (WHAT must be known, verified, or computed — even if phrased as \"I need to check/verify/clarify X\").\n"
     "- plan = an immediate operational tactic (HOW to query, retrieve, inspect, or compute in the next action, rather than WHAT domain claim must be established).\n"
     "- evidence = reported observation or attributed fact.\n"
-    "- progress = explicit update on work status.\n"
+    "- progress = explicit update on work status (include task_status: open | in_progress | blocked | reported_complete | cancelled).\n"
     "- conclusion = inference, synthesis, or claim derived from evidence.\n"
-    "- other = prompt restatements, general constraints, or generic procedural filler (omit pure \"keep searching\" intentions).\n"
+    "- other = prompt restatements, general constraints, or generic procedural filler (omit generic \"keep searching\" intentions).\n"
     "Final answers belong in decisions (which receive task_role=decision automatically); never label a belief as decision.\n\n"
-    "Optional per-belief fields (include ONLY when directly supported; omit otherwise):\n"
-    "- task_status: for task_role=\"progress\" only — open | in_progress | blocked | reported_complete | cancelled.\n"
-    "- gap_quote: verbatim span copied from a cited current sentence ONLY when the assistant explicitly notes missing substantive evidence for a specific named subject or analytical dimension (never for routine fetch/error retries without a missing subject)."
+    "CRITICAL BOUNDARY (task vs plan, and explicit evidence gaps):\n"
+    "- Do NOT put substantive research questions into plan just because they start with \"I need to / will / should check...\"; if it states WHAT domain fact, distinction, calculation, or contradiction must be established -> task.\n"
+    "- Whenever the assistant explicitly notes missing substantive evidence for a named subject, entity, or analytical dimension, you MUST preserve that belief and attach a verbatim gap_quote copied from a cited current sentence that includes BOTH the named subject and what is missing (do not leave missing-evidence statements without gap_quote, do not bury per-subject gaps inside generic progress, and do not mark routine fetch/error retries without a missing subject as gap_quote)."
 )
 
 _USER_DELIVERABLES = (
