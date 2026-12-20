@@ -856,7 +856,7 @@ def should_organize_task_state(
     return False, "no_bcg_event"
 
 
-def _bounded_root(text: str, limit: int = 3600) -> str:
+def _bounded_root(text: str, limit: int = 6400) -> str:
     cleaned = (text or "").strip()
     if len(cleaned) <= limit:
         return cleaned
@@ -914,6 +914,9 @@ def _extract_previous_state_summary(
     prev_synth = str(previous_organized.get("synthesis_angle") or "").strip()
     if prev_synth:
         prev_state["synthesis_angle"] = prev_synth
+    prev_contract = str(previous_organized.get("output_contract") or "").strip()
+    if prev_contract:
+        prev_state["output_contract"] = prev_contract
     for key in ("verify_finding_ids", "backbone_finding_ids", "resolved_conflict_ids"):
         vals = [i for i in (previous_organized.get(key) or ()) if type(i) is int]
         if vals:
@@ -1096,10 +1099,10 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "",
         "## CORE EPISTEMIC & OPERATIONAL PRINCIPLES",
         "- **Rigorous Closure (`\"strong\"` vs `\"partial\"`)**: Mark a deliverable `\"strong\"` ONLY when:",
-        "  (a) every requested sub-dimension, entity/cohort, temporal bound, and strict eligibility qualifier in `ROOT` for that deliverable is explicitly verified (never inferred from surface snippets alone);",
+        "  (a) all core requested sub-dimensions, named entities/frameworks/cohorts, and temporal bounds in `ROOT` for that deliverable are covered by external evidence (applying verified theoretical, institutional, or system mechanisms to explain a requested case is valid analytical synthesis — never demand unobtainable internal or historical UI samples when authoritative mechanisms establish the answer);",
         "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict (for macro/industry/multi-year statistics or cross-entity comparisons, do not settle on a single secondary aggregator or search snippet alone without fetching/checking an accessible primary official agency, standard, filing, or original study — EXCEPT for a specific single study/statute/consensus definition, an entity's own official documentation or `>= 2` consistent independent sources, or when the official host already failed/403 `>= 2` times);",
         "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`); and",
-        "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
+        "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, functional rationales, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
         "  Otherwise keep `\"partial\"` and name the highest-value open check.",
         "- **Stop-Loss & Pivot Discipline**:",
         "  - Once a cached source `Sx` is marked `thoroughly searched` (`>= 4` inspection calls), treat missing details as absent from `Sx` and never ask to query `Sx` again.",
@@ -1112,18 +1115,19 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "1. `\"deliverables\"`: array of 3 to 7 checkable knowledge, data, or analytical deliverables required by `ROOT` (keep decomposition stable when `PREVIOUS ORGANIZED STATE` is given; never list formatting or section-layout instructions as deliverables).",
         "   Each element: `{\"item\": \"...\", \"status\": \"strong\"|\"partial\"|\"contested\"|\"missing\"|\"blocked\", \"evidence_ids\": [int, ...], \"synthesis\": \"...\", \"missing_detail\": \"...\"}`.",
         "   - `\"evidence_ids\"`: 3 to 8 strongest supporting `[Bn]` IDs.",
-        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — stating complete `mechanism -> functional purpose / downstream consequence` causal links and direct `A vs B` comparative contrasts (objective, mechanism, scope/trade-off) rather than mere topic lists (never bare `R...` IDs).",
+        "   - `\"synthesis\"` (`<= 240` chars; `\"\"` only when `\"missing\"` or `\"blocked\"` without evidence): cross-step analytical takeaway explicitly citing `[Bn]` IDs — preserving concrete technical parameters/exemplars/classifications while stating complete `mechanism -> functional purpose / downstream consequence` causal links and direct `A vs B` comparative contrasts (never bare `R...` IDs).",
         "   - `\"status\"`: `\"strong\"`, `\"partial\"`, `\"contested\"` (active external conflict or `TAINTED_BY` premise; retire conflicts caused solely by an early unbacked `assistant` guess `indep_src=0` or an unobtainable `>= 2-3x` blocked source), `\"missing\"` (untried), or `\"blocked\"`.",
         "   - `\"missing_detail\"` (`<= 120` chars; `\"\"` when `\"strong\"`): ONE concrete unverified qualifier, unread `Sx`, missing mechanism, or conflicting `[Bn]` pair to resolve next.",
         "2. `\"verify_finding_ids\"`: array of 0 to 3 high-impact fragile `[Bn]` IDs strictly limited to `low` confidence (`< 0.50`), `TAINTED_BY:[Rn]`, or unbacked `assistant` numerical guesses (`indep_src=0`). Never flag untainted `high`-confidence or valid external `medium`-confidence facts.",
         "3. `\"backbone_finding_ids\"`: array of 0 to 8 highest-value `[Bn]` IDs (authoritative facts and cross-step conclusions, especially from earlier steps) forming the analytical backbone.",
-        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread/lightly-inspected primary `Sx`, fetching a promising primary URL already surfaced in earlier search findings, verifying an open qualifier/mechanism, or pivoting to an alternative source). Prefer reading cached `Sx` documents or fetching already-surfaced primary URLs over issuing redundant broad queries. Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
+        "4. `\"next_explore\"` (`<= 200` chars): 1–2 highest-information-gain next actions (inspecting an unread/lightly-inspected primary `Sx`, fetching a promising primary URL already surfaced in earlier search findings, verifying an open qualifier/mechanism, or pivoting to an alternative source). Prefer reading cached `Sx` documents or fetching already-surfaced primary URLs in batches over issuing redundant broad queries or single-slice scrolling. Return `\"\"` ONLY when all deliverables are genuinely `\"strong\"` (or legitimately `\"blocked\"`). Never command premature stopping.",
         "5. `\"synthesis_angle\"` (`<= 220` chars): overarching cross-deliverable analytical spine naming the core causal chain, structural trend, or comparative framework once verified findings exist (populate even while `\"next_explore\"` is active).",
         "6. `\"resolved_conflict_ids\"`: array of integer `[Rn]` IDs from `UNRESOLVED CONFLICTS` settled by newer authoritative evidence, where one side was an unbacked `assistant` guess (`indep_src=0`), or tied to a permanently blocked/403 source (`[]` if none).",
+        "7. `\"output_contract\"` (`<= 280` chars): concise verbatim reminder of any explicit section headings/count, required entity/role labels (e.g. `(A)`/`(B)`), numerical precision/unit rules, or exact table column headers specified in `ROOT` (keep stable from `PREVIOUS ORGANIZED STATE`; `\"\"` if `ROOT` leaves layout open).",
     ])
     if memory_control:
         lines.extend([
-            "7. `\"memory_action\"`: `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}` (`reason <= 140` chars).",
+            "8. `\"memory_action\"`: `{\"decision\": \"hold\"|\"compact\", \"compact_step_ids\": [int, ...], \"reason\": \"...\"}` (`reason <= 140` chars).",
             "   `<task_state>` already refreshes at the tail without breaking prefix cache, whereas folding a step permanently discards verbatim primary text/tables AND step-level reasoning blocks while forcing every raw token *after* the earliest folded step (`downstream_raw`) to be re-read:",
             "   - **Strongly default to `\"hold\"` (`compact_step_ids: []`)**:",
             "     - whenever remaining window headroom still covers at least the next ~2–3 expected exploration steps (settling a sub-phase is NOT a reason to fold early while headroom remains comfortable — keeping verbatim primary passages and step reasoning intact maximizes downstream analytical precision);",
@@ -1392,6 +1396,10 @@ def parse_and_validate_organized_state(
         conflict_pair_by_id,
     )
     synthesis_angle = _sanitize_note(parsed.get("synthesis_angle"), allowed_all, 220, conflict_pair_by_id)
+    raw_contract = parsed.get("output_contract")
+    if not (isinstance(raw_contract, str) and raw_contract.strip()) and isinstance(previous_organized, dict):
+        raw_contract = previous_organized.get("output_contract")
+    output_contract = _sanitize_note(raw_contract, allowed_all, 280, conflict_pair_by_id)
 
     raw_verify = parsed.get("verify_finding_ids")
     verify_finding_ids: list[int] = []
@@ -1466,6 +1474,7 @@ def parse_and_validate_organized_state(
         "next_explore": next_explore,
         "focus": next_explore,
         **({"synthesis_angle": synthesis_angle} if synthesis_angle else {}),
+        **({"output_contract": output_contract} if output_contract else {}),
         "resolved_conflict_ids": sorted(resolved_conflicts),
         "inspected_source_ids": inspected_source_ids,
     }

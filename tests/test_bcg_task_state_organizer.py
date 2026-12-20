@@ -2186,3 +2186,79 @@ def test_extraction_and_relation_system_user_split_patch_free_and_organizer_stre
     assert captured_kwargs[-1].get("temperature") == 1 and captured_kwargs[-1].get("reasoning_effort") == "low"
     prompt_logs = [json.loads(line) for line in (tmp_path / "logs" / "prompts.jsonl").read_text().splitlines() if line.strip()]
     assert prompt_logs and all("system_prompt" in rec and rec["system_prompt_len"] > 0 for rec in prompt_logs)
+
+
+def test_organizer_output_contract_preservation_and_rendering() -> None:
+    from bcg.construct.unified.task_state import render_task_state
+    from bcg.construct.unified.task_state_organizer import (
+        _bounded_root,
+        collect_organizer_candidates,
+        parse_and_validate_organized_state,
+    )
+
+    long_prompt = ("A" * 2000) + "\n## Required Headings: 1. Overview 2. Comparison Table [Name | Goal | Mechanism]\n" + ("B" * 2000)
+    assert "Required Headings: 1. Overview 2. Comparison Table" in _bounded_root(long_prompt)
+
+    snap = _sample_snapshot()
+    pool = collect_organizer_candidates(snap)
+    first = parse_and_validate_organized_state(
+        json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "item": "Compare core frameworks",
+                        "status": "partial",
+                        "evidence_ids": [3, 4],
+                        "synthesis": "Framework A emphasizes [B3] while Framework B targets [B4].",
+                        "missing_detail": "Check primary evaluation metrics.",
+                    }
+                ],
+                "verify_finding_ids": [],
+                "backbone_finding_ids": [3, 4],
+                "next_explore": "Inspect primary evaluation study.",
+                "synthesis_angle": "Contrast mechanism -> functional purpose across frameworks.",
+                "output_contract": "4 sections ('Historical Background', 'Core Mechanisms', 'Case Studies', 'Comparative Analysis'); table columns: [Scheme | Objective | Mechanism | Trade-offs].",
+                "resolved_conflict_ids": [],
+            }
+        ),
+        pool,
+        assistant_turns=4,
+        trigger_reason="initial_event",
+    )
+    assert first is not None
+    assert "Historical Background" in first["output_contract"]
+
+    # Subsequent update omitting output_contract preserves prior output_contract automatically.
+    second = parse_and_validate_organized_state(
+        json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "item": "Compare core frameworks",
+                        "status": "strong",
+                        "evidence_ids": [3, 4],
+                        "synthesis": "Framework A emphasizes [B3] while Framework B targets [B4].",
+                        "missing_detail": "",
+                    }
+                ],
+                "verify_finding_ids": [],
+                "backbone_finding_ids": [3, 4],
+                "next_explore": "",
+                "synthesis_angle": "Contrast mechanism -> functional purpose across frameworks.",
+                "resolved_conflict_ids": [],
+            }
+        ),
+        pool,
+        assistant_turns=8,
+        trigger_reason="heartbeat_event",
+        previous_organized=first,
+    )
+    assert second is not None
+    assert second.get("output_contract") == first["output_contract"]
+
+    snap_with_org = dict(snap)
+    snap_with_org["task_state"] = {"version": 2, "organized": second}
+    rendered, _, _, _ = render_task_state(snap_with_org, budget=8000)
+    assert "Required output structure & schema (from user request):" in rendered
+    assert "Historical Background" in rendered
+

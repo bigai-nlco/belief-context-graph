@@ -759,8 +759,8 @@ def _build_compaction_context_guide(
             "  - low confidence: unverified assistant inference without external source yet or weak uncorroborated source; "
             "verify against primary sources before relying on it.\n"
             "  - contested: competing external claims, measurement definitions, or empirical conditionality across sources; "
-            "verify definitions and scope, then articulate both the core mechanism/principle and the moderating conditions, "
-            "trade-offs, or scope boundaries clearly rather than omitting or over-hedging established mechanisms.\n"
+            "verify definitions and scope, state established primary classifications or critiques directly without diluting "
+            "them via both-sides hedging, and explain empirical moderating conditions or scope boundaries where outcomes vary by context.\n"
             "Treat <task_state> as your thematic navigation map and analytical scaffold, never a substitute for full node "
             f"details: {lookup_desc}\n"
         )
@@ -839,14 +839,18 @@ def _build_compaction_context_guide(
                 if settings.expose_recover_tool
                 else ""
             )
-            + "\nPrioritize epistemic completeness over finishing in fewer steps (there is no penalty for extra research steps "
-            "within budget: keep investigating until every requested sub-dimension, named entity/case, quantitative series, "
-            "and readable primary source is verified). When producing your final response, write thorough, unabbreviated "
-            "synthesis across all sections: connect evidence across steps and raw sources to explain complete causal chains "
-            "(how a mechanism operates AND what functional purpose, rationale, or downstream consequence it produces), make "
-            "direct side-by-side comparisons across competing frameworks, rules, or cases (contrasting objectives, mechanisms, "
-            "trade-offs, and moderating/operating conditions rather than isolated parallel summaries), and verify full "
-            "row/column completeness and unrounded precision in any requested tables.\n</context_blocks_guide>"
+            + "\nBatch independent lookups and source inspections efficiently per step rather than single-slice scrolling, "
+            "and transition cleanly to synthesis once core deliverables and readable primary sources are verified or remaining "
+            "queries hit diminishing returns. When producing your final response, write thorough, unabbreviated synthesis across "
+            "all requested sections without self-compressing to fit a single turn: preserve concrete technical and empirical "
+            "specificity from <belief_graph> and raw sources (retaining exact parameter bounds, complete multi-item enumerations, "
+            "canonical domain terminology, specific named works/protocols/exemplars alongside general principles, and faithful "
+            "source-reported or user-requested numerical precision rather than generic paraphrases), explain complete causal chains (how a mechanism operates AND "
+            "what functional purpose, rationale, or downstream consequence it produces), make direct side-by-side comparisons "
+            "across frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and operating conditions), "
+            "follow any user-specified section headings, role/entity labels, and table column headers verbatim, and if your "
+            "response continues across an output-length boundary, resume at the exact cut point without repeating partially "
+            "emitted headings or table rows.\n</context_blocks_guide>"
         )
     if render_style in GUIDE_BY_STYLE:
         guide = GUIDE_BY_STYLE[render_style].replace(_HISTORY_SCOPE, intro, 1).replace(

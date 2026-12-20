@@ -1879,6 +1879,9 @@ def _render_organized_task_state(
     synthesis_angle = _replace_edge_refs(str(organized.get("synthesis_angle") or "").strip(), edges)
     if synthesis_angle:
         add(0, 0, 1001, [f"- Overall synthesis: {escape(synthesis_angle, quote=False)}"], set())
+    output_contract = _replace_edge_refs(str(organized.get("output_contract") or "").strip(), edges)
+    if output_contract:
+        add(0, 0, 1002, [f"- Required output structure & schema (from user request): {escape(output_contract, quote=False)}"], set())
 
     # 1. Open contradictions & claims to verify (plain language, zero cryptic [Rn] or decimal codes)
     def _conflict_side_summary(nid: int) -> str:
