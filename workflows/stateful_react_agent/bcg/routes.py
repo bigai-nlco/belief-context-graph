@@ -18,18 +18,28 @@ Five clean routes are supported alongside the existing ``legacy`` compaction vie
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import Counter, deque
 from collections.abc import Collection
-from html import escape
+from html import escape, unescape
 from typing import Any
+from urllib.parse import urlsplit
 
 from agent_core.tokens import estimate_message_tokens, estimate_text_tokens
 
 from bcg.construct.unified.task_state import (
     READABLE_VERSIONS,
+    _ATTEMPT_FAILURE_RE,
+    _PROCESS_META_RE,
+    _classify_failed_tool_outcome,
+    _clean_display_url,
+    _display,
+    _text_key,
+    _thematic_terms,
     build_task_state,
     is_eligible_finding_node,
+    is_meta_graph_chatter,
     render_task_state,
 )
 from frontier_agent.core.messages import Message
@@ -37,7 +47,19 @@ from frontier_agent.core.messages import Message
 from .client import GraphError
 from .messages import Projection, has_explicit_user_provenance, is_human_user_message
 from .recent import step_window_selection
-from .rendering import _nodes, _v1_action, _v1_blocked_result, render_v1_block
+from .rendering import (
+    _MECHANICAL_SAME_SOURCE_RE,
+    _RECOVERY_AUDIT_TOOLS,
+    _SC_URL_TAG_RE,
+    _VERBATIM_RULE_TOOLS,
+    _clean_rule_result_body,
+    _compact_v1_action_body,
+    _nodes,
+    _v1_action,
+    _v1_blocked_result,
+    classify_node,
+    render_v1_block,
+)
 
 COMPACTION_ROUTES = (
     "legacy",
@@ -634,12 +656,75 @@ def project_watermark(
 # Route T: BCG/TSG-Guided Autonomous Batched In-Place Targeted Compaction
 # =====================================================================
 
+def _numeric_runs(step_ids: Collection[int]) -> list[tuple[int, int]]:
+    ordered = sorted({s for s in step_ids if type(s) is int and s > 0})
+    if not ordered:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for s in ordered[1:]:
+        if s == prev + 1:
+            prev = s
+        else:
+            runs.append((start, prev))
+            start = prev = s
+    runs.append((start, prev))
+    return runs
+
+
+def _estimate_compacted_span_tokens(
+    comp_set: Collection[int],
+    frozen_blocks: dict[Any, dict[str, Any]],
+    *,
+    use_precise_estimator: bool = True,
+) -> int:
+    """Estimate archived token cost across contiguous merged span blocks (with per-step fallback)."""
+    total = 0
+    for a, b in _numeric_runs(comp_set):
+        span_blk = frozen_blocks.get(("span", a, b))
+        if isinstance(span_blk, dict):
+            content = str(span_blk.get("content") or "")
+            if content:
+                total += (
+                    estimate_text_tokens(content) + 12
+                    if use_precise_estimator
+                    else (len(content) // 4 + 12)
+                )
+            continue
+        run_toks = 0
+        has_any = False
+        for s in range(a, b + 1):
+            legacy_blk = frozen_blocks.get(s)
+            if isinstance(legacy_blk, dict):
+                c = str(legacy_blk.get("content") or "")
+                if c:
+                    has_any = True
+                    run_toks += (
+                        estimate_text_tokens(c) + 12
+                        if use_precise_estimator
+                        else (len(c) // 4 + 12)
+                    )
+                continue
+            est_entry = frozen_blocks.get(("step_est", s))
+            if isinstance(est_entry, dict):
+                has_any = True
+                run_toks += int(
+                    est_entry.get("tokens" if use_precise_estimator else "approx_tokens", 200)
+                )
+            else:
+                has_any = True
+                run_toks += 240 if use_precise_estimator else 220
+        if has_any:
+            total += run_toks + 12
+    return total
+
+
 def resolve_semantic_targeted_steps(
     messages: list[Message],
     snapshot: dict[str, Any],
     *,
     current_compacted: Collection[int],
-    frozen_blocks: dict[int, dict[str, Any]],
+    frozen_blocks: dict[Any, dict[str, Any]],
     input_limit: int,
     total_steps: int,
     overhead_tokens: int = 2400,
@@ -674,10 +759,9 @@ def resolve_semantic_targeted_steps(
     def _estimate(comp_set: set[int]) -> int:
         plan = partition_targeted(messages, comp_set)
         retained_toks = _tokens_of(plan.retained)
-        archived_toks = 0
-        for s in comp_set:
-            blk = frozen_blocks.get(s)
-            archived_toks += (estimate_text_tokens(blk["content"]) + 12) if blk else 260
+        archived_toks = _estimate_compacted_span_tokens(
+            comp_set, frozen_blocks, use_precise_estimator=True,
+        )
         extra = max(1600, int(overhead_tokens)) if (comp_set or has_state_overhead) else eff_overhead
         return retained_toks + archived_toks + extra
 
@@ -774,12 +858,1188 @@ def _node_step_owners_from_plan(
     return owners
 
 
+_SPAN_SC_STRIP_RE = re.compile(r"\[S\d{1,3}(?:\s+https?://[^\]]+)?\]")
+_SPAN_BREF_STRIP_RE = re.compile(r"\[B\d+\]")
+_SPAN_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z_])\d+(?:,\d{3})*(?:\.\d+)?%?")
+_BARE_SID_TAG_RE = re.compile(r"\[(S\d{1,3})\](?!\s*\()")
+_ZERO_RESULTS_RE = re.compile(r"no results found|returned (?:no|0) result", re.I)
+_NON_TOPIC_ENTITY_RE = re.compile(
+    r"^(?:web_search|web_fetch|read_source|find_in_source|run_python_code|bash|"
+    r"bcg_recover|recover_result|grep_search|glob_search|download_file|tool|python|"
+    r"[SBTR]\d{1,4})$",
+    re.I,
+)
+_QUOTED_BREF_META_RE = re.compile(r"[\"'“”‘’\[(\s]B\d{1,4}[\"'“”‘’\])\s]", re.I)
+
+
+def _span_numeric_tokens(raw_text: str) -> frozenset[str]:
+    """Extract normalized quantitative tokens (excluding source IDs and URLs) for number-safe dedup."""
+    cleaned = _SPAN_SC_STRIP_RE.sub(" ", raw_text or "")
+    cleaned = _SPAN_BREF_STRIP_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    return frozenset(m.group(0).replace(",", "") for m in _SPAN_NUM_TOKEN_RE.finditer(cleaned))
+
+
+def _is_semantic_graph_edge(edge: dict[str, Any], nodes: dict[int, dict[str, Any]]) -> bool:
+    """True for non-mechanical semantic edges (depends_on, supplements, contradicts)."""
+    if edge.get("type") not in {"depends_on", "supplements", "contradicts"}:
+        return False
+    a, b = edge.get("from_id"), edge.get("to_id")
+    if a == b or a not in nodes or b not in nodes:
+        return False
+    if _v1_action(nodes[a]) or _v1_action(nodes[b]):
+        return False
+    note = str(edge.get("note") or edge.get("reason") or "").strip()
+    return not bool(_MECHANICAL_SAME_SOURCE_RE.match(note))
+
+
+def _clip_edge_note(raw_note: Any, limit: int = 110) -> str:
+    txt = " ".join(str(raw_note or "").split()).strip()
+    if not txt:
+        return ""
+    if len(txt) <= limit:
+        return escape(txt, quote=False)
+    return escape(txt[: max(20, limit - 3)].rstrip() + "...", quote=False)
+
+
+def _split_contiguous_compacted_spans(
+    step_nums: list[int],
+    plan: Projection,
+    *,
+    omit_through: int = 0,
+) -> list[tuple[list[int], list[int], list[list[int]]]]:
+    """Group compacted steps (> omit_through) into maximal in-place contiguous spans.
+
+    Two compacted steps merge ONLY when their 1-based step numbers are consecutive
+    (``s_curr == s_prev + 1``) AND no retained raw message (e.g., an uncompacted step
+    or pinned multi-turn human follow-up) sits between their transcript positions.
+    """
+    retained_sorted = sorted(plan.retained_indices)
+    entries: list[tuple[int, int, list[int]]] = []
+    for idx, snum in enumerate(step_nums):
+        if snum <= omit_through:
+            continue
+        pos = plan.evicted_step_message_indices[idx]
+        turns = (
+            list(plan.evicted_step_turn_indices[idx])
+            if idx < len(plan.evicted_step_turn_indices)
+            else []
+        )
+        entries.append((snum, pos, turns))
+    if not entries:
+        return []
+
+    def _has_retained_between(pos_a: int, pos_b: int) -> bool:
+        lo, hi = (pos_a, pos_b) if pos_a <= pos_b else (pos_b, pos_a)
+        ins = bisect.bisect_right(retained_sorted, lo)
+        return ins < len(retained_sorted) and retained_sorted[ins] < hi
+
+    spans: list[tuple[list[int], list[int], list[list[int]]]] = []
+    cur_steps = [entries[0][0]]
+    cur_positions = [entries[0][1]]
+    cur_turns = [entries[0][2]]
+    for snum, pos, turns in entries[1:]:
+        if snum == cur_steps[-1] + 1 and not _has_retained_between(cur_positions[-1], pos):
+            cur_steps.append(snum)
+            cur_positions.append(pos)
+            cur_turns.append(turns)
+        else:
+            spans.append((cur_steps, cur_positions, cur_turns))
+            cur_steps = [snum]
+            cur_positions = [pos]
+            cur_turns = [turns]
+    spans.append((cur_steps, cur_positions, cur_turns))
+    return spans
+
+
+def _format_span_node_body(
+    node: dict[str, Any],
+    *,
+    seen_sids: set[str],
+    seen_urls: set[str],
+    strip_self_report: bool = False,
+) -> str:
+    """Format one finding/synthesis/calculation body with span-wide first-use [Sx url] dedup."""
+    raw_content = str(node.get("belief") or node.get("decision") or "").strip()
+    if node.get("role") == "tool":
+        raw_body = _clean_rule_result_body(node, raw_content)
+    elif strip_self_report:
+        raw_body = unescape(_display(node)).strip() or " ".join(raw_content.split()).strip()
+    else:
+        raw_body = " ".join(raw_content.split()).strip()
+
+    sc = node.get("source_cache") if isinstance(node.get("source_cache"), dict) else None
+    sc_sid = str(sc.get("source_id") or "").strip() if sc else ""
+    sc_url = _clean_display_url(str(sc.get("url") or "").strip()) if sc else ""
+
+    def _replace_sc_url(match: re.Match[str]) -> str:
+        sid_m = match.group(1).strip()
+        url_m = _clean_display_url(match.group(2).strip())
+        already = sid_m in seen_sids or (bool(url_m) and url_m in seen_urls)
+        seen_sids.add(sid_m)
+        if url_m:
+            seen_urls.add(url_m)
+        if already or not url_m:
+            return f"[{sid_m}]"
+        return f"[{sid_m} {url_m}]"
+
+    raw_body = _SC_URL_TAG_RE.sub(_replace_sc_url, raw_body)
+
+    # Upgrade a bare [Sx] on its first appearance in the span if source_cache carries its URL.
+    if sc_sid and sc_url and sc_sid not in seen_sids and sc_url not in seen_urls:
+        def _upgrade_bare_sid(match: re.Match[str]) -> str:
+            if match.group(1) == sc_sid and sc_sid not in seen_sids:
+                seen_sids.add(sc_sid)
+                seen_urls.add(sc_url)
+                return f"[{sc_sid} {sc_url}]"
+            return match.group(0)
+
+        upgraded = _BARE_SID_TAG_RE.sub(_upgrade_bare_sid, raw_body, count=1)
+        raw_body = upgraded
+
+    # Record any remaining bare [Sx] already present in text.
+    for m_bare in _BARE_SID_TAG_RE.finditer(raw_body):
+        seen_sids.add(m_bare.group(1))
+
+    escaped_body = escape(raw_body, quote=False)
+    if not sc_sid or f"[{sc_sid}" in escaped_body or f"({sc_sid}" in escaped_body:
+        return escaped_body
+
+    already_seen = sc_sid in seen_sids or (bool(sc_url) and sc_url in seen_urls)
+    seen_sids.add(sc_sid)
+    if sc_url:
+        seen_urls.add(sc_url)
+    tag = sc_sid if (already_seen or not sc_url) else f"{sc_sid} {sc_url}"
+    opening, sep, remainder = escaped_body.partition("\n")
+    return f"{opening} [{escape(tag, quote=False)}]" + (sep + remainder if sep else "")
+
+
+def _cluster_span_substantive_nodes(
+    substantive_ids: list[int],
+    nodes: dict[int, dict[str, Any]],
+    semantic_rels: list[dict[str, Any]],
+    snapshot: dict[str, Any],
+) -> list[tuple[str, list[int], set[int]]]:
+    """Deterministically partition ``substantive_ids`` into thematic belief subgraphs (0 LLM calls).
+
+    Returns ``[(theme_title, sorted_node_ids, explicit_seed_ids), ...]``. An empty
+    ``theme_title`` signals a single unclustered ``Findings`` section for small spans.
+    """
+    if not substantive_ids:
+        return []
+    sub_set = set(substantive_ids)
+
+    sem_adj: dict[int, set[int]] = {}
+    edge_types_between: dict[tuple[int, int], set[str]] = {}
+    for e in semantic_rels:
+        a, b = e["from_id"], e["to_id"]
+        sem_adj.setdefault(a, set()).add(b)
+        sem_adj.setdefault(b, set()).add(a)
+        edge_types_between.setdefault((a, b), set()).add(str(e["type"]))
+        edge_types_between.setdefault((b, a), set()).add(str(e["type"]))
+
+    state = snapshot.get("task_state") if isinstance(snapshot.get("task_state"), dict) else {}
+    organized = state.get("organized") if isinstance(state.get("organized"), dict) else {}
+    raw_delivs = [
+        d for d in (organized.get("deliverables") or ())
+        if isinstance(d, dict) and str(d.get("item") or "").strip()
+    ]
+
+    nterms_cache: dict[int, set[str]] = {}
+    nents_cache: dict[int, set[str]] = {}
+
+    def _nterms(nid: int) -> set[str]:
+        val = nterms_cache.get(nid)
+        if val is None:
+            val = _thematic_terms(_display(nodes[nid]))
+            nterms_cache[nid] = val
+        return val
+
+    def _nents(nid: int) -> set[str]:
+        val = nents_cache.get(nid)
+        if val is None:
+            val = {
+                _text_key(str(ent))
+                for ent in (nodes[nid].get("entities") or ())
+                if isinstance(ent, str) and len(ent.strip()) >= 2
+            }
+            nents_cache[nid] = val
+        return val
+
+    assigned_theme: dict[int, int] = {}
+    theme_titles: list[str] = []
+    theme_seeds: list[set[int]] = []
+    node_theme_score: dict[int, float] = {}
+
+    if raw_delivs:
+        profiles: list[dict[str, Any]] = []
+        term_df: Counter[str] = Counter()
+        ent_df: Counter[str] = Counter()
+        sid_df: Counter[str] = Counter()
+        for d in raw_delivs:
+            title = " ".join(str(d.get("item") or "").split()).strip()
+            cids = [eid for eid in (d.get("evidence_ids") or ()) if type(eid) is int and eid in nodes]
+            cset = set(cids)
+            header_txt = " ".join(str(d.get(k) or "") for k in ("item", "synthesis", "missing_detail"))
+            h_terms = _thematic_terms(header_txt)
+            s_terms = set().union(*(_nterms(cid) for cid in cids), set())
+            s_ents = set().union(*(_nents(cid) for cid in cids), set())
+            for tok in re.findall(r"[A-Za-z][A-Za-z0-9_§.-]{2,}", header_txt):
+                s_ents.add(_text_key(tok))
+            s_sids = {_node_source_id(nodes[cid]) for cid in cids} - {""}
+            hop1 = set().union(*(sem_adj.get(cid, set()) for cid in cids), set())
+            hop2 = set().union(*(sem_adj.get(mid, set()) for mid in hop1), set()) - hop1 - cset
+            for t in (h_terms | s_terms):
+                term_df[t] += 1
+            for ent in s_ents:
+                ent_df[ent] += 1
+            for sid in s_sids:
+                sid_df[sid] += 1
+            profiles.append({
+                "title": title,
+                "seed_set": cset,
+                "header_terms": h_terms,
+                "seed_terms": s_terms,
+                "seed_ents": s_ents,
+                "seed_sids": s_sids,
+                "hop1": hop1,
+                "hop2": hop2,
+            })
+            theme_titles.append(title)
+            theme_seeds.append(set(cset))
+
+        def _score_deliv(nid: int, p: dict[str, Any]) -> float:
+            if nid in p["seed_set"]:
+                return 25.0
+            score = 0.0
+            direct = len(sem_adj.get(nid, set()) & p["seed_set"])
+            if direct:
+                score += min(8.0, 4.0 * direct)
+            elif nid in p["hop1"]:
+                score += 3.8
+            elif nid in p["hop2"]:
+                score += 1.6
+            shared_ents = _nents(nid) & p["seed_ents"]
+            if shared_ents:
+                score += min(5.0, sum(2.4 / max(1, ent_df[e]) for e in shared_ents))
+            nt = _nterms(nid)
+            if nt:
+                hs = nt & p["header_terms"]
+                if hs and p["header_terms"]:
+                    hw = sum(1.0 / max(1, term_df[t]) for t in hs)
+                    score += min(4.5, 4.5 * (hw / max(3.0, min(12.0, float(len(p["header_terms"]))))))
+                ss = nt & p["seed_terms"]
+                if ss and p["seed_terms"]:
+                    sw = sum(1.0 / max(1, term_df[t]) for t in ss)
+                    score += min(2.5, 2.5 * (sw / max(5.0, min(20.0, float(len(p["seed_terms"]))))))
+            nsid = _node_source_id(nodes[nid])
+            if nsid and nsid in p["seed_sids"] and score >= 0.45:
+                score += 1.2 / max(1, sid_df[nsid])
+            return score
+
+        for nid in substantive_ids:
+            best_idx, best_sc = max(
+                ((idx, _score_deliv(nid, p)) for idx, p in enumerate(profiles)),
+                key=lambda pair: pair[1],
+            )
+            if best_sc >= 0.65:
+                assigned_theme[nid] = best_idx
+                node_theme_score[nid] = best_sc
+    else:
+        # Fallback when Organizer has not run yet: use task_state subtask records if present.
+        for rec in (state.get("nodes") or ()):
+            tid = rec.get("belief_id")
+            if type(tid) is not int or tid not in nodes:
+                continue
+            linked = {
+                fid for fid in (
+                    *rec.get("evidence_ids", ()),
+                    *rec.get("conclusion_ids", ()),
+                    *rec.get("associated_belief_ids", ()),
+                )
+                if fid in sub_set
+            }
+            if not linked:
+                continue
+            t_idx = len(theme_titles)
+            raw_lbl = unescape(_display(nodes[tid])).strip()
+            theme_titles.append(raw_lbl[:90].rstrip() + ("..." if len(raw_lbl) > 90 else ""))
+            theme_seeds.append(set(linked))
+            for fid in linked:
+                if fid not in assigned_theme:
+                    assigned_theme[fid] = t_idx
+                    node_theme_score[fid] = 10.0
+
+    # Propagate theme membership along semantic edges (contradicts > supplements > depends_on)
+    # so corroboration chains and conflict pairs stay co-located.
+    edge_prio = {"contradicts": 3, "supplements": 2, "depends_on": 1}
+    for _ in range(2):
+        updates: dict[int, int] = {}
+        for nid in substantive_ids:
+            if nid in assigned_theme:
+                continue
+            candidates: list[tuple[int, float, int]] = []
+            for nb in (sem_adj.get(nid, set()) & sub_set):
+                if nb not in assigned_theme:
+                    continue
+                etypes = edge_types_between.get((nid, nb), set())
+                best_ep = max((edge_prio.get(et, 0) for et in etypes), default=0)
+                candidates.append((best_ep, node_theme_score.get(nb, 1.0), assigned_theme[nb]))
+            if candidates:
+                candidates.sort(reverse=True)
+                updates[nid] = candidates[0][2]
+        if not updates:
+            break
+        for nid, tidx in updates.items():
+            assigned_theme[nid] = tidx
+            node_theme_score[nid] = 1.5
+
+    # Co-locate intra-span contradiction pairs whenever at least one side is not a locked deliverable seed.
+    for e in semantic_rels:
+        if e.get("type") != "contradicts":
+            continue
+        a, b = e["from_id"], e["to_id"]
+        if a not in sub_set or b not in sub_set:
+            continue
+        ta, tb = assigned_theme.get(a), assigned_theme.get(b)
+        if ta is not None and tb is not None and ta != tb:
+            a_locked = a in theme_seeds[ta]
+            b_locked = b in theme_seeds[tb]
+            if a_locked and not b_locked:
+                assigned_theme[b] = ta
+            elif b_locked and not a_locked:
+                assigned_theme[a] = tb
+            elif not a_locked and not b_locked:
+                if node_theme_score.get(a, 0.0) >= node_theme_score.get(b, 0.0):
+                    assigned_theme[b] = ta
+                else:
+                    assigned_theme[a] = tb
+
+    unassigned = [nid for nid in substantive_ids if nid not in assigned_theme]
+
+    # Small spans with zero deliverable/subtask matches render cleanly without artificial headers.
+    if not assigned_theme and len(substantive_ids) <= 5:
+        return [("", sorted(substantive_ids), set())]
+
+    clusters_out: list[tuple[str, list[int], set[int]]] = []
+    for tidx, title in enumerate(theme_titles):
+        members = sorted(nid for nid, t in assigned_theme.items() if t == tidx)
+        if members:
+            clusters_out.append((title, members, theme_seeds[tidx]))
+
+    # When Organizer deliverables already define the report's primary thematic outline,
+    # keep all non-matching cross-cutting items in one clean catch-all section aligned 1-to-1
+    # with <task_state> deliverables instead of spawning noisy micro-entity subheaders.
+    if raw_delivs and clusters_out:
+        if unassigned:
+            clusters_out.append(("Additional Findings", sorted(set(unassigned)), set()))
+        return clusters_out
+
+    # Secondary clustering (when Organizer deliverables are absent): semantic components + salient entities.
+    unassigned_set = set(unassigned)
+    ent_display_by_key: dict[str, str] = {}
+    ent_freq: Counter[str] = Counter()
+    for nid in unassigned:
+        seen_k: set[str] = set()
+        for raw_ent in (nodes[nid].get("entities") or ()):
+            if not isinstance(raw_ent, str):
+                continue
+            clean_ent = " ".join(raw_ent.split()).strip()
+            if len(clean_ent) < 2 or _NON_TOPIC_ENTITY_RE.match(clean_ent):
+                continue
+            ek = _text_key(clean_ent)
+            if not ek or ek in seen_k:
+                continue
+            seen_k.add(ek)
+            ent_freq[ek] += 1
+            if ek not in ent_display_by_key or len(clean_ent) > len(ent_display_by_key[ek]):
+                ent_display_by_key[ek] = clean_ent
+
+    # Build semantic connected components inside unassigned_set
+    visited_cc: set[int] = set()
+    components: list[list[int]] = []
+    for nid in unassigned:
+        if nid in visited_cc:
+            continue
+        comp: list[int] = []
+        q = deque([nid])
+        visited_cc.add(nid)
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for nb in sorted(sem_adj.get(cur, set()) & unassigned_set):
+                if nb not in visited_cc:
+                    visited_cc.add(nb)
+                    q.append(nb)
+        components.append(sorted(comp))
+
+    sec_buckets: dict[str, list[int]] = {}
+    leftover_ids: list[int] = []
+    for comp in components:
+        comp_ents: Counter[str] = Counter()
+        for nid in comp:
+            for ek in _nents(nid):
+                if ent_freq.get(ek, 0) >= 2 and ek in ent_display_by_key:
+                    comp_ents[ek] += 1
+        if comp_ents:
+            best_ek = max(comp_ents, key=lambda k: (comp_ents[k], ent_freq[k], len(ent_display_by_key.get(k, ""))))
+            sec_buckets.setdefault(ent_display_by_key[best_ek], []).extend(comp)
+        elif len(comp) >= 2:
+            anchor_txt = unescape(_display(nodes[comp[0]])).strip()
+            short_lbl = anchor_txt[:65].rstrip() + ("..." if len(anchor_txt) > 65 else "")
+            sec_buckets.setdefault(short_lbl, []).extend(comp)
+        else:
+            leftover_ids.extend(comp)
+
+    # Cap secondary buckets at 6 largest; fold tiny tail buckets into Additional Findings.
+    sorted_sec = sorted(sec_buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    for lbl, members in sorted_sec[:6]:
+        if len(members) >= 2:
+            clusters_out.append((lbl, sorted(set(members)), set()))
+        else:
+            leftover_ids.extend(members)
+    for _, members in sorted_sec[6:]:
+        leftover_ids.extend(members)
+
+    if leftover_ids:
+        fallback_title = "Additional Findings" if clusters_out else ""
+        clusters_out.append((fallback_title, sorted(set(leftover_ids)), set()))
+    return clusters_out
+
+
+def _render_consolidated_span_block(
+    span_steps: list[int],
+    grouped: dict[int, list[int]],
+    nodes: dict[int, dict[str, Any]],
+    all_rels: list[dict[str, Any]],
+    snapshot: dict[str, Any],
+    *,
+    node_steps: dict[int, int],
+    prior_finding_records: list[tuple[set[str], frozenset[str]]] | None = None,
+    prior_source_ids: set[str] | None = None,
+) -> tuple[str, list[int], list[int], list[int]]:
+    """Render one contiguous compacted span [a..b] into a 4-layer thematic belief-subgraph block.
+
+    Returns ``(block_text, rendered_node_ids, kept_relation_ids, absorbed_duplicate_node_ids)``.
+    Zero LLM calls; preserves 100% of distinct quantitative facts, multiline calculations,
+    cross-source corroborations, contradictions, first-use [Sx url] links, and retrieval ledger.
+    """
+    if not span_steps:
+        return "", [], [], []
+    s_start, s_end = span_steps[0], span_steps[-1]
+    multi_step = s_end > s_start
+    span_set = set(span_steps)
+    span_nids = sorted({nid for s in span_steps for nid in grouped.get(s, ()) if nid in nodes})
+    if not span_nids:
+        return "", [], [], []
+
+    semantic_rels = [e for e in all_rels if _is_semantic_graph_edge(e, nodes)]
+    contradiction_nids: set[int] = set()
+    protected_nids: set[int] = set()
+    for e in semantic_rels:
+        protected_nids.add(e["from_id"])
+        protected_nids.add(e["to_id"])
+        if e.get("type") == "contradicts":
+            contradiction_nids.add(e["from_id"])
+            contradiction_nids.add(e["to_id"])
+
+    state = snapshot.get("task_state") if isinstance(snapshot.get("task_state"), dict) else {}
+    organized = state.get("organized") if isinstance(state.get("organized"), dict) else {}
+    raw_delivs = [
+        d for d in (organized.get("deliverables") or ())
+        if isinstance(d, dict) and str(d.get("item") or "").strip()
+    ]
+    for d in raw_delivs:
+        for eid in (d.get("evidence_ids") or ()):
+            if type(eid) is int:
+                protected_nids.add(eid)
+    for key in ("backbone_finding_ids", "verify_finding_ids"):
+        for eid in (organized.get(key) or ()):
+            if type(eid) is int:
+                protected_nids.add(eid)
+
+    # 1. Partition span nodes into actions, failed stubs, calculations, syntheses, and candidate facts.
+    action_ids: list[int] = []
+    tool_result_ids: list[int] = []
+    failed_tool_set: set[int] = set()
+    recovery_tool_set: set[int] = set()
+    calc_ids: list[int] = []
+    raw_fact_ids: list[int] = []
+    synthesis_ids: list[int] = []
+    task_anchor_ids: list[int] = []
+
+    for nid in span_nids:
+        n = nodes[nid]
+        if _v1_action(n):
+            action_ids.append(nid)
+            continue
+        role = n.get("role")
+        raw_txt = str(n.get("belief") or n.get("decision") or "").strip()
+        if role == "tool":
+            tool_result_ids.append(nid)
+            tlow = str(n.get("tool_name") or "").strip().lower()
+            if (
+                _v1_blocked_result(n)
+                or _FAILED_TOOL_STUB_RE.search(raw_txt)
+                or bool(_classify_failed_tool_outcome(raw_txt))
+            ):
+                failed_tool_set.add(nid)
+                continue
+            if tlow in _RECOVERY_AUDIT_TOOLS:
+                recovery_tool_set.add(nid)
+                continue
+            if tlow in _VERBATIM_RULE_TOOLS:
+                calc_ids.append(nid)
+                continue
+            raw_fact_ids.append(nid)
+            continue
+        if role == "assistant":
+            trole = n.get("task_role")
+            if trole in {"plan", "progress", "other"}:
+                continue
+            if (
+                is_meta_graph_chatter(raw_txt)
+                or _QUOTED_BREF_META_RE.search(f" {raw_txt} ")
+                or _PROCESS_META_RE.search(raw_txt)
+                or _ATTEMPT_FAILURE_RE.search(raw_txt)
+            ):
+                continue
+            if trole in {"conclusion", "decision"}:
+                synthesis_ids.append(nid)
+            elif trole == "evidence" and is_eligible_finding_node(n):
+                synthesis_ids.append(nid)
+            elif trole == "task" and not raw_delivs:
+                task_anchor_ids.append(nid)
+
+    # 2. Number-safe, anchor-preserving deduplication of factual tool findings (ZERO max-fact cap!).
+    absorbed_nids: list[int] = []
+    kept_fact_set: set[int] = set()
+    intra_records: list[tuple[set[str], frozenset[str], str]] = []
+
+    ranked_candidates = sorted(
+        raw_fact_ids,
+        key=lambda i: (
+            i in contradiction_nids,
+            i in protected_nids,
+            len(_clean_text(nodes[i])),
+            i,
+        ),
+        reverse=True,
+    )
+    for nid in ranked_candidates:
+        n = nodes[nid]
+        raw_txt = str(n.get("belief") or n.get("decision") or "")
+        clean_txt = _clean_text(n)
+        words = _node_tokens(clean_txt)
+        nums = _span_numeric_tokens(raw_txt)
+        sid = _node_source_id(n)
+        is_locked = nid in contradiction_nids or nid in protected_nids
+
+        if not is_locked and prior_finding_records:
+            is_new_source = bool(sid) and (prior_source_ids is None or sid not in prior_source_ids)
+            if not is_new_source and len(words) >= 5 and any(
+                nums <= p_nums
+                and len(words & p_words) / len(words) >= 0.82
+                and len(words & p_words) / max(1, len(words | p_words)) >= 0.72
+                for p_words, p_nums in prior_finding_records
+            ):
+                absorbed_nids.append(nid)
+                continue
+
+        if not is_locked and len(words) >= 5 and any(
+            nums <= k_nums
+            and (not sid or not k_sid or sid == k_sid)
+            and len(words & k_words) / len(words) >= 0.84
+            and len(words & k_words) / max(1, len(words | k_words)) >= 0.74
+            for k_words, k_nums, k_sid in intra_records
+        ):
+            absorbed_nids.append(nid)
+            continue
+
+        kept_fact_set.add(nid)
+        if words:
+            intra_records.append((words, nums, sid))
+
+    fact_ids = sorted(kept_fact_set)
+
+    # 3. Pair tool results to actions for Layer 4 Retrieval & Source Ledger.
+    mech_dep_by_from: dict[int, list[int]] = {}
+    for e in all_rels:
+        if e.get("type") == "depends_on":
+            mech_dep_by_from.setdefault(e["from_id"], []).append(e["to_id"])
+
+    actions_by_step: dict[int, list[int]] = {}
+    for aid in action_ids:
+        actions_by_step.setdefault(node_steps.get(aid, s_start), []).append(aid)
+
+    paired_results: dict[int, list[int]] = {aid: [] for aid in action_ids}
+    for rid in tool_result_ids:
+        r_step = node_steps.get(rid, s_start)
+        cands = actions_by_step.get(r_step) or action_ids
+        if not cands:
+            continue
+        rn = nodes[rid]
+        tcid = rn.get("tool_call_id")
+        matched = (
+            next((aid for aid in cands if nodes[aid].get("tool_call_id") == tcid), None)
+            if tcid
+            else None
+        )
+        if matched is None:
+            matched = next((tid for tid in mech_dep_by_from.get(rid, ()) if tid in set(cands)), None)
+        if matched is None:
+            rtname = rn.get("tool_name")
+            matched = next((aid for aid in cands if rtname and nodes[aid].get("tool_name") == rtname), cands[0])
+        paired_results[matched].append(rid)
+
+    good_tool_set = kept_fact_set | set(absorbed_nids) | set(calc_ids) | recovery_tool_set
+    source_ledger: dict[str, dict[str, Any]] = {}
+    executed_searches: list[str] = []
+    seen_search_norm: set[str] = set()
+    recovery_ledger: list[str] = []
+    dead_end_ledger: list[str] = []
+    seen_dead_end: set[str] = set()
+    has_non_failed_action = False
+
+    def _record_sid(sid: str, url: str = "", op: str = "") -> None:
+        if not sid:
+            return
+        rec = source_ledger.setdefault(sid, {"host": "", "ops": []})
+        if url and not rec["host"]:
+            try:
+                h = (urlsplit(url).hostname or "").lower()
+                rec["host"] = h[4:] if h.startswith("www.") else h
+            except ValueError:
+                pass
+        if op and op not in rec["ops"]:
+            rec["ops"].append(op)
+
+    for rid in (*fact_ids, *absorbed_nids):
+        sc = nodes[rid].get("source_cache")
+        if isinstance(sc, dict) and sc.get("source_id"):
+            _record_sid(str(sc["source_id"]).strip(), str(sc.get("url") or "").strip())
+
+    for aid in action_ids:
+        an = nodes[aid]
+        info = classify_node(an)
+        tname = str(an.get("tool_name") or info.get("tool") or "tool").strip()
+        tlow = tname.lower()
+        args = an.get("tool_arguments") if isinstance(an.get("tool_arguments"), dict) else {}
+        p_rids = paired_results.get(aid, [])
+        has_good = any(r in good_tool_set for r in p_rids)
+        bad_reasons: list[str] = []
+        for r in p_rids:
+            if r not in failed_tool_set:
+                continue
+            rn = nodes[r]
+            rtxt = str(rn.get("belief") or rn.get("decision") or "")
+            if _v1_blocked_result(rn):
+                bad_reasons.append("blocked")
+            elif _ZERO_RESULTS_RE.search(rtxt):
+                bad_reasons.append("0 results")
+            else:
+                cls_out = _classify_failed_tool_outcome(rtxt)
+                bad_reasons.append(cls_out.split(" (")[0] if cls_out else "failed")
+
+        compact_act = _compact_v1_action_body(an, info) or f"{escape(tname, quote=False)}"
+        if len(compact_act) > 115:
+            compact_act = compact_act[:112].rstrip() + "..."
+
+        if bad_reasons and not has_good:
+            entry = f"{compact_act} ({bad_reasons[0]})"
+            if entry not in seen_dead_end:
+                seen_dead_end.add(entry)
+                dead_end_ledger.append(entry)
+            continue
+
+        has_non_failed_action = True
+        for r in p_rids:
+            sc = nodes[r].get("source_cache")
+            if isinstance(sc, dict) and sc.get("source_id"):
+                op_lbl = "fetched" if tlow == "web_fetch" else ""
+                _record_sid(str(sc["source_id"]).strip(), str(sc.get("url") or "").strip(), op_lbl)
+
+        arg_sid = str(args.get("source_id") or "").strip()
+        if arg_sid:
+            if tlow == "read_source":
+                sl, el = args.get("start_line"), args.get("end_line")
+                rng = f"read L{sl}-{el}" if (sl is not None and el is not None) else (f"read L{sl}+" if sl is not None else "read")
+                _record_sid(arg_sid, op=rng)
+            elif tlow == "find_in_source":
+                _record_sid(arg_sid, op="searched")
+            else:
+                _record_sid(arg_sid)
+        elif tlow in _RECOVERY_AUDIT_TOOLS:
+            if compact_act not in recovery_ledger:
+                recovery_ledger.append(compact_act)
+        elif tlow not in {"web_fetch", *_VERBATIM_RULE_TOOLS}:
+            q_val = (
+                an.get("query")
+                or info.get("query")
+                or args.get("q")
+                or args.get("query")
+                or args.get("search_query")
+            )
+            if isinstance(q_val, list):
+                q_val = ", ".join(str(x) for x in q_val[:4])
+            if isinstance(q_val, str) and q_val.strip():
+                q_clean = " ".join(q_val.split()).strip()
+                if len(q_clean) > 85:
+                    q_clean = q_clean[:82].rstrip() + "..."
+                q_key = q_clean.casefold()
+                if q_key not in seen_search_norm:
+                    seen_search_norm.add(q_key)
+                    executed_searches.append(escape(q_clean, quote=False))
+
+    # Preserve standalone recovery audit findings if an orphan recovery tool result had no paired action.
+    for rid in sorted(recovery_tool_set):
+        if not any(rid in paired_results.get(aid, ()) for aid in action_ids):
+            rec_line = _clean_rule_result_body(nodes[rid], str(nodes[rid].get("belief") or ""))
+            if rec_line:
+                recovery_ledger.append(escape(rec_line[:110], quote=False))
+
+    substantive_ids = sorted(set(fact_ids) | set(calc_ids) | set(synthesis_ids) | set(task_anchor_ids))
+    span_heading = (
+        f"## Steps {s_start}–{s_end} (Consolidated Belief Subgraphs)"
+        if multi_step
+        else f"## Step {s_start}"
+    )
+
+    def _sid_sort_key(sid: str) -> tuple[int, str]:
+        m = re.match(r"^[A-Za-z]+(\d+)$", sid)
+        return (int(m.group(1)) if m else 10**9, sid)
+
+    def _build_ledger_lines() -> list[str]:
+        l_out: list[str] = []
+        if source_ledger:
+            s_parts: list[str] = []
+            for sid in sorted(source_ledger, key=_sid_sort_key):
+                rec = source_ledger[sid]
+                details = [x for x in (rec["host"], ", ".join(rec["ops"][:3])) if x]
+                s_parts.append(f"{escape(sid, quote=False)} ({'; '.join(details)})" if details else escape(sid, quote=False))
+            l_out.append(f"- Cached sources: {', '.join(s_parts)}")
+        if executed_searches:
+            q_joined = "; ".join(f'"{q}"' for q in executed_searches)
+            l_out.append(f"- Searches executed: {q_joined}")
+        if recovery_ledger:
+            l_out.append(f"- Memory inspections: {'; '.join(recovery_ledger)}")
+        if dead_end_ledger:
+            l_out.append(f"- Dead-ends / blocked (do not repeat): {'; '.join(dead_end_ledger)}")
+        return l_out
+
+    if not substantive_ids:
+        if not has_non_failed_action:
+            return "", [], [], sorted(set(absorbed_nids))
+        ledger_only = _build_ledger_lines()
+        if not ledger_only:
+            return "", [], [], sorted(set(absorbed_nids))
+        scope_lbl = f"Steps {s_start}–{s_end}" if multi_step else f"Step {s_start}"
+        text = "\n".join([
+            "<belief_graph>",
+            span_heading,
+            f"### Retrieval & Source Ledger ({scope_lbl} — no new task-relevant facts extracted)",
+            *ledger_only,
+            "</belief_graph>",
+        ])
+        return text, [], [], sorted(set(absorbed_nids))
+
+    # 4. Layer 1: Cluster substantive nodes into thematic subgraphs.
+    clusters = _cluster_span_substantive_nodes(substantive_ids, nodes, semantic_rels, snapshot)
+
+    # 5. Layer 2 & Layer 3: Render each thematic cluster with span-wide [Sx url] first-use dedup.
+    sub_set = set(substantive_ids)
+    seen_sids: set[str] = set()
+    seen_urls: set[str] = set()
+    kept_rids: set[int] = set()
+    handled_rids: set[int] = set()
+
+    outgoing_sem: dict[int, list[dict[str, Any]]] = {nid: [] for nid in substantive_ids}
+    incoming_contradicts: dict[int, list[dict[str, Any]]] = {nid: [] for nid in substantive_ids}
+    for e in semantic_rels:
+        a, b = e["from_id"], e["to_id"]
+        if a in sub_set:
+            outgoing_sem[a].append(e)
+            kept_rids.add(e["id"])
+        if e.get("type") == "contradicts" and b in sub_set and a not in sub_set:
+            incoming_contradicts[b].append(e)
+            kept_rids.add(e["id"])
+    for nid in outgoing_sem:
+        outgoing_sem[nid].sort(key=lambda e: (0 if e.get("type") == "contradicts" else 1, e["id"]))
+
+    def _target_loc(target_id: int) -> str:
+        tn = nodes.get(target_id)
+        if not tn:
+            return ""
+        if tn.get("role") == "user":
+            return "user request"
+        ts = node_steps.get(target_id)
+        if type(ts) is int and ts > 0:
+            if target_id not in sub_set or ts not in span_set:
+                return f"Step {ts}"
+            if multi_step:
+                return f"Step {ts}"
+        return ""
+
+    def _step_label(nid: int) -> str:
+        if not multi_step:
+            return ""
+        s = node_steps.get(nid)
+        return f"Step {s}" if type(s) is int and s > 0 else ""
+
+    def _external_snippet(target_id: int) -> str:
+        tn = nodes.get(target_id)
+        if not tn:
+            return ""
+        txt = unescape(_display(tn)).strip()
+        txt = _SPAN_SC_STRIP_RE.sub("", txt).strip()
+        if len(txt) > 110:
+            txt = txt[:107].rstrip() + "..."
+        return escape(txt, quote=False)
+
+    def _format_inline_relations(nid: int, *, skip_rids: set[int]) -> str:
+        parts: list[str] = []
+        for e in outgoing_sem.get(nid, ()):
+            if e["id"] in skip_rids:
+                continue
+            tid = e["to_id"]
+            etype = e["type"]
+            loc = _target_loc(tid)
+            loc_str = f" ({loc})" if loc else ""
+            if etype == "contradicts":
+                note = _clip_edge_note(e.get("note") or e.get("reason"), 110)
+                note_str = f": {note}" if note else ""
+                ext_snip = f' — vs [B{tid}]: "{_external_snippet(tid)}"' if tid not in sub_set and _external_snippet(tid) else ""
+                parts.append(f"contradicts [B{tid}]{loc_str}{note_str}{ext_snip}")
+            elif etype == "depends_on":
+                note = _clip_edge_note(e.get("note") or e.get("reason"), 90)
+                note_str = f": {note}" if note else ""
+                parts.append(f"depends_on [B{tid}]{loc_str}{note_str}")
+            elif etype == "supplements":
+                parts.append(f"supplements [B{tid}]{loc_str}")
+        for e in incoming_contradicts.get(nid, ()):
+            if e["id"] in skip_rids:
+                continue
+            fid = e["from_id"]
+            loc = _target_loc(fid)
+            loc_str = f" ({loc})" if loc else ""
+            note = _clip_edge_note(e.get("note") or e.get("reason"), 110)
+            note_str = f": {note}" if note else ""
+            parts.append(f"contested by [B{fid}]{loc_str}{note_str}")
+        return f" ({'; '.join(parts)})" if parts else ""
+
+    calc_set = set(calc_ids)
+    synth_set = set(synthesis_ids)
+    task_set = set(task_anchor_ids)
+
+    def _render_single_bullet(
+        nid: int,
+        *,
+        indent: str = "",
+        prefix_marker: str = "",
+        extra_tag: str = "",
+        skip_rids: set[int],
+    ) -> str:
+        n = nodes[nid]
+        s_lbl = _step_label(nid)
+        is_synth = nid in synth_set
+        is_task = nid in task_set
+        is_calc = nid in calc_set
+
+        tags: list[str] = []
+        if is_synth:
+            tags.append("Synthesis")
+        elif is_task:
+            tags.append("Subtask")
+        elif is_calc:
+            tags.append("Calculation")
+        if s_lbl:
+            tags.append(s_lbl)
+        if extra_tag:
+            tags.append(extra_tag)
+
+        has_ext_conflict = any(
+            e["type"] == "contradicts" and e["id"] not in skip_rids
+            for e in outgoing_sem.get(nid, ())
+        ) or any(e["id"] not in skip_rids for e in incoming_contradicts.get(nid, ()))
+        warn = "⚠ " if (has_ext_conflict and not prefix_marker.startswith("⚠")) else ""
+
+        body = _format_span_node_body(
+            n,
+            seen_sids=seen_sids,
+            seen_urls=seen_urls,
+            strip_self_report=(is_synth or is_task),
+        )
+        rel_suffix = _format_inline_relations(nid, skip_rids=skip_rids)
+        opening, sep, remainder = body.partition("\n")
+
+        if is_calc and sep:
+            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            indented_body = "\n".join(f"{indent}  {ln}" for ln in body.splitlines())
+            return f"{indent}- {prefix_marker}{warn}[B{nid}]{tag_str}{rel_suffix}\n{indented_body}"
+
+        if is_synth or is_task or is_calc:
+            tag_str = f"[{', '.join(tags)}] " if tags else ""
+        else:
+            tag_str = f"({', '.join(tags)}) " if tags else ""
+
+        first_line = f"{indent}- {prefix_marker}{warn}[B{nid}] {tag_str}{opening}{rel_suffix}"
+        if not sep:
+            return first_line
+        indented_rem = "\n".join(f"{indent}  {ln}" for ln in remainder.splitlines())
+        return f"{first_line}\n{indented_rem}"
+
+    lines: list[str] = ["<belief_graph>", span_heading]
+    named_theme_idx = 0
+    total_named = sum(1 for title, _, _ in clusters if title and title != "Additional Findings")
+
+    for title, c_nids, _ in clusters:
+        c_set = set(c_nids)
+        if title:
+            if title == "Additional Findings":
+                lines.append(f"### {title}")
+            elif total_named >= 2:
+                named_theme_idx += 1
+                lines.append(f"### Theme {named_theme_idx}: {escape(title, quote=False)}")
+            else:
+                lines.append(f"### Theme: {escape(title, quote=False)}")
+        elif len(clusters) == 1:
+            lines.append("### Findings")
+
+        # Identify intra-cluster contradiction pairs (rendered side-by-side).
+        intra_conflicts: list[dict[str, Any]] = []
+        conflict_member_ids: set[int] = set()
+        for e in semantic_rels:
+            if e.get("type") == "contradicts" and e["from_id"] in c_set and e["to_id"] in c_set:
+                intra_conflicts.append(e)
+                conflict_member_ids.add(e["from_id"])
+                conflict_member_ids.add(e["to_id"])
+
+        # Build cycle-free 1-level `supplements` parent -> leaf corroborators map inside c_set.
+        c_fact_set = {nid for nid in c_nids if nid not in synth_set and nid not in task_set and nid not in calc_set}
+        in_supp_deg: Counter[int] = Counter()
+        out_supp_edges: dict[int, list[dict[str, Any]]] = {}
+        for e in semantic_rels:
+            if e.get("type") == "supplements" and e["from_id"] in c_set and e["to_id"] in c_set:
+                in_supp_deg[e["to_id"]] += 1
+                out_supp_edges.setdefault(e["from_id"], []).append(e)
+
+        supp_children_by_parent: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        supp_leaf_set: set[int] = set()
+        for nid in sorted(c_fact_set):
+            if nid in conflict_member_ids or in_supp_deg[nid] > 0:
+                continue
+            cand_edges = [
+                e for e in out_supp_edges.get(nid, ())
+                if e["to_id"] in c_set and e["to_id"] != nid and e["to_id"] not in calc_set
+            ]
+            if not cand_edges:
+                continue
+            # Prefer attaching to the highest-in-degree / earliest anchor in c_set.
+            chosen_e = max(cand_edges, key=lambda e: (in_supp_deg[e["to_id"]], -e["to_id"]))
+            parent_id = chosen_e["to_id"]
+            supp_children_by_parent.setdefault(parent_id, []).append((nid, chosen_e))
+            supp_leaf_set.add(nid)
+            handled_rids.add(chosen_e["id"])
+
+        rendered_here: set[int] = set()
+
+        def _emit_node_with_corroborators(nid: int, *, base_indent: str = "") -> None:
+            if nid in rendered_here:
+                return
+            rendered_here.add(nid)
+            lines.append(_render_single_bullet(nid, indent=base_indent, skip_rids=handled_rids))
+            for child_id, sup_e in supp_children_by_parent.get(nid, ()):
+                if child_id in rendered_here:
+                    continue
+                rendered_here.add(child_id)
+                lines.append(
+                    _render_single_bullet(
+                        child_id,
+                        indent=base_indent + "  ",
+                        prefix_marker="+ ",
+                        extra_tag=f"supplements [B{nid}]",
+                        skip_rids=handled_rids | {sup_e["id"]},
+                    )
+                )
+
+        # (2a) Syntheses / subtasks not locked inside an intra-cluster conflict pair.
+        for nid in c_nids:
+            if (nid in synth_set or nid in task_set) and nid not in conflict_member_ids and nid not in supp_leaf_set:
+                _emit_node_with_corroborators(nid)
+
+        # (2b) Side-by-side intra-cluster contradiction pairs.
+        for e in intra_conflicts:
+            a, b = e["from_id"], e["to_id"]
+            handled_rids.add(e["id"])
+            kept_rids.add(e["id"])
+            if a in rendered_here and b in rendered_here:
+                continue
+            note = _clip_edge_note(e.get("note") or e.get("reason"), 140)
+            note_suffix = f": {note}" if note else ""
+            lines.append(f"- ⚠ Contradiction ([B{a}] vs [B{b}]){note_suffix}")
+            if a not in rendered_here:
+                _emit_node_with_corroborators(a, base_indent="  ")
+            if b not in rendered_here:
+                _emit_node_with_corroborators(b, base_indent="  ")
+
+        # (2c) Backbone empirical evidence roots (corroborated hubs & primary Sx facts first, then ID order).
+        evidence_roots = [
+            nid for nid in c_nids
+            if nid not in rendered_here and nid not in supp_leaf_set and nid not in calc_set
+        ]
+        evidence_roots.sort(
+            key=lambda i: (
+                0 if supp_children_by_parent.get(i) else 1,
+                0 if _node_source_id(nodes[i]) else 1,
+                i,
+            )
+        )
+        for nid in evidence_roots:
+            _emit_node_with_corroborators(nid)
+
+        # Safety catch: any leaf whose parent was already emitted earlier or any remaining non-calc node.
+        for nid in c_nids:
+            if nid not in rendered_here and nid not in calc_set:
+                _emit_node_with_corroborators(nid)
+
+        # (2d) Verbatim calculation outputs.
+        for nid in c_nids:
+            if nid in calc_set and nid not in rendered_here:
+                _emit_node_with_corroborators(nid)
+
+    # 6. Layer 4: Bottom Retrieval & Source Ledger.
+    ledger_lines = _build_ledger_lines()
+    if ledger_lines:
+        scope_lbl = f"Steps {s_start}–{s_end}" if multi_step else f"Step {s_start}"
+        lines.append(f"### Retrieval & Source Ledger ({scope_lbl} — already executed, do not repeat)")
+        lines.extend(ledger_lines)
+
+    lines.append("</belief_graph>")
+    block_text = "\n".join(lines)
+    rendered_nids = [nid for nid in substantive_ids if f"[B{nid}]" in block_text]
+    return block_text, rendered_nids, sorted(kept_rids), sorted(set(absorbed_nids))
+
+
+def _project_consolidated_span_blocks(
+    step_nums: list[int],
+    plan: Projection,
+    grouped: dict[int, list[int]],
+    nodes: dict[int, dict[str, Any]],
+    all_rels: list[dict[str, Any]],
+    snapshot: dict[str, Any],
+    *,
+    frozen_blocks: dict[Any, dict[str, Any]],
+    node_steps: dict[int, int],
+    omit_through: int,
+    step_block_style: str = "v1",
+) -> tuple[list[dict[str, Any]], dict[int, Message], list[int], list[int], list[int]]:
+    """Scheme A: consolidate each maximal contiguous compacted step span in-place with immediate confluence.
+
+    Unchanged spans hit ``frozen_blocks[("span", s_start, s_end)]`` byte-for-byte (preserving
+    prefix KV cache on all ``hold`` turns and on non-adjacent spans). Whenever newly compacted
+    steps touch an existing span, the expanded span key immediately triggers unified thematic
+    subgraph consolidation across the full contiguous range.
+    """
+    if step_block_style == "flat":
+        comp, repl, vis_n, vis_r = _project_compacted_step_blocks(
+            step_nums,
+            plan,
+            grouped,
+            nodes,
+            all_rels,
+            frozen_blocks=frozen_blocks,
+            node_steps=node_steps,
+            omit_through=omit_through,
+            step_block_style="flat",
+        )
+        return comp, repl, vis_n, vis_r, []
+
+    spans = _split_contiguous_compacted_spans(step_nums, plan, omit_through=omit_through)
+    compacted: list[dict[str, Any]] = []
+    replacements: dict[int, Message] = {}
+    visible_nodes: list[int] = []
+    visible_rels: list[int] = []
+    absorbed_nodes: list[int] = []
+
+    prior_finding_records: list[tuple[set[str], frozenset[str]]] = []
+    prior_source_ids: set[str] = set()
+
+    def _record_prior_span(nids: Collection[int]) -> None:
+        for nid in nids:
+            n = nodes.get(nid)
+            if not n or n.get("role") != "tool":
+                continue
+            clean_t = _clean_text(n)
+            words = _node_tokens(clean_t)
+            if len(words) >= 5:
+                nums = _span_numeric_tokens(str(n.get("belief") or n.get("decision") or ""))
+                prior_finding_records.append((words, nums))
+            sid = _node_source_id(n)
+            if sid:
+                prior_source_ids.add(sid)
+
+    for span_steps, span_positions, span_turn_lists in spans:
+        s_start, s_end = span_steps[0], span_steps[-1]
+        cache_key = ("span", s_start, s_end)
+        cached = frozen_blocks.get(cache_key)
+        if cached is None:
+            block_text, kept_nids, kept_rids, span_absorbed = _render_consolidated_span_block(
+                span_steps,
+                grouped,
+                nodes,
+                all_rels,
+                snapshot,
+                node_steps=node_steps,
+                prior_finding_records=prior_finding_records,
+                prior_source_ids=prior_source_ids,
+            )
+            cached = {
+                "content": block_text,
+                "node_ids": kept_nids,
+                "relation_ids": kept_rids,
+                "absorbed_node_ids": span_absorbed,
+                "steps": list(span_steps),
+            }
+            frozen_blocks[cache_key] = cached
+            if block_text:
+                exact_toks = max(40, estimate_text_tokens(block_text))
+                approx_toks = max(40, len(block_text) // 4)
+                per_exact = max(30, exact_toks // len(span_steps))
+                per_approx = max(30, approx_toks // len(span_steps))
+                for s in span_steps:
+                    frozen_blocks[("step_est", s)] = {
+                        "tokens": per_exact,
+                        "approx_tokens": per_approx,
+                    }
+        _record_prior_span(cached.get("node_ids") or ())
+        _record_prior_span(cached.get("absorbed_node_ids") or ())
+        absorbed_nodes.extend(cached.get("absorbed_node_ids") or ())
+        if not cached["content"]:
+            continue
+        anchor_pos = span_positions[0]
+        replacements[anchor_pos] = {"role": "user", "content": cached["content"]}
+        compacted.append({
+            "agent_step": s_end,
+            "agent_step_start": s_start,
+            "agent_steps": list(span_steps),
+            "original_message_index": anchor_pos,
+            "graph_turn_ids": [t + 1 for tlist in span_turn_lists for t in tlist],
+            "role": "user",
+            "content": cached["content"],
+            "node_ids": cached["node_ids"],
+            "relation_ids": cached["relation_ids"],
+        })
+        visible_nodes.extend(cached["node_ids"])
+        visible_rels.extend(cached["relation_ids"])
+    return compacted, replacements, visible_nodes, visible_rels, absorbed_nodes
+
+
 def project_semantic_targeted(
     messages: list[Message],
     plan: Projection,
     snapshot: dict[str, Any],
     *,
-    frozen_blocks: dict[int, dict[str, Any]],
+    frozen_blocks: dict[Any, dict[str, Any]],
     cached_task_msg: dict[str, Any],
     task_state_budget: int | None,
     omit_through: int = 0,
@@ -787,13 +2047,12 @@ def project_semantic_targeted(
     step_block_style: str = "v1",
     route_name: str = "semantic_targeted",
 ) -> tuple[list[Message], dict[str, Any]]:
-    """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with immutable blocks.
+    """Route T: replace TSG-selected (possibly non-contiguous) steps in-place with consolidated span blocks.
 
-    Untouched hot steps remain verbatim at their original chronological indices so early
-    raw turns stay KV-cached across batches. ``<task_state>`` is decoupled from compaction:
-    whenever task-state guidance is available (even before the first compaction or on ``hold``
-    turns), it is freshly rendered and appended as a transient trailing message right before
-    the agent's next decision so the entire preceding history prefix stays KV-cacheable.
+    Contiguous runs of compacted steps merge in-place into unified thematic belief-subgraph
+    ``<belief_graph>`` blocks (Scheme A: immediate confluence when adjacent spans meet, byte-frozen
+    on ``hold`` turns and non-adjacent spans). Untouched hot steps remain verbatim at their original
+    chronological indices, and ``<task_state>`` is freshly rendered as a trailing live developer guide.
     """
     _ = cached_task_msg  # Kept in signature for caller compatibility; live trailing TSG is never stale-frozen.
     step_nums = list(plan.evicted_step_nums or range(1, plan.evicted_steps + 1))
@@ -830,12 +2089,13 @@ def project_semantic_targeted(
         and e.get("from_id") in nodes and e.get("to_id") in nodes
     ]
 
-    compacted, replacements, visible_nodes, visible_rels = _project_compacted_step_blocks(
+    compacted, replacements, visible_nodes, visible_rels, absorbed_nodes = _project_consolidated_span_blocks(
         step_nums,
         plan,
         grouped,
         nodes,
         all_rels,
+        snapshot,
         frozen_blocks=frozen_blocks,
         node_steps=owners,
         omit_through=omit_through,
@@ -843,8 +2103,9 @@ def project_semantic_targeted(
     )
 
     # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>
-    # blocks OR verbatim in uncompacted raw steps; only genuinely omitted steps resurface.
-    visible_all_nodes = set(visible_nodes)
+    # span blocks (including absorbed near-duplicates) OR verbatim in uncompacted raw steps;
+    # only genuinely omitted steps (<= omit_through) resurface in <task_state>.
+    visible_all_nodes = set(visible_nodes) | set(absorbed_nodes)
     for snum, s_nids in grouped.items():
         if snum not in evicted_set:
             visible_all_nodes.update(s_nids)

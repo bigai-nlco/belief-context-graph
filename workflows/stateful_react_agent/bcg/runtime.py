@@ -762,8 +762,8 @@ def _build_compaction_context_guide(
         if route == "semantic_targeted":
             mode_desc = (
                 "Settled, superseded, or dead-end completed steps are selectively folded in-place "
-                "into immutable <belief_graph> step blocks, while actively referenced working steps "
-                "remain verbatim in their original positions."
+                "into consolidated <belief_graph> blocks (merging contiguous folded runs into ## Steps A–B, "
+                "while keeping actively referenced working steps verbatim in their original positions)."
             )
         elif route == "watermark":
             mode_desc = (
@@ -775,12 +775,25 @@ def _build_compaction_context_guide(
                 f"Completed interactions older than the last {settings.recent_turns} are archived as "
                 "immutable <belief_graph> step blocks; recent interactions remain verbatim."
             )
-        block_desc = (
-            "Each <belief_graph> block uses a chronological Step N heading with compact factual "
-            "deltas carrying [Sx url] provenance and inline semantic relations (depends_on, "
-            "supplements, contradicts)."
-            if settings.step_block_style == "flat"
-            else (
+        if settings.step_block_style == "flat":
+            block_desc = (
+                "Each <belief_graph> block uses a chronological Step N heading with compact factual "
+                "deltas carrying [Sx url] provenance and inline semantic relations (depends_on, "
+                "supplements, contradicts)."
+            )
+        elif route == "semantic_targeted":
+            block_desc = (
+                "Each consolidated <belief_graph> block (## Steps A–B or ## Step N) organizes findings across "
+                "its folded step span into thematic belief subgraphs (### Theme ...), grouping intermediate "
+                "syntheses and multiline calculations, empirical evidence bullets with indented cross-source "
+                "corroborations (+ [Bn] supplements [Bm]), explicit side-by-side contradiction & scope-distinction "
+                "pairs (⚠ Contradiction), first-use [Sx url] provenance (subsequent same-source refs use [Sx]), "
+                "and a compact bottom Retrieval & Source Ledger recording cached sources, executed queries, "
+                "and dead-end/blocked calls. Empty all-failed spans are omitted from <belief_graph> and tracked "
+                "in <task_state>."
+            )
+        else:
+            block_desc = (
                 "Each <belief_graph> block uses Markdown headings (## Step N, optional ### Thought, "
                 "and ### Actions & Findings), pairing compact tool actions with indented finding bullets "
                 "(tagged [Sx] when linked to a cached source) and inline semantic relations ([Bfrom] "
@@ -788,7 +801,6 @@ def _build_compaction_context_guide(
                 "or (user request)). Empty or all-failed steps are omitted from <belief_graph> and "
                 "tracked in <task_state>."
             )
-        )
         thought_line = (
             "Before issuing tool calls on EVERY research step, first write 1–2 concise sentences of "
             "visible reasoning stating the key finding, conflict, or gap you just noticed and the "
@@ -1106,16 +1118,15 @@ class BCGMemory:
         plan: Projection,
     ) -> dict[str, Any]:
         """Measure real working-memory usage, growth pace, and step headroom for the Graph server."""
-        from .routes import _tokens_of
+        from .routes import _estimate_compacted_span_tokens, _tokens_of
 
         compacted = sorted(
             s for s in self._targeted_compacted_steps if type(s) is int and 1 <= s < plan.total_steps
         )
         retained_toks = _tokens_of(plan.retained)
-        archived_toks = 0
-        for s in compacted:
-            blk = self._frozen_blocks.get(s)
-            archived_toks += (len(blk["content"]) // 4 + 12) if blk else 220
+        archived_toks = _estimate_compacted_span_tokens(
+            compacted, self._frozen_blocks, use_precise_estimator=False,
+        )
         ts_toks = self._last_task_state_tokens if self._last_task_state_tokens > 0 else (1200 if compacted else 0)
         overhead = self._token_calibration_offset if self._last_prompt_tokens > 0 else 2200
         current_tokens = retained_toks + archived_toks + ts_toks + overhead
@@ -1294,7 +1305,11 @@ class BCGMemory:
                     if route == "graph_workspace"
                     else len(str(self._cached_subgraph.get("subgraph_text") or ""))
                     if route == "subgraph_retrieval"
-                    else sum(len(str(b.get("content") or "")) for b in self._frozen_blocks.values())
+                    else sum(
+                        len(str(b.get("content") or ""))
+                        for k, b in self._frozen_blocks.items()
+                        if isinstance(k, int)
+                    )
                 )
                 checkpoint = compute_workspace_checkpoint(
                     messages,

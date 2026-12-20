@@ -445,16 +445,17 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     res6 = await mem.prepare(h6)
     ev6 = mem.last_event
     assert ev6["compacted_step_nums"] == [2, 4, 5]
-    # Verify exact chronological in-place layout with live trailing <task_state>:
-    # Step 1 (raw) -> Step 2 (<belief_graph>) -> Step 3 (raw) -> Step 4 (<belief_graph>)
-    # -> Step 5 (<belief_graph>) -> Step 6 (raw) -> <task_state> (trailing live dashboard)
+    # Verify exact chronological in-place layout with Scheme A contiguous span consolidation
+    # and live trailing <task_state>:
+    # Step 1 (raw) -> Step 2 (<belief_graph>) -> Step 3 (raw) -> Steps 4–5 (merged <belief_graph>)
+    # -> Step 6 (raw) -> <task_state> (trailing live dashboard)
     markers = []
     for m in res6:
         c = str(m.get("content") or "")
         if m.get("role") == "system":
             continue
         if m.get("role") == "user" and c.startswith("<belief_graph>"):
-            first_step_line = [ln for ln in c.splitlines() if ln.startswith("## Step ")][0].removeprefix("## ")
+            first_step_line = [ln for ln in c.splitlines() if ln.startswith("## Step")][0].removeprefix("## ")
             markers.append(f"BG:{first_step_line}")
         elif m.get("role") == "developer" and c.startswith("<task_state>"):
             markers.append("TS")
@@ -464,8 +465,7 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
         "RAW_A:call-0-0",
         "BG:Step 2",
         "RAW_A:call-2-0",
-        "BG:Step 4",
-        "BG:Step 5",
+        "BG:Steps 4–5 (Consolidated Belief Subgraphs)",
         "RAW_A:call-5-0",
         "TS",
     ]
@@ -490,7 +490,9 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     assert res7[-1].get("role") == "developer"
     assert str(res7[-1].get("content") or "").startswith("<task_state>")
 
-    # Phase 4: Next batch compacts Step 6 -> Early untouched prefix BEFORE Step 6 (Step 1..Step 5) stays byte-identical!
+    # Phase 4: Next batch compacts Step 6 -> Early non-adjacent prefix BEFORE Span 4–5
+    # (Step 1 raw, Step 2 <belief_graph>, Step 3 raw) stays byte-identical, while adjacent
+    # Steps 4–5 and newly folded Step 6 immediately coalesce into Steps 4–6!
     mem.backend.memory_action = {
         "decision": "compact",
         "newly_compacted_step_ids": [6],
@@ -499,17 +501,35 @@ async def test_semantic_targeted_inplace_non_contiguous_compaction_and_prefix_ca
     }
     h8 = [*h7, *step(7)]
     res8 = await mem.prepare(h8)
-    step6_idx_in_res7 = next(
+    span45_idx_in_res7 = next(
         i for i, m in enumerate(res7)
-        if m.get("role") == "assistant" and m.get("tool_calls", [{}])[0].get("id") == "call-5-0"
+        if m.get("role") == "user" and "## Steps 4–5" in str(m.get("content") or "")
     )
-    assert res8[:step6_idx_in_res7] == res7[:step6_idx_in_res7]
+    assert res8[:span45_idx_in_res7] == res7[:span45_idx_in_res7]
+    assert "## Steps 4–6 (Consolidated Belief Subgraphs)" in str(res8[span45_idx_in_res7].get("content") or "")
     assert res8[-1].get("role") == "developer"
     assert str(res8[-1].get("content") or "").startswith("<task_state>")
 
+    # Phase 4b: Once hot Step 3 also settles ([2, 3, 4, 5, 6]), the two spans immediately coalesce into Steps 2–6!
+    mem.backend.memory_action = {
+        "decision": "compact",
+        "newly_compacted_step_ids": [3],
+        "compacted_step_ids": [2, 3, 4, 5, 6],
+        "reason": "Step 3 settled; merge contiguous span 2..6",
+    }
+    h9 = [*h8, *step(8)]
+    res9 = await mem.prepare(h9)
+    bg_blocks_9 = [
+        str(m.get("content") or "")
+        for m in res9
+        if m.get("role") == "user" and str(m.get("content") or "").startswith("<belief_graph>")
+    ]
+    assert len(bg_blocks_9) == 1
+    assert bg_blocks_9[0].startswith("<belief_graph>\n## Steps 2–6 (Consolidated Belief Subgraphs)\n")
+
     # Phase 5: Reloading from persisted state.json restores targeted_compacted_steps
     mem_reloaded = BCGMemory(mem.settings, tmp_path, "scope-semantic_targeted", backend=mem.backend, render_style="v1")
-    assert mem_reloaded._targeted_compacted_steps == {2, 4, 5, 6}
+    assert mem_reloaded._targeted_compacted_steps == {2, 3, 4, 5, 6}
 
 
 @pytest.mark.asyncio
@@ -1213,4 +1233,222 @@ async def test_semantic_targeted_window_folds_raw_steps_before_dropping_belief_g
     assert {1, 2}.issubset(mem._targeted_compacted_steps)
     assert len(mem._targeted_compacted_steps) > 2  # oversized raw steps 3..5 folded automatically
     joined_wire = "\n".join(str(m.get("content") or "") for m in wire_msgs)
-    assert "## Step 1\n" in joined_wire and "## Step 2\n" in joined_wire
+    assert "(Step 1)" in joined_wire and "(Step 2)" in joined_wire
+    assert "Consolidated Belief Subgraphs" in joined_wire
+
+
+def test_scheme_a_four_layer_thematic_span_consolidation_fidelity() -> None:
+    """Verify 4-layer pure-graph-topology consolidation: deliverable clustering, number-safe
+    time-series preservation, zero hard cap (>110 facts), syntheses + depends_on, indented
+    + supplements corroborations, side-by-side ⚠ Contradiction pairs (intra- and cross-span),
+    multiline calculations, span-wide first-use [Sx url] dedup, and Retrieval & Source Ledger.
+    """
+    from workflows.stateful_react_agent.bcg.routes import _render_consolidated_span_block
+
+    nodes: dict[int, dict] = {
+        1: {"id": 1, "role": "user", "task_role": "task", "belief": "Analyze lithium supply & fiscal subsidies 2019-2023."},
+        # Step 1: initial search + fetch S1 + time-series row 2019 + dead-end paywall fetch
+        10: {"id": 10, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_search",
+             "tool_call_id": "tc_s1", "tool_arguments": {"query": "global lithium carbonate output 2019 2021 USGS"},
+             "belief": 'web_search "global lithium carbonate output 2019 2021 USGS"'},
+        11: {"id": 11, "role": "tool", "task_role": "evidence", "tool_name": "web_search", "tool_call_id": "tc_s1",
+             "source_url": "https://unfetched-snippet.example.org/li",
+             "belief": "Preliminary trade association estimate put 2021 global lithium output at 410 kt LCE."},
+        12: {"id": 12, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
+             "tool_call_id": "tc_f1", "tool_arguments": {"url": "https://pubs.usgs.gov/mcs2023.pdf"},
+             "belief": 'web_fetch "https://pubs.usgs.gov/mcs2023.pdf"'},
+        13: {"id": 13, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f1",
+             "source_cache": {"source_id": "S1", "url": "https://pubs.usgs.gov/mcs2023.pdf"},
+             "entities": ["USGS", "Lithium Carbonate"],
+             "belief": "In 2019, global lithium carbonate output reached 310 kt LCE [S1 https://pubs.usgs.gov/mcs2023.pdf]."},
+        14: {"id": 14, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
+             "tool_call_id": "tc_dead", "tool_arguments": {"url": "https://paywall.market.example/report"},
+             "belief": 'web_fetch "https://paywall.market.example/report"'},
+        15: {"id": 15, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_dead",
+             "belief": "[BLOCKED] Source is unavailable for this task."},
+        # Step 2: read_source S1 -> 2021 row (shares 85% words with B13, differs ONLY in numbers 2021 & 490!)
+        # + true verbatim duplicate of B13 + corroboration from S2 + contradiction vs B11
+        20: {"id": 20, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "read_source",
+             "tool_call_id": "tc_r1", "tool_arguments": {"source_id": "S1", "start_line": 40, "end_line": 120},
+             "belief": "read_source S1 L40-120"},
+        21: {"id": 21, "role": "tool", "task_role": "evidence", "tool_name": "read_source", "tool_call_id": "tc_r1",
+             "source_cache": {"source_id": "S1", "url": "https://pubs.usgs.gov/mcs2023.pdf"},
+             "entities": ["USGS", "Lithium Carbonate"],
+             "belief": "In 2021, global lithium carbonate output reached 490 kt LCE [S1 https://pubs.usgs.gov/mcs2023.pdf]."},
+        22: {"id": 22, "role": "tool", "task_role": "evidence", "tool_name": "read_source", "tool_call_id": "tc_r1",
+             "source_cache": {"source_id": "S1", "url": "https://pubs.usgs.gov/mcs2023.pdf"},
+             "entities": ["USGS", "Lithium Carbonate"],
+             "belief": "In 2019, global lithium carbonate output reached 310 kt LCE [S1 https://pubs.usgs.gov/mcs2023.pdf]."},
+        23: {"id": 23, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
+             "tool_call_id": "tc_f2", "tool_arguments": {"url": "https://iea.org/critical-minerals-2023"},
+             "belief": 'web_fetch "https://iea.org/critical-minerals-2023"'},
+        24: {"id": 24, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f2",
+             "source_cache": {"source_id": "S2", "url": "https://iea.org/critical-minerals-2023"},
+             "entities": ["IEA", "Lithium Carbonate"],
+             "belief": "IEA confirms brine-plus-spodumene refined supply hit 492 kt LCE in 2021 [S2 https://iea.org/critical-minerals-2023]."},
+        # Step 3: Second deliverable (fiscal subsidies) + cross-span contradiction against uncompacted Step 6 node B900 + Python table + Synthesis
+        30: {"id": 30, "role": "assistant", "task_role": "conclusion",
+             "entities": ["USGS", "IEA", "Lithium Carbonate"],
+             "belief": "The assistant concludes that official USGS/IEA series establish a 58.1% expansion in global lithium supply from 2019 to 2021."},
+        31: {"id": 31, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "web_fetch",
+             "tool_call_id": "tc_f3", "tool_arguments": {"url": "https://mof.gov.cn/ev-subsidy-2022"},
+             "belief": 'web_fetch "https://mof.gov.cn/ev-subsidy-2022"'},
+        32: {"id": 32, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch", "tool_call_id": "tc_f3",
+             "source_cache": {"source_id": "S3", "url": "https://mof.gov.cn/ev-subsidy-2022"},
+             "entities": ["NEV Subsidy", "MOF"],
+             "belief": "MOF 2022 circular reduced central NEV purchase subsidy rates by 30% year-on-year [S3 https://mof.gov.cn/ev-subsidy-2022]."},
+        33: {"id": 33, "role": "assistant", "extraction_method": "rule_tool_call", "tool_name": "run_python_code",
+             "tool_call_id": "tc_py", "tool_arguments": {"code": "compute_cagr()"},
+             "belief": 'run_python_code "compute_cagr()"'},
+        34: {"id": 34, "role": "tool", "task_role": "evidence", "extraction_method": "rule_tool_result",
+             "tool_name": "run_python_code", "tool_call_id": "tc_py",
+             "entities": ["Lithium Carbonate"],
+             "belief": "The run_python_code tool returned:\nYear | Output_kt | YoY\n2019 | 310.0 | -\n2021 | 490.0 | +58.1%"},
+        # Uncompacted raw Step 6 node for cross-span contradiction test
+        900: {"id": 900, "role": "tool", "task_role": "evidence", "tool_name": "web_fetch",
+              "belief": "Municipal pilot cities added a local 10,000 RMB replacement voucher offsetting central phase-out."},
+    }
+    # Add 105 distinct quantitative facts in Step 4 to prove ZERO max_facts=90 hard truncation!
+    step4_ids: list[int] = []
+    for k in range(105):
+        nid = 100 + k
+        nodes[nid] = {
+            "id": nid,
+            "role": "tool",
+            "task_role": "evidence",
+            "extraction_method": "compact_llm_body_result",
+            "tool_name": "read_source",
+            "source_cache": {"source_id": "S3", "url": "https://mof.gov.cn/ev-subsidy-2022"},
+            "entities": ["NEV Subsidy"],
+            "belief": f"Prefecture_{k} disbursed {120 + k * 3.5:.1f} million RMB in 2022 NEV settlement batch {k + 1} [S3 https://mof.gov.cn/ev-subsidy-2022].",
+        }
+        step4_ids.append(nid)
+
+    grouped = {
+        1: [10, 11, 12, 13, 14, 15],
+        2: [20, 21, 22, 23, 24],
+        3: [30, 31, 32, 33, 34],
+        4: step4_ids,
+        6: [900],
+    }
+    node_steps = {nid: s for s, nids in grouped.items() for nid in nids}
+    rels = [
+        # Intra-theme contradiction: official USGS B21 contradicts preliminary snippet B11
+        {"id": 1, "from_id": 21, "to_id": 11, "type": "contradicts", "note": "Official USGS final survey (490 kt, incl. brine/spodumene) revises preliminary trade estimate (410 kt)."},
+        # Cross-source corroboration: IEA B24 supplements USGS B21
+        {"id": 2, "from_id": 24, "to_id": 21, "type": "supplements", "note": "Independent IEA refining balance corroborates ~490 kt."},
+        # Synthesis B30 depends on B13 and B21
+        {"id": 3, "from_id": 30, "to_id": 13, "type": "depends_on", "note": "2019 baseline"},
+        {"id": 4, "from_id": 30, "to_id": 21, "type": "depends_on", "note": "2021 endpoint"},
+        # Cross-span contradiction from B32 to raw Step 6 node B900
+        {"id": 5, "from_id": 32, "to_id": 900, "type": "contradicts", "note": "Central subsidy cut vs local municipal voucher offset"},
+    ]
+    snapshot = {
+        "nodes": list(nodes.values()),
+        "relations": rels,
+        "task_state": {
+            "version": 4,
+            "organized": {
+                "version": 1,
+                "deliverables": [
+                    {"item": "Global Lithium Output Trajectory (2019–2021)", "status": "strong", "evidence_ids": [13, 21]},
+                    {"item": "Fiscal NEV Subsidy Phase-Out & Regional Settlements", "status": "partial", "evidence_ids": [32]},
+                ],
+            },
+        },
+    }
+
+    block, kept_nids, kept_rids, absorbed_nids = _render_consolidated_span_block(
+        [1, 2, 3, 4],
+        grouped,
+        nodes,
+        rels,
+        snapshot,
+        node_steps=node_steps,
+    )
+
+    assert block.startswith("<belief_graph>\n## Steps 1–4 (Consolidated Belief Subgraphs)\n")
+    # Layer 1: Deliverable-clustered thematic headers
+    assert "### Theme 1: Global Lithium Output Trajectory (2019–2021)" in block
+    assert "### Theme 2: Fiscal NEV Subsidy Phase-Out &amp; Regional Settlements" in block
+    # Number-safe time series: BOTH 2019/310 kt [B13] AND 2021/490 kt [B21] survive, while exact duplicate [B22] is absorbed!
+    assert 13 in kept_nids and 21 in kept_nids
+    assert 22 not in kept_nids and 22 in absorbed_nids
+    # Zero hard cap: all 105 prefecture rows survive 100%!
+    assert all((100 + k) in kept_nids for k in range(105))
+    assert "Prefecture_0 disbursed 120.0 million RMB" in block
+    assert "Prefecture_104 disbursed 484.0 million RMB" in block
+    # Layer 2: Synthesis with stripped self-report prefix + depends_on, side-by-side intra-span contradiction,
+    # indented + supplements corroboration, cross-span contradiction snippet, and multiline calculation table!
+    assert "[B30] [Synthesis, Step 3] Official USGS/IEA series establish a 58.1% expansion" in block
+    assert "depends_on [B13] (Step 1)" in block
+    assert "- ⚠ Contradiction ([B21] vs [B11]): Official USGS final survey" in block
+    assert "+ [B24] (Step 2, supplements [B21]) IEA confirms" in block
+    assert 'contradicts [B900] (Step 6): Central subsidy cut vs local municipal voucher offset — vs [B900]: "Municipal pilot cities added a local 10,000 RMB' in block
+    assert "Year | Output_kt | YoY\n    2019 | 310.0 | -\n    2021 | 490.0 | +58.1%" in block or "Year | Output_kt | YoY\n  2019 | 310.0 | -" in block
+    # Layer 3: First-use full [Sx url] preserved once per Sx, subsequent uses compact [Sx]; unfetched snippet URL excluded!
+    assert block.count("https://pubs.usgs.gov/mcs2023.pdf") == 1
+    assert block.count("https://mof.gov.cn/ev-subsidy-2022") == 1
+    assert block.count("[S3]") >= 100
+    assert "unfetched-snippet.example.org" not in block
+    # Layer 4: Compact bottom Retrieval & Source Ledger with cached sources, executed search, and dead-end blocked fetch
+    assert "### Retrieval & Source Ledger (Steps 1–4 — already executed, do not repeat)" in block
+    assert "S1 (pubs.usgs.gov; fetched, read L40-120)" in block
+    assert '"global lithium carbonate output 2019 2021 USGS"' in block
+    assert 'web_fetch "https://paywall.market.example/report" (blocked)' in block
+    assert set(kept_rids) == {1, 2, 3, 4, 5}
+
+
+@pytest.mark.asyncio
+async def test_consolidated_span_supports_step_granular_window_floor_trimming(tmp_path) -> None:
+    """When all foldable steps are already consolidated in one span (Steps 1–7) and an extreme
+    wire budget forces omitting oldest compacted steps, WindowRequest trims step-by-step from
+    the front of the span (e.g., Steps 3–7) rather than dropping the entire 1–7 span at once.
+    """
+    from workflows.stateful_react_agent.bcg.window import WindowLimits
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=50000)
+    orig_push = mem.backend.push
+
+    async def push_all_folded(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        snap = await orig_push(problem_id, turns)
+        for n in snap["nodes"]:
+            if n.get("role") == "tool":
+                n["belief"] = f"Unique quantitative cohort_{n['id']} benchmark result = {n['id'] * 17}.4 units. " + ("detail_token " * 55)
+        tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
+        snap.setdefault("task_state", {})["organized"] = {
+            "version": 1,
+            "as_of_node_id": 999,
+            "assistant_turns": 8,
+            "deliverables": [{"item": "Cohort metrics", "status": "partial", "evidence_ids": tool_nids[-2:]}],
+            "memory_action": {
+                "decision": "compact",
+                "newly_compacted_step_ids": [1, 2, 3, 4, 5, 6, 7],
+                "compacted_step_ids": [1, 2, 3, 4, 5, 6, 7],
+                "reason": "Fold 1..7",
+            },
+        }
+        return snap
+
+    mem.backend.push = push_all_folded
+    h8 = history(8)
+    # Full unfiltered projection has Steps 1–7 consolidated
+    full_proj = await mem.prepare(h8)
+    full_bg = [str(m.get("content") or "") for m in full_proj if str(m.get("content") or "").startswith("<belief_graph>")]
+    assert len(full_bg) == 1 and "## Steps 1–7" in full_bg[0]
+    untrimmed_Msgs, untrimmed_win = await mem.prepare_window(
+        h8, tail=[], tools=None, limits=WindowLimits(max_input=50000, default_output=256), max_tokens=256
+    )
+    assert untrimmed_win is not None and untrimmed_win.floor == 0
+    # Choose a tight cap slightly below untrimmed_win.tokens so 1..3 steps trim off the front, keeping the suffix span!
+    tight_cap = untrimmed_win.tokens - 250
+    wire_msgs, tight_win = await mem.prepare_window(
+        h8, tail=[], tools=None, limits=WindowLimits(max_input=tight_cap, default_output=256), max_tokens=256
+    )
+    assert tight_win is not None
+    assert 0 < tight_win.floor < 7
+    wire_bg = [str(m.get("content") or "") for m in wire_msgs if str(m.get("content") or "").startswith("<belief_graph>")]
+    assert len(wire_bg) == 1
+    expected_start = tight_win.floor + 1
+    expected_heading = f"## Steps {expected_start}–7" if expected_start < 7 else "## Step 7"
+    assert expected_heading in wire_bg[0]

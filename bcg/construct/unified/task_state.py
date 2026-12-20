@@ -1665,12 +1665,17 @@ def _render_organized_task_state(
         if has_compacted_steps
         else ""
     )
+    blocks_ref = (
+        "`## Steps A–B` / `## Step K` blocks and `(raw)` turns above"
+        if has_compacted_steps
+        else "`(raw)` turns above"
+    )
     guide_body = (
         "IMPORTANT: Each deliverable below indexes relevant findings across steps. Treat this block as your "
-        "thematic navigation map and analytical spine — read the `## Step K` blocks and `(raw)` turns above "
-        "first for exact figures, conditions, quotes, and tables; when finer original text or full tables are "
-        "needed, inspect cached documents (`->Sx` / `/sources/Sx.txt`) directly via `read_source`, "
-        f"`find_in_source`, or `run_python_code`{recover_clause} rather than relying solely on summaries here. "
+        f"thematic navigation map and analytical spine — read the {blocks_ref} first for exact figures, "
+        "conditions, quotes, and tables; when finer original text or full tables are needed, inspect cached "
+        f"documents (`->Sx` / `/sources/Sx.txt`) directly via `read_source`, `find_in_source`, or `run_python_code`{recover_clause} "
+        "rather than relying solely on summaries here. "
         "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, or unread "
         "primary sources remain open; once core evidence is well covered, synthesize clear causal mechanisms, "
         "structural trends, and comparative conclusions from high- and externally sourced medium-confidence findings "

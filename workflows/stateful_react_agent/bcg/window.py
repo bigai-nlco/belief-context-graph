@@ -177,7 +177,14 @@ class WindowRequest:
 
     @property
     def steps(self) -> list[int]:
-        return [b["agent_step"] for b in self.details["compacted_messages"]]
+        out: list[int] = []
+        for b in self.details["compacted_messages"]:
+            span_steps = b.get("agent_steps")
+            if isinstance(span_steps, list) and span_steps:
+                out.extend(s for s in span_steps if type(s) is int)
+            elif type(b.get("agent_step")) is int:
+                out.append(b["agent_step"])
+        return out
 
     def _apply(self, result: Projection, floor: int) -> None:
         messages, self.details = result
