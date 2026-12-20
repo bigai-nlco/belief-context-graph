@@ -226,7 +226,7 @@ class BCGSettings:
     ingest_chunk_turns: int = 0
     expose_recover_tool: bool = True
     task_contract_placement: str = "user"
-    epistemic_finalization_audit: bool = True
+    epistemic_finalization_audit: bool = False
 
     @property
     def graph_budget(self) -> int | None:
@@ -336,7 +336,7 @@ class BCGSettings:
             epistemic_finalization_audit=parse_bool_flag(
                 cfg.get(
                     "epistemic_finalization_audit",
-                    os.environ.get("BCG_EPISTEMIC_FINALIZATION_AUDIT", True),
+                    os.environ.get("BCG_EPISTEMIC_FINALIZATION_AUDIT", False),
                 ),
                 name="BCG_EPISTEMIC_FINALIZATION_AUDIT",
             ),

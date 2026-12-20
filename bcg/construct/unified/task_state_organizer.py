@@ -472,13 +472,13 @@ def collect_organizer_candidates(
     )
     epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
 
-    # Incremental-first bounded pool (56 slots): guarantee newly added findings and
-    # conflict-tainted conclusions are never squeezed out, while preserving cited evidence.
-    if len(dedup_findings) > 56:
-        new_ids = [i for i in dedup_findings if i > prev_as_of][-32:]
+    # Incremental-first bounded pool (64..128 slots): guarantee newly added findings and
+    # conflict-tainted conclusions are never squeezed out, while preserving cited and multi-entity evidence.
+    if len(dedup_findings) > 64:
+        new_ids = [i for i in dedup_findings if i > prev_as_of][-36:]
         tainted_ids = [i for i in dedup_findings if epistemic.get(i, {}).get("tainted_by_conflicts")][-8:]
         keep_set = set(new_ids) | set(tainted_ids)
-        remaining = max(0, 96 - len(keep_set))
+        remaining = max(0, 128 - len(keep_set))
         if remaining > 0:
             older = [i for i in dedup_findings if i not in keep_set]
             ranked_older = sorted(
@@ -487,6 +487,7 @@ def collect_organizer_candidates(
                     i in prev_cited,
                     epistemic.get(i, {}).get("tier") == "high",
                     nodes[i]["task_role"] == "conclusion",
+                    len(nodes[i].get("entities") or ()) >= 2,
                     bool(_CONCRETE_LEAD_RE.search(str(nodes[i].get("belief") or ""))),
                     nodes[i].get("role") == "tool",
                     i,
@@ -1096,7 +1097,7 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "## CORE EPISTEMIC & OPERATIONAL PRINCIPLES",
         "- **Rigorous Closure (`\"strong\"` vs `\"partial\"`)**: Mark a deliverable `\"strong\"` ONLY when:",
         "  (a) every requested sub-dimension, entity/cohort, temporal bound, and strict eligibility qualifier in `ROOT` for that deliverable is explicitly verified (never inferred from surface snippets alone);",
-        "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict;",
+        "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict (for macro/industry/multi-year statistics or cross-entity comparisons, do not settle on a single secondary aggregator or search snippet alone without fetching/checking an accessible primary official agency, standard, filing, or original study — EXCEPT for a specific single study/statute/consensus definition, an entity's own official documentation or `>= 2` consistent independent sources, or when the official host already failed/403 `>= 2` times);",
         "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`); and",
         "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
         "  Otherwise keep `\"partial\"` and name the highest-value open check.",
