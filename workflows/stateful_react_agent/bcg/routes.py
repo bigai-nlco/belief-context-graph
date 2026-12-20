@@ -107,21 +107,8 @@ def _clean_text(node: dict[str, Any]) -> str:
     return escape(" ".join(raw.split()), quote=False)
 
 
-_CJK_RUN_RE = re.compile(r"^[\u4e00-\u9fff]+$")
-
-
 def _node_tokens(text: str) -> set[str]:
-    out: set[str] = set()
-    for w in _TOKEN_RE.findall(text):
-        low = w.lower()
-        if low in _STOP:
-            continue
-        if _CJK_RUN_RE.match(low) and len(low) >= 3:
-            for idx in range(len(low) - 1):
-                out.add(low[idx : idx + 2])
-        else:
-            out.add(low)
-    return out
+    return {w.lower() for w in _TOKEN_RE.findall(text) if w.lower() not in _STOP}
 
 
 def _dedup_node_ids(
@@ -2276,17 +2263,9 @@ def project_semantic_targeted(
         omit_through=omit_through,
         step_block_style=step_block_style,
     )
-    absorbed_nodes: list[int] = [
-        nid
-        for snum in step_nums
-        if snum > omit_through
-        for nid in grouped.get(snum, ())
-    ]
-
     # Deduplicate any finding (assistant or tool) already visible in compacted <belief_graph>
-    # span blocks (including absorbed near-duplicates) OR verbatim in uncompacted raw steps;
-    # only genuinely omitted steps (<= omit_through) resurface in <task_state>.
-    visible_all_nodes = set(visible_nodes) | set(absorbed_nodes)
+    # blocks OR verbatim in uncompacted raw steps; only genuinely omitted steps resurface in <task_state>.
+    visible_all_nodes = set(visible_nodes)
     for snum, s_nids in grouped.items():
         if snum not in evicted_set:
             visible_all_nodes.update(s_nids)

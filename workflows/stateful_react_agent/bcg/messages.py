@@ -142,6 +142,7 @@ _THINKING_TAG_RE = re.compile(r"<thinking>\s*(.*?)\s*</thinking>", flags=re.S)
 _TRUNCATION_REMINDER_PREFIX = (
     "[system reminder] Your previous reply hit the output token limit and was cut off mid-sentence."
 )
+_BCG_AUDIT_NUDGE_PREFIX = "<bcg_finalization_audit>"
 
 
 def _stitched_assistant_text(segments: list[Message]) -> str:
@@ -181,23 +182,35 @@ def is_truncation_continuation_nudge(message: Message) -> bool:
     return txt.startswith(_TRUNCATION_REMINDER_PREFIX)
 
 
+def is_bcg_finalization_audit_nudge(message: Message) -> bool:
+    """True when ``message`` is BCGObserver's one-shot pre-finalization epistemic audit."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    if message.get("bcg_origin") == "user":
+        return False
+    try:
+        txt = text_content(message.get("content")).lstrip()
+    except UnsupportedHistory:
+        return False
+    return txt.startswith(_BCG_AUDIT_NUDGE_PREFIX)
+
+
 def split_truncation_continuation_tail(
     messages: list[Message],
 ) -> tuple[list[Message], list[Message], list[int]]:
-    """Split an active in-flight truncation-continuation suffix off ``messages``.
+    """Split an active in-flight truncation-continuation or epistemic-audit suffix off ``messages``.
 
-    While the loop is still mid-continuation (``messages`` ends with one or more
-    ``(tool-free assistant partial, truncation continuation reminder)`` pairs),
-    graph ingestion and step compaction must stay frozen at ``messages[:cut]``
-    so raw working sources do not vanish mid-sentence and ``<task_state>`` is not
-    re-injected after the continuation prompt.
+    While the loop is mid-continuation or reviewing a pre-finalization draft
+    (``messages`` ends with ``(tool-free assistant reply, continuation/audit nudge)``),
+    graph ingestion stays frozen at ``messages[:cut]`` so ``<task_state>`` sits
+    cleanly before the draft/continuation pair without polluting the graph.
     """
     cut = len(messages)
     while cut >= 2:
         m_nudge = messages[cut - 1]
         m_asst = messages[cut - 2]
         if (
-            is_truncation_continuation_nudge(m_nudge)
+            (is_truncation_continuation_nudge(m_nudge) or is_bcg_finalization_audit_nudge(m_nudge))
             and isinstance(m_asst, dict)
             and m_asst.get("role") == "assistant"
             and not tool_calls(m_asst)
@@ -279,7 +292,7 @@ def is_human_user_message(message: Message, *, explicit_provenance: bool = False
     origin = message.get("bcg_origin")
     if origin in {"agent_report", "runtime_nudge"} or message.get("transient"):
         return False
-    if is_truncation_continuation_nudge(message):
+    if is_truncation_continuation_nudge(message) or is_bcg_finalization_audit_nudge(message):
         return False
     return origin == "user" if explicit_provenance else True
 
@@ -335,9 +348,21 @@ def _parse_history(
                     and not steps[-1].calls
                 ):
                     pending_cont_nudge_idx = index
+                    nudges.append(index)
+                elif (
+                    is_bcg_finalization_audit_nudge(message)
+                    and steps
+                    and not steps[-1].calls
+                ):
+                    # Superseded pre-audit draft when the agent subsequently resumed tool calls:
+                    # keep out of graph ingestion so plan.turns stays strictly prefix-monotonic.
+                    pending_cont_nudge_idx = None
+                    draft_step = steps.pop()
+                    nudges.extend(draft_step.indices)
+                    nudges.append(index)
                 else:
                     pending_cont_nudge_idx = None
-                nudges.append(index)
+                    nudges.append(index)
         else:
             assistant_text(message)  # validate without touching provider blocks
             calls = tool_calls(message)

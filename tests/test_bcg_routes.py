@@ -1461,3 +1461,174 @@ async def test_consolidated_span_supports_step_granular_window_floor_trimming(tm
     expected_start = tight_win.floor + 1
     assert len(wire_bg) == 7 - tight_win.floor
     assert f"## Step {expected_start}" in wire_bg[0] and "## Step 7" in wire_bg[-1]
+
+
+@pytest.mark.asyncio
+async def test_bcg_epistemic_finalization_audit_direct_revision_and_tool_resumption(tmp_path) -> None:
+    """Verify BCGObserver one-shot Epistemic Finalization Audit across Path B (direct upgraded final
+    response with zero extra graph ingestion), Path A (targeted tool resumption preserving strict
+    prefix monotonicity), and truncation-continuation exclusion.
+    """
+    from frontier_agent.core.loop_types import TurnContext
+    from workflows.stateful_react_agent.bcg.runtime import BCGObserver
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=50000)
+    push_calls: list[list[dict[str, str]]] = []
+    orig_push = mem.backend.push
+
+    async def tracked_push(problem_id: str, turns: list[dict[str, str]]) -> dict:
+        push_calls.append(list(turns))
+        snap = await orig_push(problem_id, turns)
+        tool_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "tool"]
+        call_nids = [n["id"] for n in snap["nodes"] if n.get("extraction_method") == "rule_tool_call"]
+        if len(tool_nids) >= 3:
+            # Attach S1 (inspected, uncited), S2 (truncated preview unread), and unreflected 11/16/2022 figure
+            snap["nodes"][0]["extraction_method"] = snap["nodes"][0].get("extraction_method")
+            for k, tnid in enumerate(tool_nids[:3]):
+                for n in snap["nodes"]:
+                    if n["id"] == tnid:
+                        if k == 0:
+                            n["belief"] = "Artemis I launched on 11/16/2022 and arrived on 11/21/2022."
+                            n["source_cache"] = {
+                                "source_id": "S1",
+                                "url": "https://www.nasa.gov/artemis-1-report",
+                                "total_lines": 140,
+                                "preview_truncated": True,
+                            }
+                        elif k == 1:
+                            n["tool_name"] = "read_source"
+                            n["belief"] = "Read lines 1-80 of S1 confirming Orion heat-shield telemetry."
+                            n["source_cache"] = {
+                                "source_id": "S1",
+                                "url": "https://www.nasa.gov/artemis-1-report",
+                                "tool_name": "read_source",
+                            }
+                        else:
+                            n["belief"] = "Preview of CNSA Chang'e-8 lunar south pole station roadmap."
+                            n["source_cache"] = {
+                                "source_id": "S2",
+                                "url": "https://www.cnsa.gov.cn/change8-plan",
+                                "total_lines": 220,
+                                "preview_truncated": True,
+                            }
+            asst_nids = [n["id"] for n in snap["nodes"] if n.get("role") == "assistant"]
+            if asst_nids:
+                for n in snap["nodes"]:
+                    if n["id"] == asst_nids[0]:
+                        n["extraction_method"] = "rule_tool_call"
+                        n["belief"] = 'read_source(source_id="S1", start_line=1, max_lines=80)'
+            snap["relations"] = [
+                {
+                    "id": 1,
+                    "from_id": tool_nids[0],
+                    "to_id": tool_nids[2],
+                    "type": "contradicts",
+                    "note": "Timeline discrepancy on south-pole base readiness",
+                }
+            ]
+            snap.setdefault("task_state", {})["organized"] = {
+                "version": 1,
+                "as_of_node_id": 999,
+                "assistant_turns": 4,
+                "deliverables": [
+                    {
+                        "item": "Compare Artemis and Chang'e timelines",
+                        "status": "partial",
+                        "missing_detail": "Verify Chang'e-8 landing site in S2",
+                        "evidence_ids": [tool_nids[0], tool_nids[2]],
+                    }
+                ],
+                "backbone_finding_ids": [tool_nids[0]],
+                "memory_action": {
+                    "decision": "compact",
+                    "newly_compacted_step_ids": [1, 2],
+                    "compacted_step_ids": [1, 2],
+                    "reason": "Fold early search steps",
+                },
+            }
+        return snap
+
+    mem.backend.push = tracked_push
+    observer = BCGObserver(mem)
+
+    msgs = history(4)
+    meta: dict[str, object] = {}
+    ctx_pre = TurnContext(
+        turn=4, max_turns=20, task_id="t1", role_id="main",
+        ai_text="", thinking="", tool_calls=[], messages=msgs, usage=None, metadata=meta,
+    )
+    await observer.on_before_llm(ctx_pre)
+    pushes_before_draft = len(push_calls)
+    assert pushes_before_draft >= 1
+
+    # 1. Truncation safety: finish_reason="length" must NEVER trigger epistemic audit
+    draft_txt = "Comprehensive first draft covering lunar exploration programs in detail. " * 4
+    msgs_trunc = [*msgs, {"role": "assistant", "content": draft_txt}]
+    ctx_len = TurnContext(
+        turn=5, max_turns=20, task_id="t1", role_id="main",
+        ai_text=draft_txt, thinking="", tool_calls=[], messages=msgs_trunc,
+        usage={"prompt_tokens": 12000}, metadata=meta, finish_reason="length",
+    )
+    assert await observer.on_llm_response(ctx_len) is None
+
+    # 2. First normal tool-free draft triggers <bcg_finalization_audit> with graph-grounded diff signals
+    msgs_draft = [*msgs, {"role": "assistant", "content": draft_txt}]
+    ctx_draft = TurnContext(
+        turn=5, max_turns=20, task_id="t1", role_id="main",
+        ai_text=draft_txt, thinking="", tool_calls=[], messages=msgs_draft,
+        usage={"prompt_tokens": 12000}, metadata=meta, finish_reason="stop",
+    )
+    interv = await observer.on_llm_response(ctx_draft)
+    assert interv is not None and interv.continue_to_next_turn is True
+    assert len(interv.inject_messages) == 1
+    audit_msg = interv.inject_messages[0]
+    assert audit_msg.startswith("<bcg_finalization_audit>")
+    assert "[partial] D1: Compare Artemis and Chang'e timelines" in audit_msg
+    assert "S2 (220 lines," in audit_msg
+    assert "https://www.nasa.gov/artemis-1-report" in audit_msg
+    assert "11/16/2022" in audit_msg
+    assert "contradicts" in audit_msg or "Timeline discrepancy" in audit_msg
+
+    # Path B: prepare on [...msgs, draft, audit_nudge] makes ZERO backend.push calls and keeps <task_state> before draft
+    msgs_after_audit = [*msgs_draft, {"role": "user", "content": audit_msg}]
+    ctx_rev_pre = TurnContext(
+        turn=5, max_turns=20, task_id="t1", role_id="main",
+        ai_text="", thinking="", tool_calls=[], messages=msgs_after_audit, usage=None, metadata=meta,
+    )
+    await observer.on_before_llm(ctx_rev_pre)
+    assert len(push_calls) == pushes_before_draft
+    proj_rev = await mem.prepare(msgs_after_audit, record=False)
+    ts_positions = [i for i, m in enumerate(proj_rev) if str(m.get("content") or "").startswith("<task_state>")]
+    assert len(ts_positions) == 1
+    assert ts_positions[0] == len(proj_rev) - 3  # right before (draft, <bcg_finalization_audit>)!
+
+    # Second tool-free response finishes cleanly (one-shot audit returns None)
+    upgraded_txt = draft_txt + "\nArtemis I launched 11/16/2022 (https://www.nasa.gov/artemis-1-report)."
+    msgs_final = [*msgs_after_audit, {"role": "assistant", "content": upgraded_txt}]
+    ctx_final = TurnContext(
+        turn=5, max_turns=20, task_id="t1", role_id="main",
+        ai_text=upgraded_txt, thinking="", tool_calls=[], messages=msgs_final,
+        usage={"prompt_tokens": 13500}, metadata=meta, finish_reason="stop",
+    )
+    assert await observer.on_llm_response(ctx_final) is None
+
+    # Path A: if instead of stopping directly, the agent issued a targeted tool call after <bcg_finalization_audit>,
+    # backend.push receives strictly prefix-monotonic turns WITHOUT the superseded pre-audit draft!
+    msgs_resumed = [
+        *msgs_after_audit,
+        {
+            "role": "assistant",
+            "content": "Reading S2 before finalizing.",
+            "tool_calls": [{"id": "call_s2", "name": "read_source", "args": {"source_id": "S2"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_s2", "content": "Chang'e-8 targets Leibnitz Beta plateau."},
+    ]
+    prev_ack_len = len(mem.acknowledged)
+    await mem.prepare(msgs_resumed, record=False)
+    assert len(push_calls) == pushes_before_draft + 1
+    latest_turns = push_calls[-1]
+    assert len(latest_turns) == 2  # strictly incremental delta (assistant tool_call + tool_result only)
+    assert len(mem.acknowledged) == prev_ack_len + 2
+    assert all(draft_txt not in t.get("content", "") for t in mem.acknowledged)
+    assert any("Chang'e-8 targets Leibnitz Beta plateau." in t.get("content", "") for t in latest_turns)
+

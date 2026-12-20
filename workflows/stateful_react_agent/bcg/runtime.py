@@ -17,15 +17,31 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from bcg.construct.unified.task_state import READABLE_VERSIONS
-from frontier_agent.core.loop_types import AgentLoopResult, BaseObserver, ToolResult, TurnContext
+from bcg.construct.unified.task_state import (
+    READABLE_VERSIONS,
+    _clean_display_url,
+    _display,
+    _task_node_view,
+    collect_cached_sources,
+    collect_substantive_conflicts,
+)
+from frontier_agent.core.loop_types import (
+    AgentLoopResult,
+    BaseObserver,
+    Intervention,
+    ToolResult,
+    TurnContext,
+)
 from frontier_agent.core.messages import Message, system_msg
+from frontier_agent.core.runtime.loop._response import extract_final_content
 from frontier_agent.core.tool import Tool, tool
 
 from .client import DecisionGraphError, GraphBackend, GraphError, HttpGraphBackend
 from .messages import (
     Projection,
     UnsupportedHistory,
+    is_bcg_finalization_audit_nudge,
+    is_truncation_continuation_nudge,
     partition,
     split_truncation_continuation_tail,
     xml_json,
@@ -210,6 +226,7 @@ class BCGSettings:
     ingest_chunk_turns: int = 0
     expose_recover_tool: bool = True
     task_contract_placement: str = "user"
+    epistemic_finalization_audit: bool = True
 
     @property
     def graph_budget(self) -> int | None:
@@ -316,6 +333,13 @@ class BCGSettings:
             task_contract_placement=str(
                 cfg.get("task_contract_placement", os.environ.get("BCG_TASK_CONTRACT_PLACEMENT", "user"))
             ).strip().lower(),
+            epistemic_finalization_audit=parse_bool_flag(
+                cfg.get(
+                    "epistemic_finalization_audit",
+                    os.environ.get("BCG_EPISTEMIC_FINALIZATION_AUDIT", True),
+                ),
+                name="BCG_EPISTEMIC_FINALIZATION_AUDIT",
+            ),
         )
         url = urlsplit(value.url)
         if (
@@ -1464,18 +1488,20 @@ class BCGMemory:
         )
         # Priority invariant on semantic_targeted: NEVER omit compacted <belief_graph> blocks
         # while foldable uncompacted raw steps (1..total_steps-1) still sit in context.
-        if is_targeted and not cont_tail and w_limit is not None and window.floor > 0:
+        is_audit_tail = bool(cont_tail) and is_bcg_finalization_audit_nudge(cont_tail[-1])
+        if is_targeted and (not cont_tail or is_audit_tail) and w_limit is not None and window.floor > 0:
             async with self.lock:
                 b_plan = self._plan_for_route(base_msgs, update_state=False)
                 unfolded = {s for s in range(1, b_plan.total_steps) if s not in self._targeted_compacted_steps}
                 if unfolded:
-                    from .routes import resolve_semantic_targeted_steps
+                    from .routes import _tokens_of, resolve_semantic_targeted_steps
 
                     untrimmed = await asyncio.to_thread(
                         WindowRequest, (projected, event), render_after, floor=0,
                         limit=None, reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
                     )
                     excess = max(2000, untrimmed.tokens - w_limit + 1024)
+                    tail_extra = _tokens_of(cont_tail) if cont_tail else 0
                     prev_comp = set(self._targeted_compacted_steps)
                     new_comp, new_meta = resolve_semantic_targeted_steps(
                         base_msgs,
@@ -1484,7 +1510,7 @@ class BCGMemory:
                         frozen_blocks=self._frozen_blocks,
                         input_limit=w_limit,
                         total_steps=b_plan.total_steps,
-                        overhead_tokens=max(2400, self._last_task_state_tokens + 2200),
+                        overhead_tokens=max(2400, self._last_task_state_tokens + tail_extra + 2200),
                         force_fold_excess_tokens=excess,
                     )
                     if new_comp != prev_comp:
@@ -1499,7 +1525,17 @@ class BCGMemory:
                         self._targeted_decision_meta = new_meta
                         self._last_compaction_step = b_plan.total_steps
                         plan = self._plan_for_route(base_msgs, update_state=False)
-                        projected, new_details = self._compact_after(base_msgs, plan, 0)
+                        proj_base, new_details = self._compact_after(base_msgs, plan, 0)
+                        if cont_tail:
+                            projected = [*proj_base, *copy.deepcopy(cont_tail)]
+                            new_details = {
+                                **new_details,
+                                "continuation_frozen": True,
+                                "continuation_messages": len(cont_tail),
+                                "retained_indices": [*new_details.get("retained_indices", []), *cont_indices],
+                            }
+                        else:
+                            projected = proj_base
                         event = {**window.base_event, **new_details, "messages_after": len(projected)}
                         self._cached_projection = copy.deepcopy(projected)
                         self._cached_event = self.last_event = event
@@ -1901,14 +1937,190 @@ class BCGMemory:
             logger.warning("BCG connection could not be closed cleanly")
 
 
+_AUDIT_SOURCE_TAG_RE = re.compile(r"\[S\d+(?:\s+https?://[^\]\s]+)?\]|https?://\S+")
+_AUDIT_NUM_RE = re.compile(
+    r"\b\d+(?:[.,/-]\d+)+%?|\b\d{2,}%?|\b\d+(?:\.\d+)?(?:%|°|℃|°C|km|m|kg|MW|GW|nm|μm)\b"
+)
+_AUDIT_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}|[\u4e00-\u9fff]{2,4}")
+
+
+def build_epistemic_finalization_audit(snapshot: dict[str, Any], draft_text: str) -> str:
+    """Build a zero-LLM-call BCG epistemic pre-finalization audit from the live graph snapshot."""
+    nodes = _task_node_view(snapshot.get("nodes", []))
+    edges = {
+        r["id"]: r
+        for r in (snapshot.get("relations") or ())
+        if isinstance(r, dict) and type(r.get("id")) is int
+    }
+    ts = snapshot.get("task_state") if isinstance(snapshot.get("task_state"), dict) else {}
+    organized = ts.get("organized") if isinstance(ts, dict) and isinstance(ts.get("organized"), dict) else {}
+
+    open_delivs: list[str] = []
+    anchor_ids: list[int] = []
+    for idx, d in enumerate(organized.get("deliverables") or (), 1):
+        if not isinstance(d, dict):
+            continue
+        for eid in d.get("evidence_ids") or ():
+            if type(eid) is int and eid in nodes and eid not in anchor_ids:
+                anchor_ids.append(eid)
+        st = str(d.get("status") or "partial").strip().lower()
+        if st in {"missing", "contested", "partial"}:
+            item_txt = " ".join(str(d.get("item") or "").split()).strip()
+            gap_txt = " ".join(str(d.get("missing_detail") or "").split()).strip()
+            gap_part = f" — open check: {gap_txt[:180]}" if gap_txt else ""
+            if item_txt:
+                open_delivs.append(f"  - [{st}] D{idx}: {item_txt[:180]}{gap_part}")
+
+    for bid in organized.get("backbone_finding_ids") or ():
+        if type(bid) is int and bid in nodes and bid not in anchor_ids:
+            anchor_ids.append(bid)
+
+    cached_sources = collect_cached_sources(nodes)
+    unread_sources: list[str] = []
+    uncited_inspected: list[str] = []
+    inspected_sids: set[str] = set()
+    draft_low = (draft_text or "").lower()
+    draft_norm = draft_low.replace(",", "")
+    for s in cached_sources:
+        sid = str(s.get("source_id") or "").strip()
+        if s.get("inspected") and sid:
+            inspected_sids.add(sid)
+        raw_u = _clean_display_url(str(s.get("url") or "").strip())
+        lbl = str(s.get("label") or raw_u)[:95]
+        t_lines = s.get("total_lines")
+        if (
+            not s.get("inspected")
+            and s.get("preview_truncated")
+            and not s.get("is_binary")
+            and (not isinstance(t_lines, int) or t_lines >= 20)
+        ):
+            ln_info = f"{t_lines} lines, " if isinstance(t_lines, int) else ""
+            unread_sources.append(f"  - {sid} ({ln_info}{lbl} — truncated preview only, full body unread)")
+        elif s.get("inspected") and raw_u:
+            u_norm = raw_u.lower().rstrip("/")
+            if u_norm and u_norm not in draft_low:
+                uncited_inspected.append(f"  - {sid}: {lbl} ({raw_u})")
+
+    resolved_cids = {i for i in (organized.get("resolved_conflict_ids") or ()) if type(i) is int}
+    conflicts = collect_substantive_conflicts(nodes, edges, resolved_conflict_ids=resolved_cids)
+    conflict_lines: list[str] = []
+    for c in conflicts[:4]:
+        fid, tid = c.get("from_id"), c.get("to_id")
+        note = " ".join(str(c.get("note") or "").split()).strip()[:190]
+        conflict_lines.append(f"  - [B{fid}] vs [B{tid}]" + (f": {note}" if note else ""))
+
+    # Graph-vs-Draft Epistemic Diff: surface high-priority primary-source findings & anchors
+    # whose exact figures/details are not yet reflected in draft_text (diversified across sources).
+    anchor_set = set(anchor_ids)
+    edge_endpoint_set = {
+        nid
+        for r in edges.values()
+        if r.get("type") in {"depends_on", "supplements", "contradicts"}
+        for nid in (r.get("from_id"), r.get("to_id"))
+        if type(nid) is int and nid in nodes
+    }
+    unreflected_cands: list[tuple[float, int, str, set[str], str]] = []
+    for nid, n in nodes.items():
+        if n.get("role") != "tool" or n.get("extraction_method") == "rule_tool_call":
+            continue
+        if n.get("stance") in {"unlikely", "refuted", "question"}:
+            continue
+        sc = n.get("source_cache") if isinstance(n.get("source_cache"), dict) else {}
+        sid = str(sc.get("source_id") or "").strip()
+        prio = (
+            (6 if nid in anchor_set else 0)
+            + (3 if nid in edge_endpoint_set else 0)
+            + (2 if sid and sid in inspected_sids else 0)
+        )
+        if prio < 3:
+            continue
+        disp = " ".join(str(_display(n) or "").split()).strip()
+        clean_claim = " ".join(_AUDIT_SOURCE_TAG_RE.sub(" ", disp).split()).strip()
+        if len(clean_claim) < 28 or clean_claim.lower().startswith(("error", "blocked", "failed")):
+            continue
+        nums = {m.group(0).replace(",", "").lower() for m in _AUDIT_NUM_RE.finditer(clean_claim)}
+        miss_nums = [x for x in nums if x not in draft_norm]
+        words = {m.group(0).lower() for m in _AUDIT_WORD_RE.finditer(clean_claim)}
+        if len(words) < (2 if nums else 4):
+            continue
+        miss_ratio = sum(1 for w in words if w not in draft_low) / len(words)
+        if miss_nums or (nid in anchor_set and miss_ratio >= 0.30) or miss_ratio >= 0.42:
+            score = prio + min(4.0, len(miss_nums) * 2.0) + round(miss_ratio * 3.0, 2)
+            sid_tag = f"[{sid}] " if sid else ""
+            unreflected_cands.append((score, nid, sid, words, f"  - [B{nid}] {sid_tag}{clean_claim[:230]}"))
+
+    unreflected_cands.sort(reverse=True)
+    selected_diff_lines: list[str] = []
+    selected_sigs: list[set[str]] = []
+    sid_counts: dict[str, int] = {}
+    for _, _, sid, words, bullet in unreflected_cands:
+        if sid and sid_counts.get(sid, 0) >= 2:
+            continue
+        if any(len(words & prev_w) / max(1, len(words)) >= 0.65 for prev_w in selected_sigs):
+            continue
+        selected_diff_lines.append(bullet)
+        selected_sigs.append(words)
+        if sid:
+            sid_counts[sid] = sid_counts.get(sid, 0) + 1
+        if len(selected_diff_lines) >= 7:
+            break
+
+    lines: list[str] = [
+        "<bcg_finalization_audit>",
+        "BCG Epistemic Pre-Finalization Audit (grounded in your live Belief Context Graph):",
+    ]
+    if open_delivs:
+        lines.append("- Deliverables still marked open/contested in <task_state>:")
+        lines.extend(open_delivs[:6])
+    if unread_sources:
+        lines.append("- Cached primary sources fetched but not yet deep-read beyond their initial preview:")
+        lines.extend(unread_sources[:5])
+    if conflict_lines:
+        lines.append("- Unresolved cross-source contradictions to reconcile or scope-bound explicitly:")
+        lines.extend(conflict_lines)
+    if uncited_inspected:
+        lines.append("- Deep-inspected primary sources whose full URL is not yet cited in your draft:")
+        lines.extend(uncited_inspected[:6])
+    if selected_diff_lines:
+        lines.append(
+            "- High-signal primary findings in your Belief Graph not yet fully reflected in your draft "
+            "(verify relevance and integrate on-topic figures, dates, and mechanisms):"
+        )
+        lines.extend(selected_diff_lines)
+    elif anchor_ids:
+        sample_anchors: list[str] = []
+        for aid in anchor_ids[:6]:
+            atxt = " ".join(_AUDIT_SOURCE_TAG_RE.sub(" ", str(_display(nodes[aid]) or "")).split()).strip()
+            if atxt:
+                sample_anchors.append(f"  - [B{aid}] {atxt[:220]}")
+        if sample_anchors:
+            lines.append("- High-value graph backbone anchors to verify are accurately reflected:")
+            lines.extend(sample_anchors)
+
+    lines.extend([
+        "",
+        "Before finalizing, execute ONE of these two paths:",
+        "1. Targeted Evidence Closure (only if a critical primary source above is still unread or an open/contested deliverable lacks primary verification and budget permits): issue the targeted tool call(s) now before producing your final answer.",
+        "2. Complete Upgraded Final Response (if core evidence is already sufficient): keep internal reasoning concise so your full output budget goes to visible text, and output your COMPLETE, self-contained final response in the exact language and structure requested by the user (your new response completely replaces the draft above — never output a diff, patch, or meta-commentary about this audit), upgrading your draft across four checks:",
+        "   - Factual & Quantitative Completeness: integrate all verified figures, dates, named entities/studies/cases, qualifying conditions, and relevant primary sources from <belief_graph>, raw steps, and <task_state> without rounding or omitting tail items.",
+        "   - Complete Causal Chains: wherever mechanisms, drivers, policies, or designs are analyzed, explicitly connect HOW the mechanism operates -> WHY it exists / what functional purpose, rationale, or downstream consequence it produces (do not stop at stating premises alone).",
+        "   - Direct Side-by-Side Comparisons & Boundary Conditions: wherever multiple frameworks, rules, methods, periods, or cases appear, directly contrast their objectives, mechanisms, trade-offs, and applicability/failure conditions rather than describing each in isolation.",
+        "   - Structural & Citation Integrity: verify every requested section, full table row/column completeness and cell alignment, inline original URL citations (never internal source/node IDs or local paths), and final reference list if requested.",
+        "</bcg_finalization_audit>",
+    ])
+    return "\n".join(lines)
+
+
 class BCGObserver(BaseObserver):
-    """Capture pre-truncation results, isolate loop nudges, and expose telemetry."""
+    """Capture pre-truncation results, isolate loop nudges, and run one-shot epistemic finalization audit."""
 
     critical = True
 
     def __init__(self, memory: BCGMemory) -> None:
         self.memory = memory
         self._initialized = False
+        self._epistemic_audit_done = False
+        self._audited_human_count = 0
 
     def _sync_origins(self, messages: list[Message], metadata: dict[str, Any]) -> None:
         if not self._initialized:
@@ -1918,8 +2130,10 @@ class BCGObserver(BaseObserver):
                 if isinstance(m, dict) and m.get("role") == "user"
                 and not m.get("transient") and m.get("bcg_origin") not in {"agent_report", "runtime_nudge"}
             }
+            self._audited_human_count = len(self.memory._human_user_indices)
             return
         assert self.memory._human_user_indices is not None
+        prev_human_count = len(self.memory._human_user_indices)
         steers = metadata.get("_bcg_human_steers")
         steer_queue = steers if isinstance(steers, list) else None
         for idx, msg in enumerate(messages):
@@ -1937,6 +2151,9 @@ class BCGObserver(BaseObserver):
                 self.memory._human_user_indices.add(idx)
             else:
                 msg["bcg_origin"] = "runtime_nudge"
+        if len(self.memory._human_user_indices) > max(prev_human_count, self._audited_human_count):
+            self._epistemic_audit_done = False
+            self._audited_human_count = len(self.memory._human_user_indices)
 
     async def on_before_llm(self, ctx: TurnContext) -> None:
         # Build before the model's first-token watchdog begins. The boundary
@@ -1952,9 +2169,10 @@ class BCGObserver(BaseObserver):
         if result.tool_call_id:
             self.memory.raw_results[result.tool_call_id] = str(result.result or "")
 
-    async def on_llm_response(self, ctx: TurnContext) -> None:
+    async def on_llm_response(self, ctx: TurnContext) -> Intervention | None:
         meta = getattr(ctx, "metadata", None)
-        self._sync_origins(ctx.messages, meta if isinstance(meta, dict) else {})
+        meta_dict = meta if isinstance(meta, dict) else {}
+        self._sync_origins(ctx.messages, meta_dict)
         usage = getattr(ctx, "usage", None)
         if isinstance(usage, dict):
             pt = usage.get("prompt_tokens")
@@ -1962,6 +2180,46 @@ class BCGObserver(BaseObserver):
                 self.memory.record_prompt_tokens(pt)
         if isinstance(meta, dict):
             meta["bcg"] = copy.deepcopy(self.memory.last_event)
+
+        # One-shot BCG Epistemic Finalization Audit before accepting the first tool-free draft
+        if (
+            not self._epistemic_audit_done
+            and self.memory.settings.epistemic_finalization_audit
+            and self.memory.settings.retrieval == "compaction"
+            and self.memory.settings.compaction_route == "semantic_targeted"
+            and not ctx.tool_calls
+            and not ctx.blocked_tool_calls
+            and not ctx.tool_schemas_stripped
+            and ctx.finish_reason not in {"length", "max_tokens", "refusal", "content_filter", "safety"}
+            and not meta_dict.get("finalization_phase")
+            and ctx.turn < max(4, ctx.max_turns - 3)
+        ):
+            wall_el = int(meta_dict.get("wall_elapsed_s") or 0)
+            wall_soft = int(meta_dict.get("wall_soft_deadline_s") or 0)
+            in_trunc_chain = len(ctx.messages) >= 2 and is_truncation_continuation_nudge(ctx.messages[-2])
+            if in_trunc_chain:
+                self._epistemic_audit_done = True
+                return None
+            if wall_soft <= 0 or wall_el < int(wall_soft * 0.85):
+                snap = self.memory.snapshot if isinstance(self.memory.snapshot, dict) else {}
+                ts_raw = snap.get("task_state") if isinstance(snap.get("task_state"), dict) else {}
+                org = ts_raw.get("organized") if isinstance(ts_raw, dict) else None
+                tool_evidence_nodes = sum(
+                    1
+                    for n in (snap.get("nodes") or ())
+                    if isinstance(n, dict)
+                    and (n.get("role") == "tool" or n.get("extraction_method") == "rule_tool_call")
+                )
+                draft_text = extract_final_content([{"role": "assistant", "content": ctx.ai_text}]).strip()
+                if isinstance(org, dict) and tool_evidence_nodes >= 3 and len(draft_text) >= 80:
+                    self._epistemic_audit_done = True
+                    audit_prompt = build_epistemic_finalization_audit(snap, draft_text)
+                    meta_dict["bcg_epistemic_audit_triggered"] = True
+                    return Intervention(
+                        inject_messages=[audit_prompt],
+                        continue_to_next_turn=True,
+                    )
+        return None
 
     async def on_turn_end(self, ctx: TurnContext) -> None:
         self._sync_origins(ctx.messages, getattr(ctx, "metadata", None) or {})
