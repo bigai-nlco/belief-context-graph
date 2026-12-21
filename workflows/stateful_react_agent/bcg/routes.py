@@ -859,10 +859,10 @@ def resolve_semantic_targeted_steps(
             )
             if (s >= protected_tail_floor or is_high_detail) and est_tokens <= step_target:
                 break
-            if s >= protected_tail_floor:
-                # Only invade the active 3-step working tail if raw retained messages alone
-                # exceed hard_fit_target; otherwise WindowRequest front-evicts oldest compacted
-                # steps cleanly without wiping out the agent's immediate working memory.
+            if s >= protected_tail_floor and force_fold_excess_tokens <= 0:
+                # Only invade the active 3-step working tail during proactive pre-window checks if raw
+                # retained messages alone exceed hard_fit_target; when force_fold_excess_tokens > 0
+                # (WindowRequest hit floor > 0), always fold older raw steps before dropping <belief_graph>.
                 retained_only_est = _tokens_of(partition_targeted(messages, compacted).retained) + eff_overhead
                 if retained_only_est <= hard_fit_target:
                     break

@@ -441,10 +441,9 @@ def _rewrite_report_continuation_tail(cont_tail: list[Message]) -> list[Message]
         if is_truncation_continuation_nudge(msg) and isinstance(msg.get("content"), str):
             msg["content"] = msg["content"].replace(
                 "Be brief and reach a tool call or a complete answer this time.",
-                "Continue directly in plain Markdown from the exact cut point without invoking any tools — "
-                "complete the remaining sections with full analytical depth, concrete evidence specificity, "
-                "causal explanations, side-by-side comparisons, and complete References, without abbreviating "
-                "or compressing remaining sections.",
+                "Continue writing the remaining sections with full analytical depth, concrete evidence specificity, "
+                "causal explanations, side-by-side comparisons, explicit overarching analytical judgments and practical "
+                "governance/role conclusions, and complete References — do not abbreviate or compress remaining sections.",
             )
     return copied
 
@@ -872,7 +871,10 @@ def _build_compaction_context_guide(
             "or institutional mechanisms directly to explain and evaluate the requested cases, scenarios, and design trade-offs "
             "(rather than withholding analysis over unobtainable confidential records or historical UI samples), make direct "
             "side-by-side comparisons across frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and "
-            "operating conditions), follow any user-specified section headings, role/entity labels, and table column headers "
+            "operating conditions), synthesize explicit overarching analytical judgments (identifying shared structural drivers "
+            "across categories, paradigm/regulatory orientations, and concrete governance, human-oversight/autonomy, or "
+            "complementarity-versus-substitution conclusions rather than leaving well-supported synthesis implications as mere "
+            "open questions), follow any user-specified section headings, role/entity labels, and table column headers "
             "verbatim, and if your response continues across an output-length boundary, resume at the exact cut point without "
             "repeating partially emitted headings or table rows.\n</context_blocks_guide>"
         )
@@ -1520,12 +1522,12 @@ class BCGMemory:
         )
         # Priority invariant on semantic_targeted: NEVER omit compacted <belief_graph> blocks
         # while foldable uncompacted raw steps (1..total_steps-1) still sit in context.
-        is_audit_tail = bool(cont_tail) and is_bcg_finalization_audit_nudge(cont_tail[-1])
-        if is_targeted and (not cont_tail or is_audit_tail) and w_limit is not None and window.floor > 0:
+        if is_targeted and w_limit is not None and window.floor > 0:
             async with self.lock:
                 b_plan = self._plan_for_route(base_msgs, update_state=False)
                 unfolded = {s for s in range(1, b_plan.total_steps) if s not in self._targeted_compacted_steps}
                 if unfolded:
+                    from agent_core.tokens import estimate_text_tokens
                     from .routes import _tokens_of, resolve_semantic_targeted_steps
 
                     untrimmed = await asyncio.to_thread(
@@ -1533,7 +1535,8 @@ class BCGMemory:
                         limit=None, reserved=reserve, tools=tools, tail=tail, counter=limits.counter,
                     )
                     excess = max(2000, untrimmed.tokens - w_limit + 1024)
-                    tail_extra = _tokens_of(cont_tail) if cont_tail else 0
+                    tail_extra = (_tokens_of(cont_tail) if cont_tail else 0) + (_tokens_of(tail) if tail else 0)
+                    tool_extra = estimate_text_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
                     prev_comp = set(self._targeted_compacted_steps)
                     new_comp, new_meta = resolve_semantic_targeted_steps(
                         base_msgs,
@@ -1542,7 +1545,7 @@ class BCGMemory:
                         frozen_blocks=self._frozen_blocks,
                         input_limit=w_limit,
                         total_steps=b_plan.total_steps,
-                        overhead_tokens=max(2400, self._last_task_state_tokens + tail_extra + 2200),
+                        overhead_tokens=max(2400, self._last_task_state_tokens + tail_extra + tool_extra + 1600),
                         force_fold_excess_tokens=excess,
                     )
                     if new_comp != prev_comp:
@@ -2143,6 +2146,154 @@ def build_epistemic_finalization_audit(snapshot: dict[str, Any], draft_text: str
     return "\n".join(lines)
 
 
+def stitch_orphaned_truncation_chunks(
+    messages: list[Message],
+    current_final: str,
+    *,
+    human_user_indices: set[int] | None = None,
+) -> str:
+    """Recover leading report chunks orphaned when a mid-continuation tool check cleared agent_core's buffer.
+
+    Operates strictly post-hoc on ``messages`` without altering wire tool schemas or prompt prefix cache.
+    """
+    tail_txt = str(current_final or "")
+    if not tail_txt.strip() or len(messages) < 3:
+        return tail_txt
+
+    def _msg_finish_reason(msg: Message) -> str:
+        fr = msg.get("finish_reason")
+        if not fr and isinstance(msg.get("response_metadata"), dict):
+            fr = msg["response_metadata"].get("finish_reason")
+        return str(fr or "").strip().lower()
+
+    def _is_human_user(idx: int, msg: Message) -> bool:
+        if msg.get("role") != "user":
+            return False
+        if msg.get("transient") or msg.get("bcg_origin") == "runtime_nudge":
+            return False
+        if is_truncation_continuation_nudge(msg) or is_bcg_finalization_audit_nudge(msg):
+            return False
+        if human_user_indices is not None:
+            return idx in human_user_indices
+        return True
+
+    # Locate the terminal tool-free assistant message corresponding to tail_txt.
+    last_asst_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "assistant":
+            if m.get("tool_calls"):
+                return tail_txt
+            last_asst_idx = idx
+            break
+        if _is_human_user(idx, m) or is_bcg_finalization_audit_nudge(m):
+            return tail_txt
+    if last_asst_idx <= 0:
+        return tail_txt
+
+    # Find the latest boundary (human user message or finalization audit replacement nudge) before last_asst_idx.
+    floor_idx = 0
+    for idx in range(last_asst_idx - 1, -1, -1):
+        m = messages[idx]
+        if not isinstance(m, dict):
+            continue
+        if _is_human_user(idx, m) or is_bcg_finalization_audit_nudge(m):
+            floor_idx = idx + 1
+            break
+
+    # Scan forward from floor_idx..last_asst_idx-1 for a length-truncated report prefix separated by 1..4 tool turns.
+    trunc_reasons = {"length", "max_tokens", "max_output_tokens"}
+    start_trunc_idx = -1
+    for idx in range(floor_idx, last_asst_idx):
+        m = messages[idx]
+        if not isinstance(m, dict) or m.get("role") != "assistant" or m.get("tool_calls"):
+            continue
+        if _msg_finish_reason(m) in trunc_reasons:
+            txt = extract_final_content([m])
+            if len(txt.strip()) >= 800:
+                start_trunc_idx = idx
+                break
+    if start_trunc_idx < 0:
+        return tail_txt
+
+    # Validate everything between start_trunc_idx and last_asst_idx:
+    # - only runtime continuation nudges, 1..4 tool-calling assistant steps + tool outputs, and length-truncated chunks;
+    # - zero intermediate completed non-truncated plain-text drafts (which would reset any earlier draft).
+    segments: list[tuple[str, bool]] = []  # (chunk_text, preceded_by_tool_since_prev_chunk)
+    saw_tool_since_prev_chunk = False
+    total_intervening_tool_turns = 0
+
+    for idx in range(start_trunc_idx, last_asst_idx):
+        m = messages[idx]
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant":
+            if m.get("tool_calls"):
+                total_intervening_tool_turns += 1
+                saw_tool_since_prev_chunk = True
+                continue
+            fr = _msg_finish_reason(m)
+            chunk = extract_final_content([m])
+            if fr in trunc_reasons and chunk.strip():
+                segments.append((chunk, saw_tool_since_prev_chunk))
+                saw_tool_since_prev_chunk = False
+            elif chunk.strip():
+                # An intermediate completed plain-text draft superseded earlier partial chunks.
+                segments.clear()
+                saw_tool_since_prev_chunk = False
+                total_intervening_tool_turns = 0
+        elif role == "user":
+            if _is_human_user(idx, m) or is_bcg_finalization_audit_nudge(m):
+                return tail_txt
+
+    if not segments or not (1 <= total_intervening_tool_turns <= 4):
+        return tail_txt
+    # If NO tool call occurred after the first kept chunk, agent_core's native buffer already stitched it.
+    has_tool_after_chunk = saw_tool_since_prev_chunk or any(flag for _, flag in segments[1:])
+    if not has_tool_after_chunk:
+        return tail_txt
+
+    first_chunk = segments[0][0]
+    probe = first_chunk.strip()[:120]
+    if probe and probe in tail_txt:
+        return tail_txt
+
+    # Reject full-report restarts where both prefix and tail begin with a top-level `# Title` H1 heading.
+    first_lines = [ln.strip() for ln in first_chunk.lstrip().splitlines() if ln.strip()]
+    tail_lines = [ln.strip() for ln in tail_txt.lstrip().splitlines() if ln.strip()]
+    if (
+        first_lines
+        and tail_lines
+        and re.match(r"^#\s+\S", first_lines[0])
+        and re.match(r"^#\s+\S", tail_lines[0])
+    ):
+        return tail_txt
+
+    all_segments = [*segments, (tail_txt, saw_tool_since_prev_chunk)]
+    out_parts = [all_segments[0][0]]
+    for chunk_txt, after_tool in all_segments[1:]:
+        prev_txt = out_parts[-1]
+        sep = ""
+        if (
+            after_tool
+            and prev_txt
+            and chunk_txt
+            and not prev_txt[-1].isspace()
+            and not chunk_txt[0].isspace()
+            and prev_txt[-1] not in "-/_"
+            and prev_txt[-1].isascii()
+            and chunk_txt[0].isascii()
+            and (prev_txt[-1].isalnum() or prev_txt[-1] in "*)].,;:")
+            and chunk_txt[0].isalnum()
+        ):
+            sep = " "
+        out_parts.append(sep + chunk_txt)
+    return "".join(out_parts)
+
+
 class BCGObserver(BaseObserver):
     """Capture pre-truncation results, isolate loop nudges, and run one-shot epistemic finalization audit."""
 
@@ -2251,6 +2402,23 @@ class BCGObserver(BaseObserver):
                         inject_messages=[audit_prompt],
                         continue_to_next_turn=True,
                     )
+
+        # Post-hoc orphan-chunk rescue before _finalize_loop / trajectory serialization
+        if (
+            not ctx.tool_calls
+            and not ctx.blocked_tool_calls
+            and ctx.finish_reason not in {"length", "max_tokens", "max_output_tokens", "refusal", "content_filter", "safety"}
+            and isinstance(meta, dict)
+            and not meta.get("_truncation_final_content")
+        ):
+            cur_draft = extract_final_content([{"role": "assistant", "content": ctx.ai_text}])
+            stitched = stitch_orphaned_truncation_chunks(
+                ctx.messages,
+                cur_draft,
+                human_user_indices=self.memory._human_user_indices,
+            )
+            if stitched != cur_draft:
+                meta["_truncation_final_content"] = stitched
         return None
 
     async def on_turn_end(self, ctx: TurnContext) -> None:
@@ -2258,6 +2426,15 @@ class BCGObserver(BaseObserver):
 
     async def on_loop_end(self, result: AgentLoopResult) -> None:
         meta = getattr(result, "metadata", None)
-        self._sync_origins(result.messages, meta if isinstance(meta, dict) else {})
+        meta_dict = meta if isinstance(meta, dict) else {}
+        self._sync_origins(result.messages, meta_dict)
+        if not meta_dict.get("final_answer") and isinstance(result.final_content, str) and result.final_content.strip():
+            stitched = stitch_orphaned_truncation_chunks(
+                result.messages,
+                result.final_content,
+                human_user_indices=self.memory._human_user_indices,
+            )
+            if stitched != result.final_content:
+                result.final_content = stitched
         if isinstance(meta, dict):
             meta["bcg"] = copy.deepcopy(self.memory.last_event)

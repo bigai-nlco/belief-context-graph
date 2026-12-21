@@ -811,6 +811,24 @@ def confidence_tier(node: dict[str, Any]) -> str:
     return "low"
 
 
+_DETERMINISTIC_COMPUTE_TOOLS = frozenset({"run_python_code", "bash"})
+
+
+def _is_healthy_compute_tool_node(node: dict[str, Any]) -> bool:
+    if node.get("role") != "tool" or node.get("extraction_method") == "rule_tool_call":
+        return False
+    tname = str(node.get("tool_name") or "").strip().lower()
+    if tname not in _DETERMINISTIC_COMPUTE_TOOLS:
+        return False
+    raw_b = str(node.get("belief") or "")
+    return not (
+        _TOOL_BLOCKED_RE.search(raw_b)
+        or _TOOL_FAILED_RE.search(raw_b)
+        or _ATTEMPT_FAILURE_RE.search(raw_b)
+        or "Traceback (most recent call last)" in raw_b
+    )
+
+
 def _external_source_key(node: dict[str, Any]) -> str:
     """Canonical external source identity (registrable site or source_id) for independence accounting."""
     if node.get("role") != "tool":
@@ -833,6 +851,12 @@ def _external_source_key(node: dict[str, Any]) -> str:
         return str(sc["source_id"]).strip().upper()
     if node.get("source_id"):
         return str(node["source_id"]).strip().upper()
+    if _is_healthy_compute_tool_node(node):
+        raw_b = str(node.get("belief") or "")
+        m_sid = re.search(r"(?:/sources/|(?:^|\[\s*))(S[1-9]\d*)(?:\.txt\b|\])", raw_b)
+        if m_sid:
+            return m_sid.group(1).upper()
+        return "LOCAL_COMPUTATION"
     return ""
 
 
@@ -879,16 +903,28 @@ def compute_epistemic_signals(
 
     # Propagate unresolved contradictions forward along depends_on (up to 3 hops)
     # so downstream calculations/conclusions resting on a contested premise are flagged.
+    # Asymmetric resolution rule: when a newer externally-backed HIGH-confidence finding
+    # refutes an older LOW-confidence snippet (low_id < high_id), only the superseded
+    # low-confidence side (and its dependents) is tainted — never downgrade the verified
+    # high-confidence primary source or conclusions built on it to "contested".
     tainted_by: dict[int, set[int]] = {}
     tainted_downstream_by_conflict: dict[int, list[int]] = {}
     for c in unresolved_conflicts:
         cid = c.get("id")
         if type(cid) is not int:
             continue
-        endpoints = {x for x in (c.get("from_id"), c.get("to_id")) if x in nodes}
+        raw_eps = [x for x in (c.get("from_id"), c.get("to_id")) if type(x) is int and x in nodes]
+        endpoints = set(raw_eps)
+        if len(raw_eps) == 2:
+            e1, e2 = raw_eps[0], raw_eps[1]
+            t1, t2 = confidence_tier(nodes[e1]), confidence_tier(nodes[e2])
+            if t1 == "high" and t2 == "low" and e2 < e1 and bool(support_sources.get(e1)):
+                endpoints = {e2}
+            elif t2 == "high" and t1 == "low" and e1 < e2 and bool(support_sources.get(e2)):
+                endpoints = {e1}
         for ep in endpoints:
             tainted_by.setdefault(ep, set()).add(cid)
-        visited = set(endpoints)
+        visited = set(raw_eps)
         frontier = deque((ep, 0) for ep in endpoints)
         downstream: list[int] = []
         while frontier:
@@ -909,15 +945,22 @@ def compute_epistemic_signals(
         raw_c = n.get("confidence")
         conf_val = round(float(raw_c), 3) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else None
         src_cat = str(n.get("source_category") or "")
+        tier_val = confidence_tier(n)
+        taints_n = sorted(tainted_by.get(nid, ()))
+        if _is_healthy_compute_tool_node(n):
+            if not src_cat or src_cat in {"mixed_or_unattributed", "tool"}:
+                src_cat = "local_computation"
+            if tier_val == "low" and not taints_n:
+                tier_val = "medium"
         if not src_cat:
             src_cat = str(n.get("role") or "unknown")
         signals[nid] = {
             "confidence": conf_val,
-            "tier": confidence_tier(n),
+            "tier": tier_val,
             "source_category": src_cat,
             "independent_sources": len(support_sources.get(nid, ())),
             "corroboration_degree": len(corroboration_neighbors.get(nid, ())),
-            "tainted_by_conflicts": sorted(tainted_by.get(nid, ())),
+            "tainted_by_conflicts": taints_n,
         }
     return signals, tainted_downstream_by_conflict
 
@@ -1701,16 +1744,22 @@ def _render_organized_task_state(
     epistemic, conflict_taints = compute_epistemic_signals(nodes, edges, conflicts)
     step_by_nid = dict(node_steps) if node_steps is not None else _infer_node_steps(nodes)
 
-    conflict_endpoints: set[int] = set()
-    for c in conflicts:
-        conflict_endpoints.add(c["from_id"])
-        conflict_endpoints.add(c["to_id"])
+    conflict_endpoints: set[int] = {
+        nid
+        for c in conflicts
+        for nid in (c["from_id"], c["to_id"])
+        if bool((epistemic.get(nid) or {}).get("tainted_by_conflicts"))
+    }
 
     verify_ids = [
         i for i in (organized.get("verify_finding_ids") or ())
         if type(i) is int and i in nodes
         and not (
             (epistemic.get(i) or {}).get("tier") == "high"
+            and not (epistemic.get(i) or {}).get("tainted_by_conflicts")
+        )
+        and not (
+            _is_healthy_compute_tool_node(nodes[i])
             and not (epistemic.get(i) or {}).get("tainted_by_conflicts")
         )
     ][:3]
@@ -1921,7 +1970,7 @@ def _render_organized_task_state(
         tier = sig.get("tier") or ""
         if sig.get("tainted_by_conflicts"):
             why = "relies on an unresolved disputed premise"
-        elif sig.get("independent_sources", 0) == 0:
+        elif sig.get("independent_sources", 0) == 0 and nodes[vid].get("role") != "tool":
             why = "assistant inference with no external source yet"
         else:
             why = "single or weak source needing corroboration"

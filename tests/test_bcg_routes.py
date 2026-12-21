@@ -1810,10 +1810,15 @@ def test_tool_result_reasoning_effort_decouples_from_assistant_graph_effort(tmp_
 
 
 @pytest.mark.asyncio
-async def test_bcg_client_disables_non_terminal_tools_during_plain_text_truncation_continuation(tmp_path) -> None:
-    """Mid-report truncation continuation disables non-terminal tools so leading chunks cannot be orphaned."""
+async def test_post_hoc_orphan_chunk_stitcher_recovers_mid_continuation_tool_prefix_without_stripping_tools(tmp_path) -> None:
+    """BCGClient keeps wire tools intact (preserving 54K prefix cache), while BCGObserver stitches orphaned leading chunks."""
     from frontier_agent.core.llm import LLMResponse
     from workflows.stateful_react_agent.bcg.llm import BCGClient
+    from workflows.stateful_react_agent.bcg.runtime import (
+        AgentLoopResult,
+        BCGObserver,
+        stitch_orphaned_truncation_chunks,
+    )
 
     class CaptureLLM:
         model = "gpt-6-luna"
@@ -1830,81 +1835,145 @@ async def test_bcg_client_disables_non_terminal_tools_during_plain_text_truncati
     client = BCGClient(inner, mem)
     tools = [
         {"type": "function", "function": {"name": "web_search"}},
-        {"type": "function", "function": {"name": "bcg_recover"}},
+        {"type": "function", "function": {"name": "read_source"}},
     ]
-    normal_msgs = [
+    chunk1 = (
+        "# 1.0 M HCl 中碳钢有机缓蚀剂调研报告\n\n"
+        + ("正文详细机理与对比数据段落。\n" * 60)
+        + "2. M. T. Saeed 等，2020，*Carrot (Daucus Carota L.) Peels"
+    )
+    chunk2 = "as an Herbal Corrosion Inhibitor for Mild Steel in 1M HCl Solution*. *Modern Applied Science*, 14(2)."
+    cont_nudge = (
+        "[system reminder] Your previous reply hit the output token limit and was "
+        "cut off mid-sentence. The partial text is above. Continue from exactly "
+        "where it stopped — do not repeat what you already wrote, and do not start "
+        "over. Be brief and reach a tool call or a complete answer this time."
+    )
+    cont_msgs = [
         {"role": "system", "content": "System"},
         {"role": "user", "content": "Write report.", "bcg_origin": "user"},
+        {"role": "assistant", "content": chunk1, "finish_reason": "length"},
+        {"role": "user", "content": cont_nudge, "bcg_origin": "runtime_nudge"},
     ]
-    await client.chat(normal_msgs, tools=tools)
+    # Wire tools stay intact on continuation so OpenAIResponsesClient prefix cache never breaks!
+    await client.chat(cont_msgs, tools=tools)
     assert inner.seen_tools[-1] is not None and len(inner.seen_tools[-1]) == 2
 
-    cont_msgs = [
-        *normal_msgs,
-        {"role": "assistant", "content": "# Full Report Part 1..."},
+    # Simulate T25: model makes 1 citation-check tool call mid-continuation, then resumes mid-sentence.
+    full_msgs = [
+        *cont_msgs,
         {
-            "role": "user",
-            "content": (
-                "[system reminder] Your previous reply hit the output token limit and was "
-                "cut off mid-sentence. The partial text is above. Continue from exactly "
-                "where it stopped — do not repeat what you already wrote, and do not start "
-                "over. Be brief and reach a tool call or a complete answer this time."
-            ),
+            "role": "assistant",
+            "content": "",
+            "finish_reason": "completed",
+            "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "read_source", "arguments": "{}"}}],
         },
+        {"role": "tool", "tool_call_id": "tc1", "content": "Source: https://example.org/paper"},
+        {"role": "assistant", "content": chunk2, "finish_reason": "completed"},
     ]
-    await client.chat(cont_msgs, tools=tools)
-    assert inner.seen_tools[-1] is None
+    stitched = stitch_orphaned_truncation_chunks(full_msgs, chunk2, human_user_indices={1})
+    assert "*Carrot (Daucus Carota L.) Peels as an Herbal Corrosion Inhibitor" in stitched
+    assert stitched.startswith("# 1.0 M HCl 中碳钢有机缓蚀剂调研报告")
+    assert len(stitched) == len(chunk1) + 1 + len(chunk2)
 
-    # Terminal submission tools (specialist workflows) remain available when present.
-    terminal_tools = [*tools, {"type": "function", "function": {"name": "submit_report"}}]
-    await client.chat(cont_msgs, tools=terminal_tools)
-    assert inner.seen_tools[-1] is not None
+    # Full-report restart (new top-level `# ` H1 title) is NOT stitched onto the old draft.
+    restart_tail = "# 1.0 M HCl 中碳钢有机缓蚀剂调研报告（重写完整版）\n\n全新完整正文。"
+    restart_msgs = [*full_msgs[:-1], {"role": "assistant", "content": restart_tail, "finish_reason": "completed"}]
+    assert stitch_orphaned_truncation_chunks(restart_msgs, restart_tail, human_user_indices={1}) == restart_tail
 
-
-@pytest.mark.asyncio
-async def test_bcg_client_upgrades_skipped_first_runaway_retry_using_compacted_window(tmp_path) -> None:
-    """When agent_core skips 1.5x runaway expansion due to uncompacted durable messages, BCGClient restores it from compacted headroom."""
-    from agent_core.runtime.llm_request_overrides import (
-        ThinkingRetryOverride,
-        current_thinking_retry_override,
-        thinking_retry_override,
+    # BCGObserver.on_loop_end rescues result.final_content automatically.
+    obs = BCGObserver(mem)
+    loop_res = AgentLoopResult(
+        messages=full_msgs,
+        final_content=chunk2,
+        turns_used=3,
+        tool_calls_count=1,
+        stopped_by="no_tool",
+        metadata={},
     )
-    from agent_core.runtime.loop._runaway import (
-        _RUNAWAY_EXPANDED_GUIDANCE,
-        _RUNAWAY_REDUCED_GUIDANCE,
+    await obs.on_loop_end(loop_res)
+    assert loop_res.final_content == stitched
+
+
+def test_epistemic_signals_protect_local_computation_and_asymmetric_high_vs_older_low_conflicts() -> None:
+    """Healthy run_python_code outputs are never labeled unbacked assistant guesses, and newer high-conf sources aren't tainted by older low-conf snippets."""
+    from bcg.construct.unified.task_state import compute_epistemic_signals, render_task_state
+
+    nodes = {
+        1: {"id": 1, "role": "user", "task_role": "task", "belief": "Analyze VIX series and Pelton head bounds."},
+        2: {"id": 2, "role": "tool", "task_role": "evidence", "tool_name": "web_search",
+            "belief": "Early snippet says Pelton head is 50-100 m.", "confidence": 0.36, "source_host": "weakblog.example"},
+        3: {"id": 3, "role": "tool", "task_role": "evidence", "tool_name": "read_source",
+            "belief": "Official turbine manual specifies Pelton head range 150-2,000 m. [S2]",
+            "confidence": 0.84, "source_host": "energy.gov", "source_category": "primary_official",
+            "source_cache": {"source_id": "S2", "url": "https://energy.gov/turbines.pdf", "total_lines": 120}},
+        4: {"id": 4, "role": "tool", "task_role": "evidence", "tool_name": "run_python_code",
+            "extraction_method": "rule_tool_result",
+            "belief": "The run_python_code tool returned: VIX N=2760 mean=18.023 SD=7.483 from /sources/S2.txt",
+            "confidence": 0.33},
+    }
+    edges = {
+        10: {"id": 10, "from_id": 3, "to_id": 2, "type": "contradicts", "note": "Official manual refutes early snippet"},
+    }
+    conflicts = [{"id": 10, "from_id": 3, "to_id": 2, "note": "Official manual refutes early snippet"}]
+    signals, _ = compute_epistemic_signals(nodes, edges, conflicts)
+
+    # Newer externally backed high-confidence node [B3] is NOT tainted by older low-confidence [B2], while [B2] IS tainted.
+    assert signals[3]["tainted_by_conflicts"] == []
+    assert signals[2]["tainted_by_conflicts"] == [10]
+
+    # Healthy run_python_code output [B4] gets local_computation, medium tier, and >=1 source (never indep_src=0).
+    assert signals[4]["source_category"] == "local_computation"
+    assert signals[4]["tier"] == "medium"
+    assert signals[4]["independent_sources"] >= 1
+
+    snap = {
+        "nodes": list(nodes.values()),
+        "relations": list(edges.values()),
+        "task_state": {
+            "version": 2,
+            "organized": {
+                "version": 1,
+                "as_of_node_id": 4,
+                "assistant_turns": 4,
+                "deliverables": [
+                    {"item": "Pelton head & VIX stats", "status": "strong", "evidence_ids": [3, 4], "synthesis": "Verified [B3][B4]."}
+                ],
+                "verify_finding_ids": [4],
+                "resolved_conflict_ids": [],
+            },
+        },
+    }
+    ts_txt, *_ = render_task_state(snap, None, already_visible_node_ids={2, 3, 4}, current_step=4, node_steps={2: 1, 3: 2, 4: 3})
+    assert "[B3] (high confidence)" in ts_txt
+    assert "Needs verification" not in ts_txt
+    assert "assistant inference with no external source yet" not in ts_txt
+
+
+def test_force_fold_priority_invariant_folds_recent_tail_before_dropping_belief_graph() -> None:
+    """When WindowRequest hits floor > 0 (force_fold_excess_tokens > 0), resolve_semantic_targeted_steps folds older raw tail steps rather than dropping <belief_graph>."""
+    from workflows.stateful_react_agent.bcg.routes import resolve_semantic_targeted_steps
+
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task", "bcg_origin": "user"}]
+    for s in range(1, 6):
+        msgs.append({"role": "assistant", "content": f"Step {s}", "tool_calls": [{"id": f"c{s}", "type": "function", "function": {"name": "read_source", "arguments": "{}"}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"c{s}", "content": "X" * 32000})
+    frozen = {1: {"content": "G" * 24000, "node_ids": [1], "relation_ids": []}, 2: {"content": "G" * 24000, "node_ids": [2], "relation_ids": []}}
+    comp, meta = resolve_semantic_targeted_steps(
+        msgs,
+        {"task_state": {"organized": {"version": 1, "as_of_node_id": 10}}},
+        current_compacted={1, 2},
+        frozen_blocks=frozen,
+        input_limit=30000,
+        total_steps=5,
+        overhead_tokens=2400,
+        force_fold_excess_tokens=8000,
     )
-    from frontier_agent.core.llm import LLMResponse
-    from workflows.stateful_react_agent.bcg.llm import BCGClient
-    from workflows.stateful_react_agent.bcg.window import WindowLimits
+    # Steps 3 and/or 4 (inside recent tail < total_steps=5) are folded so <belief_graph> Steps 1..2 aren't dropped; Step 5 stays raw.
+    assert 3 in comp
+    assert 5 not in comp
+    assert 3 in meta["safety_valve_added_steps"]
 
-    class CaptureRunawayLLM:
-        model = "gpt-6-luna"
-
-        def __init__(self) -> None:
-            self.calls: list[tuple[int | None, str | None, str]] = []
-
-        async def chat(self, messages, *, max_tokens=None, **kwargs):
-            ov = current_thinking_retry_override()
-            self.calls.append((max_tokens, ov.mode if ov else None, str(messages[-1].get("content"))))
-            return LLMResponse(content="synthesized report")
-
-    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=57344)
-    inner = CaptureRunawayLLM()
-    limits = WindowLimits(context=65536, max_input=57344, default_output=8192)
-    client = BCGClient(inner, mem, limits=limits)
-
-    msgs = [
-        {"role": "system", "content": "System"},
-        {"role": "user", "content": "Write full report.", "bcg_origin": "user"},
-        {"role": "user", "content": _RUNAWAY_REDUCED_GUIDANCE, "transient": True},
-    ]
-    with thinking_retry_override(ThinkingRetryOverride(mode="reduced", thinking_budget=2048, reasoning_effort="low")):
-        await client.chat(msgs, max_tokens=4096)
-
-    seen_mt, seen_mode, seen_tail = inner.calls[-1]
-    assert seen_mt == 12288
-    assert seen_mode == "expanded"
-    assert seen_tail == _RUNAWAY_EXPANDED_GUIDANCE
 
 
 

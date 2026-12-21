@@ -1421,8 +1421,11 @@ def parse_and_validate_organized_state(
         for i in raw_verify:
             if type(i) is int and i in allowed_evidence and i not in seen_v:
                 fmeta = finding_by_id.get(i) or {}
-                # Guardrail: never raise verification alarms on untainted high-confidence findings.
-                if fmeta.get("tier") == "high" and not fmeta.get("tainted_by_conflicts"):
+                # Guardrail: never raise verification alarms on untainted high-confidence findings
+                # or healthy deterministic local computation outputs.
+                if (
+                    fmeta.get("tier") == "high" or fmeta.get("source_category") == "local_computation"
+                ) and not fmeta.get("tainted_by_conflicts"):
                     continue
                 seen_v.add(i)
                 verify_finding_ids.append(i)
