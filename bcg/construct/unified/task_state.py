@@ -789,7 +789,7 @@ _ORGANIZED_SECTIONS = (
     "### Deliverables, analytical synthesis & evidence map",
     "### Open contradictions & claims to verify",
     "### Earlier findings outside current window",
-    "### Cached sources (query with find_in_source / read_source, or inspect /sources/Sx.txt in run_python_code)",
+    "### Cached sources",
     "### Recent blocked / failed attempts (do not repeat blocked/403/404; transient timeouts may be retried once with smaller scope)",
 )
 
@@ -1338,6 +1338,8 @@ def _format_cached_source_line(entry: dict[str, Any]) -> str:
         meta_parts.append("inspected")
     elif entry["preview_truncated"]:
         meta_parts.append("preview only — unread")
+    elif entry["total_lines"] is not None:
+        meta_parts.append("full text fetched")
     meta_str = f" ({', '.join(meta_parts)})" if meta_parts else ""
     raw_url = str(entry.get("url") or "").strip()
     clean_url = _clean_display_url(raw_url)
@@ -1674,14 +1676,17 @@ def _render_organized_task_state(
         f"Treat this block as your thematic navigation map and analytical spine — read the {blocks_ref} "
         "first for exact figures, causal mechanisms, qualifying conditions, quotes, and tables; when finer "
         "original text or full tables are needed, inspect cached documents (`->Sx` / `/sources/Sx.txt`) "
-        f"directly via `read_source`, `find_in_source`, or `run_python_code`{recover_clause} (and fetch promising `[URL: ...]` "
+        f"directly using the supplied source/file inspection tools{recover_clause} (and fetch promising `[URL: ...]` "
         "primary leads from earlier search steps directly rather than repeating broad queries). "
         "Continue targeted searching and reading while key sub-dimensions, named frameworks/entities, or unread "
-        "primary sources remain open; once core evidence is well covered, synthesize clear causal mechanisms "
+        "primary sources remain open (`[partial]` / `Open gap` guide where further exploration adds value); "
+        "when writing your final synthesis, state clear overarching analytical conclusions, complete causal mechanisms "
         "(explaining both how a mechanism works and what functional purpose or downstream consequence it produces), "
-        "direct side-by-side cross-framework/case comparisons, and boundary conditions from high- and externally sourced "
-        "medium-confidence findings (treat medium-confidence external web/company/institutional facts as valid citable "
-        "evidence — never omit or mark them 'unverified'), and cross-check only genuinely low-confidence unbacked guesses or conflicted items."
+        "structural/trend characterizations, direct side-by-side cross-framework/case comparisons, and boundary conditions "
+        "from high- and externally sourced medium-confidence findings (treat medium-confidence external web/company/institutional "
+        "facts as valid citable evidence — never omit or mark them 'unverified', and do not withhold evidence-backed synthesis "
+        "conclusions merely because secondary/paywalled items remained `[partial]`), cross-checking only genuinely low-confidence "
+        "unbacked guesses or conflicted items."
     )
     lag = 0
     if type(org_step) is int and org_step > 0:

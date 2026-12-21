@@ -234,7 +234,7 @@ def test_render_task_state_organized_layout_freshness_conflicts_and_cleanup() ->
     all_vis = {10, 15, 20, 40, 41, 42}
     org_fresh, *_ = render_task_state(snap, None, already_visible_node_ids=all_vis, current_step=4)
     assert "up to date through your latest turn" in org_fresh
-    assert "synthesize clear causal mechanisms" in org_fresh
+    assert "complete causal mechanisms" in org_fresh
     assert "### Deliverables, analytical synthesis & evidence map" in org_fresh
     assert "Core evidence:" in org_fresh and "(high confidence)" in org_fresh and "(contested)" in org_fresh
     assert "Cross-step findings by step:" in org_fresh
@@ -2261,4 +2261,8 @@ def test_organizer_output_contract_preservation_and_rendering() -> None:
     rendered, _, _, _ = render_task_state(snap_with_org, budget=8000)
     assert "Required output structure & schema (from user request):" in rendered
     assert "Historical Background" in rendered
+    static_prefix = rendered.split("### Recent blocked")[0]
+    for hardcoded_tool in ("web_search", "web_fetch", "read_source", "find_in_source", "run_python_code"):
+        assert hardcoded_tool not in static_prefix
+
 

@@ -1809,5 +1809,58 @@ def test_tool_result_reasoning_effort_decouples_from_assistant_graph_effort(tmp_
     assert builder._tool_max_tokens == 16384
 
 
+@pytest.mark.asyncio
+async def test_bcg_client_disables_non_terminal_tools_during_plain_text_truncation_continuation(tmp_path) -> None:
+    """Mid-report truncation continuation disables non-terminal tools so leading chunks cannot be orphaned."""
+    from frontier_agent.core.llm import LLMResponse
+    from workflows.stateful_react_agent.bcg.llm import BCGClient
+
+    class CaptureLLM:
+        model = "gpt-6-luna"
+
+        def __init__(self) -> None:
+            self.seen_tools: list[object] = []
+
+        async def chat(self, messages, *, tools=None, **kwargs):
+            self.seen_tools.append(tools)
+            return LLMResponse(content="continued tail")
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=49152)
+    inner = CaptureLLM()
+    client = BCGClient(inner, mem)
+    tools = [
+        {"type": "function", "function": {"name": "web_search"}},
+        {"type": "function", "function": {"name": "bcg_recover"}},
+    ]
+    normal_msgs = [
+        {"role": "system", "content": "System"},
+        {"role": "user", "content": "Write report.", "bcg_origin": "user"},
+    ]
+    await client.chat(normal_msgs, tools=tools)
+    assert inner.seen_tools[-1] is not None and len(inner.seen_tools[-1]) == 2
+
+    cont_msgs = [
+        *normal_msgs,
+        {"role": "assistant", "content": "# Full Report Part 1..."},
+        {
+            "role": "user",
+            "content": (
+                "[system reminder] Your previous reply hit the output token limit and was "
+                "cut off mid-sentence. The partial text is above. Continue from exactly "
+                "where it stopped — do not repeat what you already wrote, and do not start "
+                "over. Be brief and reach a tool call or a complete answer this time."
+            ),
+        },
+    ]
+    await client.chat(cont_msgs, tools=tools)
+    assert inner.seen_tools[-1] is None
+
+    # Terminal submission tools (specialist workflows) remain available when present.
+    terminal_tools = [*tools, {"type": "function", "function": {"name": "submit_report"}}]
+    await client.chat(cont_msgs, tools=terminal_tools)
+    assert inner.seen_tools[-1] is not None
+
+
+
 
 

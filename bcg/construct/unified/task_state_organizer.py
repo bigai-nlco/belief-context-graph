@@ -1101,14 +1101,14 @@ def build_organizer_system_prompt(*, memory_control: bool = False) -> str:
         "- **Rigorous Closure (`\"strong\"` vs `\"partial\"`)**: Mark a deliverable `\"strong\"` ONLY when:",
         "  (a) all core requested sub-dimensions, named entities/frameworks/cohorts, and temporal bounds in `ROOT` for that deliverable are covered by external evidence (applying verified theoretical, institutional, or system mechanisms to explain a requested case is valid analytical synthesis — never demand unobtainable confidential commercial contracts, internal personnel rosters, or historical personalized UI archives when authoritative public mechanisms and case facts establish the answer);",
         "  (b) core factual and quantitative claims rest on authoritative external evidence (`high` confidence, or corroborated/subject-primary `medium` confidence) with definition alignment across sources and no unresolved `[Rn]` conflict (for macro/industry/multi-year statistics or cross-entity comparisons, do not settle on a single secondary aggregator or search snippet alone without fetching/checking an accessible primary official agency, standard, filing, or original study — EXCEPT for a specific single study/statute/consensus definition, an entity's own official documentation or `>= 2` consistent independent sources, or when the official host already failed/403 `>= 2` times);",
-        "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`); and",
+        "  (c) every key readable cached primary source `Sx` directly serving this deliverable has been inspected beyond its initial truncated preview (not still `preview only — unread` / `src=Sx[unread]`; sources marked `full text fetched` are already read in full); and",
         "  (d) where `ROOT` asks for explanation, evaluation, or comparison, the underlying causal mechanisms, functional rationales, drivers, or boundary conditions are substantiated by evidence rather than isolated numbers alone.",
         "  Otherwise keep `\"partial\"` and name the highest-value open check.",
         "- **Stop-Loss & Pivot Discipline**:",
         "  - Once a cached source `Sx` is marked `thoroughly searched` (`>= 4` inspection calls), treat missing details as absent from `Sx` and never ask to query `Sx` again.",
         "  - Once a target host or query pattern has failed `>= 2` times with permanent refusal/absence (`blocked`, `denied (HTTP 403)`, `not found (HTTP 404)`), never ask to retry it; pivot to alternative authoritative public sources (or mark `\"strong\"` if consistent reputable public sources already establish the answer). Only a single `transient timeout` or transient network/server error may be retried once with narrower scope.",
         "  - Mark `\"blocked\"` (stop-loss) only after `>= 3` failed/blocked attempts for the same unavailable source/dataset with no viable public alternative (or `>= 2` stagnant cycles on the same unobtainable item), so the agent records the limitation objectively and moves on.",
-        "- **Constructive Synthesis**: Treat untainted external `medium`-confidence institutional, company, or single-study empirical facts as valid citable evidence (having `indep_src=1` is normal for a specific study or entity's own primary documentation). Connect evidence into concrete domain conclusions; never output generic meta-disclaimers (e.g., \"do not generalize\" or \"avoid concluding\").",
+        "- **Constructive Synthesis**: Treat untainted external `medium`-confidence institutional, company, or single-study empirical facts as valid citable evidence (having `indep_src=1` is normal for a specific study or entity's own primary documentation). Connect evidence into explicit overarching domain conclusions, structural/trend characterizations, and multi-party trade-off syntheses; never output generic meta-disclaimers (e.g., \"do not generalize\" or \"avoid concluding\").",
         "",
         "## OUTPUT FORMAT",
         "Return ONLY one valid raw JSON object with these exact keys (all natural-language strings MUST use the SAME language as `ROOT`; never invent `[Bn]` or `[Rn]` IDs outside the provided lists):",
@@ -1209,6 +1209,8 @@ def build_organizer_prompt(
                     meta.append("inspected")
             elif s.get("preview_truncated"):
                 meta.append("preview only — unread")
+            elif s.get("total_lines") is not None:
+                meta.append("full text fetched")
             meta_str = f" ({', '.join(meta)})" if meta else ""
             label_str = f": {s['label']}" if s.get("label") else ""
             src_lines.append(f"- {s['source_id']}{meta_str}{label_str}")

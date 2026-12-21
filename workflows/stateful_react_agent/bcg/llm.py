@@ -9,8 +9,47 @@ from typing import Any
 from frontier_agent.core.llm import LLMClient, LLMResponse, StreamDelta
 from frontier_agent.core.messages import Message
 
+from .messages import is_truncation_continuation_nudge, split_truncation_continuation_tail
 from .runtime import BCGMemory
 from .window import WindowLimits, WindowRequest
+
+_TERMINAL_SUBMISSION_TOOLS = frozenset({"submit_report", "submit_result", "submit_answer", "finish"})
+
+
+def _tool_name(tool_def: dict[str, Any]) -> str:
+    name = tool_def.get("name")
+    if isinstance(name, str) and name:
+        return name
+    fn = tool_def.get("function")
+    if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+        return fn["name"]
+    return ""
+
+
+def _is_plain_text_truncation_continuation(
+    messages: list[Message],
+    tools: list[dict[str, Any]] | None,
+) -> bool:
+    """True when resuming a truncated tool-free final reply that must stitch as plain text.
+
+    In ``agent_core``'s loop, any tool call emitted on a truncation-continuation turn
+    executes ``truncated_text_parts.clear()`` and orphans the already-emitted leading
+    chunks. When no terminal submission tool is required, disable tool schemas for the
+    in-flight continuation call so the reply resumes and stitches deterministically.
+    """
+    if not messages:
+        return False
+    has_tail = bool(messages[-1].get("transient") and messages[-1].get("role") == "user")
+    durable = messages[:-1] if has_tail else messages
+    _, cont_tail, _ = split_truncation_continuation_tail(durable)
+    if not cont_tail or not is_truncation_continuation_nudge(cont_tail[-1]):
+        return False
+    if tools and any(
+        isinstance(t, dict) and _tool_name(t) in _TERMINAL_SUBMISSION_TOOLS
+        for t in tools
+    ):
+        return False
+    return True
 
 
 class BCGClient:
@@ -32,7 +71,13 @@ class BCGClient:
             return await self.memory.prepare_window(durable, tail, tools, self.limits, max_tokens)
         return [*(await self.memory.prepare(durable)), *tail], None
 
-    def _filter_tools(self, tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    def _filter_tools(
+        self,
+        tools: list[dict[str, Any]] | None,
+        messages: list[Message] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        if messages is not None and _is_plain_text_truncation_continuation(messages, tools):
+            return None
         if not tools or self.memory.settings.expose_recover_tool:
             return tools
         filtered = [
@@ -58,7 +103,7 @@ class BCGClient:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> LLMResponse:
-        eff_tools = self._filter_tools(tools)
+        eff_tools = self._filter_tools(tools, messages)
         projected, window = await self._project(messages, eff_tools, max_tokens)
         try:
             while True:
@@ -83,7 +128,7 @@ class BCGClient:
         extra_headers: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> AsyncIterator[StreamDelta]:
-        eff_tools = self._filter_tools(tools)
+        eff_tools = self._filter_tools(tools, messages)
         projected, window = await self._project(messages, eff_tools, max_tokens)
         audited = False
         try:
