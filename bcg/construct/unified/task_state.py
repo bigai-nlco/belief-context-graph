@@ -1823,6 +1823,32 @@ def _render_organized_task_state(
         excluded_verify_ids=pure_low_verify,
     )
 
+    next_explore = _replace_edge_refs(
+        str(
+            organized.get("next_explore")
+            or organized.get("focus")
+            or organized.get("readiness_reason")
+            or organized.get("strategy_note")
+            or ""
+        ).strip(),
+        edges,
+    )
+    mature_synthesis_mode = bool(compacted_set) and (len(compacted_set) >= 8 or not next_explore)
+    shown_compacted_deref: set[int] = set()
+
+    def _format_compacted_anchor_bullet(nid: int, *, max_chars: int = 280) -> str:
+        s_n = int(step_by_nid.get(nid) or 0)
+        sid_n = _node_cached_source_id(nodes[nid])
+        if sid_n and valid_cached_sids and sid_n not in valid_cached_sids:
+            sid_n = None
+        loc_parts = [f"B{nid}"]
+        if s_n > 0:
+            loc_parts.append(f"Step {s_n}->{sid_n}" if sid_n else f"Step {s_n}")
+        elif sid_n:
+            loc_parts.append(f"->{sid_n}")
+        claim_txt = _clip_state_text(_display(nodes[nid]), max_chars)
+        return f"     * [{', '.join(loc_parts)}] {claim_txt}"
+
     for idx, (entry, ev_map) in enumerate(zip(raw_delivs, expanded_map), start=1):
         d_status = str(entry.get("status") or "missing")
         core_ids = ev_map["core_ids"]
@@ -1846,6 +1872,50 @@ def _render_organized_task_state(
             step_dir = _format_step_directory(all_ids)
             if step_dir:
                 entry_lines.append(f"   - Cross-step findings by step: {step_dir}")
+        if mature_synthesis_mode and d_status != "missing":
+            comp_cands: list[int] = []
+            for cand_nid in (*core_ids, *ev_map["related_ids"]):
+                if (
+                    cand_nid in shown_compacted_deref
+                    or cand_nid not in nodes
+                    or cand_nid in conflict_endpoints
+                    or cand_nid in pure_low_verify
+                ):
+                    continue
+                s_cand = int(step_by_nid.get(cand_nid) or 0)
+                if s_cand not in compacted_set:
+                    continue
+                if nodes[cand_nid].get("role") != "tool" and nodes[cand_nid].get("task_role") != "conclusion":
+                    continue
+                if not is_eligible_finding_node(nodes[cand_nid], _display(nodes[cand_nid])):
+                    continue
+                comp_cands.append(cand_nid)
+            comp_distinct = _distinct(
+                comp_cands,
+                nodes,
+                cover_threshold=0.62,
+                jaccard_threshold=0.52,
+                extra_stop=_INVENTORY_WORDS,
+            )
+            if comp_distinct:
+                core_set = set(core_ids)
+                tier_rank = {"high": 3, "medium": 2, "low": 1}
+                ranked_anchors = sorted(
+                    comp_distinct,
+                    key=lambda i: (
+                        i in core_set,
+                        tier_rank.get((epistemic.get(i) or {}).get("tier", ""), 0),
+                        (epistemic.get(i) or {}).get("confidence") or 0.0,
+                        bool(_node_cached_source_id(nodes[i])),
+                        i,
+                    ),
+                    reverse=True,
+                )[:4]
+                ranked_anchors.sort(key=lambda i: (int(step_by_nid.get(i) or 0), i))
+                entry_lines.append("   - Key compacted findings:")
+                for a_nid in ranked_anchors:
+                    shown_compacted_deref.add(a_nid)
+                    entry_lines.append(_format_compacted_anchor_bullet(a_nid))
         synth_txt = _replace_edge_refs(str(entry.get("synthesis") or "").strip(), edges)
         if synth_txt and d_status not in {"missing"}:
             entry_lines.append(f"   - Cross-step synthesis: {escape(synth_txt, quote=False)}")
@@ -1858,17 +1928,6 @@ def _render_organized_task_state(
         elif d_status not in {"strong", "covered"} and raw_missing:
             entry_lines.append(f"   - Open gap to investigate: {escape(raw_missing, quote=False)}")
         add(0, 0, idx, entry_lines, set(all_ids))
-
-    next_explore = _replace_edge_refs(
-        str(
-            organized.get("next_explore")
-            or organized.get("focus")
-            or organized.get("readiness_reason")
-            or organized.get("strategy_note")
-            or ""
-        ).strip(),
-        edges,
-    )
     if next_explore:
         lag_note = ""
         if lag == 1 and type(org_step) is int and org_step > 0:

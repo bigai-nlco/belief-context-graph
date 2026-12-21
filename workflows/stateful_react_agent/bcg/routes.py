@@ -78,6 +78,16 @@ _FAILED_TOOL_STUB_RE = re.compile(
     r"fetch unavailable|checking your browser before accessing|\bHTTP\s+(?:40[134]|429|5\d\d)\b",
     re.I,
 )
+_PROCEDURAL_THOUGHT_RE = re.compile(
+    r"^(?:the\s+(?:assistant|agent)\s+)?(?:"
+    r"sets?\s+a\s+research\s+scope\b|"
+    r"needs?\s+to\s+(?:reconcile|clarify|check|verify|search|locate|inspect|review|find)\b|"
+    r"assesses?\s+that\s+the\s+task\s+calls\s+for\b|"
+    r"considers?\s+(?:firsthand\s+verification|locating|checking|searching|inspecting)\b|"
+    r"is\s+looking\s+into\b"
+    r")",
+    re.I,
+)
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", re.I)
 _STOP = frozenset({
     "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
@@ -274,9 +284,17 @@ def _render_immutable_step_delta(
     sorted_nids: list[int] = []
     for nid in sorted({nid for nid in step_node_ids if nid in nodes}):
         n = nodes[nid]
-        # Drop purely procedural Thought chatter (plan/progress) and failed/empty tool stubs.
-        if n.get("role") == "assistant" and not _v1_action(n) and n.get("task_role") in {"plan", "progress"}:
-            continue
+        # Drop purely procedural Thought chatter (plan/progress/meta-process diary) and failed/empty tool stubs.
+        if n.get("role") == "assistant" and not _v1_action(n):
+            if n.get("task_role") in {"plan", "progress"}:
+                continue
+            raw_a = str(n.get("belief") or n.get("decision") or "").strip()
+            if (
+                _PROCESS_META_RE.search(raw_a)
+                or is_meta_graph_chatter(raw_a)
+                or _PROCEDURAL_THOUGHT_RE.search(raw_a)
+            ):
+                continue
         if n.get("role") == "tool":
             if _v1_blocked_result(n):
                 continue

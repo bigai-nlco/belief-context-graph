@@ -1680,4 +1680,122 @@ def test_safety_valve_preserves_high_utilization_raw_context_when_organizer_hold
     assert meta_fit["est_tokens_after_resolve"] >= int(48_000 * 0.65)
 
 
+def test_procedural_thought_pruning_and_mature_compacted_anchor_deref() -> None:
+    """Procedural meta-diary assistant thoughts are pruned from compacted step blocks, and
+    <task_state> dereferences compacted deliverable anchors only on mature compaction (>=8 steps)
+    or synthesis readiness (empty next_explore), never duplicating uncompacted raw steps.
+    """
+    from bcg.construct.unified.task_state import render_task_state
+    from workflows.stateful_react_agent.bcg.routes import _render_immutable_step_delta
+
+    nodes = {
+        1: {"id": 1, "role": "user", "task_role": "task", "belief": "Analyze fiscal rules.", "source": {"turn_id": 1}},
+        10: {
+            "id": 10,
+            "role": "assistant",
+            "task_role": "decision",
+            "belief": "The assistant sets a research scope of using documents published before 2021.",
+            "confidence": 0.60,
+            "source": {"turn_id": 2},
+        },
+        11: {
+            "id": 11,
+            "role": "assistant",
+            "task_role": "conclusion",
+            "belief": "The assistant considers firsthand verification of primary sources essential for accurate citations.",
+            "confidence": 0.60,
+            "source": {"turn_id": 2},
+        },
+        12: {
+            "id": 12,
+            "role": "assistant",
+            "task_role": "conclusion",
+            "belief": "Norway separates net petroleum cash flows from annual budget spending through the GPFG.",
+            "confidence": 0.78,
+            "source": {"turn_id": 2},
+        },
+        13: {
+            "id": 13,
+            "role": "tool",
+            "task_role": "evidence",
+            "tool_name": "read_source",
+            "extraction_method": "compact_llm_body_result",
+            "source_cache": {"source_id": "S2", "url": "https://imf.org/2012.pdf"},
+            "belief": "IMF 2012 defines Dutch disease as resource windfalls drawing factors away from non-resource tradables.",
+            "confidence": 0.88,
+            "source": {"turn_id": 3},
+        },
+        20: {
+            "id": 20,
+            "role": "tool",
+            "task_role": "evidence",
+            "tool_name": "read_source",
+            "extraction_method": "compact_llm_body_result",
+            "source_cache": {"source_id": "S5", "url": "https://regjeringen.no/2017.pdf"},
+            "belief": "Norway lowered the GPFG expected real return guideline from 4 percent to 3 percent in 2017.",
+            "confidence": 0.91,
+            "source": {"turn_id": 19},
+        },
+    }
+    block, kept_nids, _ = _render_immutable_step_delta(1, [10, 11, 12, 13], nodes, [], node_steps={10: 1, 11: 1, 12: 1, 13: 1})
+    assert "[B10]" not in block and 10 not in kept_nids
+    assert "[B11]" not in block and 11 not in kept_nids
+    assert "[B12]" in block and "[B13]" in block
+
+    snap = {
+        "nodes": list(nodes.values()),
+        "relations": [],
+        "task_state": {
+            "version": 2,
+            "organized": {
+                "version": 1,
+                "as_of_node_id": 20,
+                "assistant_turns": 10,
+                "deliverables": [
+                    {
+                        "item": "Fiscal policy rules and Norway benchmark",
+                        "status": "partial",
+                        "evidence_ids": [13, 20],
+                        "synthesis": "IMF rules frame Norway's 3% GPFG guideline [B13][B20].",
+                        "missing_detail": "Verify 2019 mainland GDP share.",
+                    }
+                ],
+                "next_explore": "Inspect S5 table 2.",
+                "resolved_conflict_ids": [],
+            },
+        },
+    }
+    node_steps = {1: 0, 10: 1, 11: 1, 12: 1, 13: 1, 20: 10}
+
+    # Early exploration (<8 compacted steps + active next_explore): compact pointer-only
+    early_ts, *_ = render_task_state(
+        snap, None, already_visible_node_ids={12, 13, 20}, current_step=10, node_steps=node_steps, compacted_step_ids={1, 2}
+    )
+    assert "Key compacted findings:" not in early_ts
+
+    # Mature compaction (>=8 compacted steps): dereferences compacted [B13] but NOT raw Step 10 [B20]
+    mature_ts, *_ = render_task_state(
+        snap,
+        None,
+        already_visible_node_ids={12, 13, 20},
+        current_step=10,
+        node_steps=node_steps,
+        compacted_step_ids={1, 2, 3, 4, 5, 6, 7, 8},
+    )
+    assert "Key compacted findings:" in mature_ts
+    assert "[B13, Step 1->S2] IMF 2012 defines Dutch disease" in mature_ts
+    assert "[B20" not in mature_ts.split("Key compacted findings:")[1].split("Cross-step synthesis:")[0]
+
+    # Synthesis-ready (next_explore == "") even with <8 compacted steps: dereferences compacted [B13]
+    snap["task_state"]["organized"]["next_explore"] = ""
+    snap["task_state"]["organized"]["deliverables"][0]["status"] = "strong"
+    snap["task_state"]["organized"]["deliverables"][0]["missing_detail"] = ""
+    synth_ts, *_ = render_task_state(
+        snap, None, already_visible_node_ids={12, 13, 20}, current_step=10, node_steps=node_steps, compacted_step_ids={1, 2}
+    )
+    assert "Key compacted findings:" in synth_ts
+    assert "[B13, Step 1->S2]" in synth_ts
+
+
+
 
