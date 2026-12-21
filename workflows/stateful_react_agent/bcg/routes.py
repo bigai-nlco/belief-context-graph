@@ -79,13 +79,22 @@ _FAILED_TOOL_STUB_RE = re.compile(
     re.I,
 )
 _PROCEDURAL_THOUGHT_RE = re.compile(
-    r"^(?:the\s+(?:assistant|agent)\s+)?(?:"
+    r"^(?:(?:"
+    r"the\s+(?:assistant|agent)\s+(?:"
+    r"sets?\s+a\s+research\s+scope\b|"
+    r"needs?\s+to\s+(?:reconcile|clarify|check|verify|search|locate|inspect|review|find|establish|identify|obtain|gather|collect|confirm|harmonize)\b|"
+    r"assesses?\s+that\s+the\s+task\s+calls\s+for\b|"
+    r"considers?\s+(?:firsthand\s+verification|locating|checking|searching|inspecting)\b|"
+    r"is\s+(?:looking\s+into|seeing\s+only)\b|"
+    r"may\s+have\s+skipped\b|"
+    r"will\s+(?:include|exclude|focus|use|search|check|avoid)\b"
+    r")"
+    r")|(?:"
     r"sets?\s+a\s+research\s+scope\b|"
     r"needs?\s+to\s+(?:reconcile|clarify|check|verify|search|locate|inspect|review|find)\b|"
     r"assesses?\s+that\s+the\s+task\s+calls\s+for\b|"
-    r"considers?\s+(?:firsthand\s+verification|locating|checking|searching|inspecting)\b|"
-    r"is\s+looking\s+into\b"
-    r")",
+    r"considers?\s+(?:firsthand\s+verification|locating|checking|searching|inspecting)\b"
+    r"))",
     re.I,
 )
 _TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}", re.I)

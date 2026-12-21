@@ -157,6 +157,7 @@ class ToolResultSettings(_ForbidExtra):
     body_chars: int = Field(default=20000, ge=1000)
     body_max_facts: int = Field(default=10, ge=1)
     body_tools: list[str] | None = None
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class IncrementalMergeSettings(_ForbidExtra):

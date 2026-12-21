@@ -430,6 +430,24 @@ class PreserveTranscriptPolicy:
         return messages
 
 
+def _rewrite_report_continuation_tail(cont_tail: list[Message]) -> list[Message]:
+    """Preserve full analytical synthesis depth across multi-chunk tool-free final responses.
+
+    Replaces the generic loop nudge's ``Be brief and reach a tool call...`` suffix on a
+    deep-copied continuation tail so raw ``messages`` stays untouched for digest/stitching.
+    """
+    copied = copy.deepcopy(cont_tail)
+    for msg in copied:
+        if is_truncation_continuation_nudge(msg) and isinstance(msg.get("content"), str):
+            msg["content"] = msg["content"].replace(
+                "Be brief and reach a tool call or a complete answer this time.",
+                "Continue writing the remaining sections with full analytical depth, concrete evidence specificity, "
+                "causal explanations, side-by-side comparisons, and complete References — do not abbreviate or compress "
+                "remaining sections.",
+            )
+    return copied
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
@@ -1482,7 +1500,7 @@ class BCGMemory:
                 plan = self._plan_for_route(base_msgs, update_state=False)
             proj_base, details = self._compact_after(base_msgs, plan, floor)
             if cont_tail:
-                proj_full = [*proj_base, *copy.deepcopy(cont_tail)]
+                proj_full = [*proj_base, *_rewrite_report_continuation_tail(cont_tail)]
                 details = {
                     **details,
                     "continuation_frozen": True,
@@ -1540,7 +1558,7 @@ class BCGMemory:
                         plan = self._plan_for_route(base_msgs, update_state=False)
                         proj_base, new_details = self._compact_after(base_msgs, plan, 0)
                         if cont_tail:
-                            projected = [*proj_base, *copy.deepcopy(cont_tail)]
+                            projected = [*proj_base, *_rewrite_report_continuation_tail(cont_tail)]
                             new_details = {
                                 **new_details,
                                 "continuation_frozen": True,
@@ -1648,7 +1666,7 @@ class BCGMemory:
                     self._pre_cont_projection = copy.deepcopy(base_proj)
                     self._pre_cont_event = copy.deepcopy(base_ev)
 
-                result = [*copy.deepcopy(base_proj), *copy.deepcopy(cont_tail)]
+                result = [*copy.deepcopy(base_proj), *_rewrite_report_continuation_tail(cont_tail)]
                 for carry_k in (
                     "context_mode",
                     "compaction_route",

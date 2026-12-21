@@ -956,7 +956,9 @@ async def test_truncation_continuation_freezes_compaction_preserves_prefix_and_s
     # followed immediately by [part1, cont_nudge] with NO <task_state> slammed after cont_nudge!
     assert proj_cont[:-2] == proj_before
     assert proj_cont[-2]["content"] == part1["content"]
-    assert proj_cont[-1]["content"] == TRUNCATION_CONTINUATION_GUIDANCE
+    assert "Be brief" not in proj_cont[-1]["content"]
+    assert "full analytical depth" in proj_cont[-1]["content"]
+    assert h_cont[-1]["content"] == TRUNCATION_CONTINUATION_GUIDANCE
 
     # Once the reply finishes (`part2`) and a genuine multi-turn follow-up user turn arrives,
     # BCG unfreezes, excludes `cont_nudge` from the graph, and ingests `part1 + part2` as ONE unified assistant turn!
@@ -1778,6 +1780,33 @@ def test_procedural_thought_pruning_and_compact_pointer_task_state() -> None:
     assert "Cross-step findings by step:" in ts_block
     assert "Step 1 [B13->S2]" in ts_block
     assert "Step 10 (raw, S5)" in ts_block
+
+
+def test_tool_result_reasoning_effort_decouples_from_assistant_graph_effort(tmp_path) -> None:
+    """tool_results.reasoning_effort allows low reasoning on tool fact distillation while keeping assistant/edge extraction at none."""
+    from bcg.config.schema import ToolResultSettings
+    from bcg.construct.unified.stream import StreamOptions, StreamingBeliefBuilder
+
+    trs = ToolResultSettings.model_validate({"semantic_extraction": True, "reasoning_effort": "low"})
+    assert trs.reasoning_effort == "low"
+
+    opt = StreamOptions(reasoning_effort="none")
+    opt.apply_belief_graph_config({"tool_results": {"semantic_extraction": True, "reasoning_effort": "low"}})
+    assert opt.reasoning_effort == "none"
+    assert opt.tool_result_reasoning_effort == "low"
+
+    builder = StreamingBeliefBuilder(
+        client=object(),
+        model="gpt-6-luna",
+        item_id="test_item",
+        out_dir=tmp_path,
+        options=opt,
+        max_tokens=8192,
+    )
+    assert builder.options.reasoning_effort == "none"
+    assert builder._edge_reasoning_effort == "none"
+    assert builder._tool_reasoning_effort == "low"
+    assert builder._tool_max_tokens == 16384
 
 
 

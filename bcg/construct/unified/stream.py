@@ -169,6 +169,7 @@ class StreamOptions:
     tool_result_body_chars: int = 20000
     tool_result_body_max_facts: int = 10
     tool_result_body_tools: tuple[str, ...] = BODY_RESULT_TOOLS
+    tool_result_reasoning_effort: str | None = None
     # Retained for configuration compatibility with the hybrid backend. Unified
     # extraction asks the graph model to emit stance and entities with each node.
     stance_config: dict[str, Any] = field(default_factory=dict)
@@ -253,6 +254,10 @@ class StreamOptions:
                 self.tool_result_body_tools = tuple(
                     str(name) for name in tool_result_cfg["body_tools"]
                 )
+            if tool_result_cfg.get("reasoning_effort") is not None and str(tool_result_cfg["reasoning_effort"]).strip():
+                self.tool_result_reasoning_effort = llm.resolve_reasoning_effort(
+                    "", str(tool_result_cfg["reasoning_effort"])
+                )
         stance_cfg = cfg.get("stance") or {}
         if isinstance(stance_cfg, dict):
             merged_stance_cfg = dict(self.stance_config or {})
@@ -308,6 +313,11 @@ class StreamOptions:
             "tool_result_body_chars": self.tool_result_body_chars,
             "tool_result_body_max_facts": self.tool_result_body_max_facts,
             "tool_result_body_tools": list(self.tool_result_body_tools),
+            **(
+                {"tool_result_reasoning_effort": self.tool_result_reasoning_effort}
+                if self.tool_result_reasoning_effort
+                else {}
+            ),
             "stance": normalize_stance_config(self.stance_config),
             "entities": normalize_entity_config(self.entity_config),
             "confidence_config": normalize_confidence_config(self.confidence_config),
@@ -356,6 +366,15 @@ class StreamingBeliefBuilder:
         self._edge_reasoning_effort = llm.resolve_reasoning_effort(
             model,
             self._edge_policy.reasoning_effort or self.options.reasoning_effort,
+        )
+        self._tool_reasoning_effort = llm.resolve_reasoning_effort(
+            model,
+            self.options.tool_result_reasoning_effort or self.options.reasoning_effort,
+        )
+        self._tool_max_tokens = (
+            max(int(self.max_tokens or 4096), 16384)
+            if self._tool_reasoning_effort and self._tool_reasoning_effort != "none"
+            else self.max_tokens
         )
         self._edge_reranker = (
             get_local_reranker(
@@ -831,8 +850,8 @@ class StreamingBeliefBuilder:
             max_facts=opt.tool_result_body_max_facts,
             body_chars=opt.tool_result_body_chars,
             tools=opt.tool_result_body_tools,
-            max_tokens=self.max_tokens,
-            reasoning_effort=opt.reasoning_effort,
+            max_tokens=self._tool_max_tokens,
+            reasoning_effort=self._tool_reasoning_effort,
             classifier=self.classifier,
         )
         for index, result in zip(indices, extracted, strict=True):
@@ -899,8 +918,8 @@ class StreamingBeliefBuilder:
                 max_results=opt.tool_result_max_search_results,
                 max_snippet_chars=opt.tool_result_max_snippet_chars,
                 max_facts=opt.tool_result_max_facts,
-                max_tokens=self.max_tokens,
-                reasoning_effort=opt.reasoning_effort,
+                max_tokens=self._tool_max_tokens,
+                reasoning_effort=self._tool_reasoning_effort,
             )
         prepared: list[dict[str, Any] | None] = list(semantic_results)
         for offset in range(semantic_count, len(contents)):
@@ -1141,8 +1160,8 @@ class StreamingBeliefBuilder:
                 max_results=opt.tool_result_max_search_results,
                 max_snippet_chars=opt.tool_result_max_snippet_chars,
                 max_facts=opt.tool_result_max_facts,
-                max_tokens=self.max_tokens,
-                reasoning_effort=opt.reasoning_effort,
+                max_tokens=self._tool_max_tokens,
+                reasoning_effort=self._tool_reasoning_effort,
             )
         flat_results: list[dict[str, Any] | None] = list(semantic_results)
         for item in flat_items[semantic_count:]:
@@ -1450,8 +1469,8 @@ class StreamingBeliefBuilder:
                     max_results=opt.tool_result_max_search_results,
                     max_snippet_chars=opt.tool_result_max_snippet_chars,
                     max_facts=opt.tool_result_max_facts,
-                    max_tokens=self.max_tokens,
-                    reasoning_effort=opt.reasoning_effort,
+                    max_tokens=self._tool_max_tokens,
+                    reasoning_effort=self._tool_reasoning_effort,
                 )
                 if (
                     node_res is not None
