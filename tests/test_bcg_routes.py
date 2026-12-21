@@ -1861,6 +1861,53 @@ async def test_bcg_client_disables_non_terminal_tools_during_plain_text_truncati
     assert inner.seen_tools[-1] is not None
 
 
+@pytest.mark.asyncio
+async def test_bcg_client_upgrades_skipped_first_runaway_retry_using_compacted_window(tmp_path) -> None:
+    """When agent_core skips 1.5x runaway expansion due to uncompacted durable messages, BCGClient restores it from compacted headroom."""
+    from agent_core.runtime.llm_request_overrides import (
+        ThinkingRetryOverride,
+        current_thinking_retry_override,
+        thinking_retry_override,
+    )
+    from agent_core.runtime.loop._runaway import (
+        _RUNAWAY_EXPANDED_GUIDANCE,
+        _RUNAWAY_REDUCED_GUIDANCE,
+    )
+    from frontier_agent.core.llm import LLMResponse
+    from workflows.stateful_react_agent.bcg.llm import BCGClient
+    from workflows.stateful_react_agent.bcg.window import WindowLimits
+
+    class CaptureRunawayLLM:
+        model = "gpt-6-luna"
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[int | None, str | None, str]] = []
+
+        async def chat(self, messages, *, max_tokens=None, **kwargs):
+            ov = current_thinking_retry_override()
+            self.calls.append((max_tokens, ov.mode if ov else None, str(messages[-1].get("content"))))
+            return LLMResponse(content="synthesized report")
+
+    mem = _make_memory(tmp_path, "semantic_targeted", input_limit=57344)
+    inner = CaptureRunawayLLM()
+    limits = WindowLimits(context=65536, max_input=57344, default_output=8192)
+    client = BCGClient(inner, mem, limits=limits)
+
+    msgs = [
+        {"role": "system", "content": "System"},
+        {"role": "user", "content": "Write full report.", "bcg_origin": "user"},
+        {"role": "user", "content": _RUNAWAY_REDUCED_GUIDANCE, "transient": True},
+    ]
+    with thinking_retry_override(ThinkingRetryOverride(mode="reduced", thinking_budget=2048, reasoning_effort="low")):
+        await client.chat(msgs, max_tokens=4096)
+
+    seen_mt, seen_mode, seen_tail = inner.calls[-1]
+    assert seen_mt == 12288
+    assert seen_mode == "expanded"
+    assert seen_tail == _RUNAWAY_EXPANDED_GUIDANCE
+
+
+
 
 
 

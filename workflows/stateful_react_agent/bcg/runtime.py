@@ -442,9 +442,9 @@ def _rewrite_report_continuation_tail(cont_tail: list[Message]) -> list[Message]
             msg["content"] = msg["content"].replace(
                 "Be brief and reach a tool call or a complete answer this time.",
                 "Continue directly in plain Markdown from the exact cut point without invoking any tools — "
-                "complete the remaining sections with full analytical depth, explicit overarching conclusions, "
-                "concrete evidence specificity, causal explanations, side-by-side comparisons, and complete References, "
-                "without abbreviating or compressing remaining sections.",
+                "complete the remaining sections with full analytical depth, concrete evidence specificity, "
+                "causal explanations, side-by-side comparisons, and complete References, without abbreviating "
+                "or compressing remaining sections.",
             )
     return copied
 
@@ -781,9 +781,7 @@ def _build_compaction_context_guide(
             "verify definitions and scope, state established primary classifications or critiques directly without diluting "
             "them via both-sides hedging, and explain empirical moderating conditions or scope boundaries where outcomes vary by context.\n"
             "Treat <task_state> as your thematic navigation map and analytical scaffold, never a substitute for full node "
-            f"details ({lookup_desc[:-1]}): status tags ([partial] / Open gap) indicate where additional research lookups "
-            "can still add value during exploration — never treat them as instructions to hedge or withhold conclusions "
-            "supported by your gathered evidence when writing your final response.\n"
+            f"details: {lookup_desc}\n"
         )
 
     if route == "task_state_only":
@@ -872,11 +870,7 @@ def _build_compaction_context_guide(
             "precision rather than generic paraphrases), explain complete causal chains (how a mechanism operates AND what "
             "functional purpose, rationale, or downstream consequence it produces), connect verified theoretical, physical, "
             "or institutional mechanisms directly to explain and evaluate the requested cases, scenarios, and design trade-offs "
-            "(rather than withholding analysis over unobtainable confidential records or historical UI samples), state clear "
-            "overarching analytical conclusions, dominant structural/trend takeaways, functional role boundaries, and multi-actor "
-            "responsibility or trade-off syntheses directly supported by the body of evidence (rather than framing well-supported "
-            "themes merely as open questions or stopping short of explicit conclusions when minor secondary or paywalled sources "
-            "were unavailable), make direct "
+            "(rather than withholding analysis over unobtainable confidential records or historical UI samples), make direct "
             "side-by-side comparisons across frameworks, rules, or cases (contrasting objectives, mechanisms, trade-offs, and "
             "operating conditions), follow any user-specified section headings, role/entity labels, and table column headers "
             "verbatim, and if your response continues across an output-length boundary, resume at the exact cut point without "
