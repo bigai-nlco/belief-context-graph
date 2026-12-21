@@ -1680,10 +1680,9 @@ def test_safety_valve_preserves_high_utilization_raw_context_when_organizer_hold
     assert meta_fit["est_tokens_after_resolve"] >= int(48_000 * 0.65)
 
 
-def test_procedural_thought_pruning_and_mature_compacted_anchor_deref() -> None:
-    """Procedural meta-diary assistant thoughts are pruned from compacted step blocks, and
-    <task_state> dereferences compacted deliverable anchors only on mature compaction (>=8 steps)
-    or synthesis readiness (empty next_explore), never duplicating uncompacted raw steps.
+def test_procedural_thought_pruning_and_compact_pointer_task_state() -> None:
+    """Procedural meta-diary assistant thoughts are pruned from compacted step blocks, while
+    <task_state> stays a compact pointer-and-synthesis map without duplicating [Bn] prose inline.
     """
     from bcg.construct.unified.task_state import render_task_state
     from workflows.stateful_react_agent.bcg.routes import _render_immutable_step_delta
@@ -1766,15 +1765,7 @@ def test_procedural_thought_pruning_and_mature_compacted_anchor_deref() -> None:
         },
     }
     node_steps = {1: 0, 10: 1, 11: 1, 12: 1, 13: 1, 20: 10}
-
-    # Early exploration (<8 compacted steps + active next_explore): compact pointer-only
-    early_ts, *_ = render_task_state(
-        snap, None, already_visible_node_ids={12, 13, 20}, current_step=10, node_steps=node_steps, compacted_step_ids={1, 2}
-    )
-    assert "Key compacted findings:" not in early_ts
-
-    # Mature compaction (>=8 compacted steps): dereferences compacted [B13] but NOT raw Step 10 [B20]
-    mature_ts, *_ = render_task_state(
+    ts_block, *_ = render_task_state(
         snap,
         None,
         already_visible_node_ids={12, 13, 20},
@@ -1782,19 +1773,11 @@ def test_procedural_thought_pruning_and_mature_compacted_anchor_deref() -> None:
         node_steps=node_steps,
         compacted_step_ids={1, 2, 3, 4, 5, 6, 7, 8},
     )
-    assert "Key compacted findings:" in mature_ts
-    assert "[B13, Step 1->S2] IMF 2012 defines Dutch disease" in mature_ts
-    assert "[B20" not in mature_ts.split("Key compacted findings:")[1].split("Cross-step synthesis:")[0]
-
-    # Synthesis-ready (next_explore == "") even with <8 compacted steps: dereferences compacted [B13]
-    snap["task_state"]["organized"]["next_explore"] = ""
-    snap["task_state"]["organized"]["deliverables"][0]["status"] = "strong"
-    snap["task_state"]["organized"]["deliverables"][0]["missing_detail"] = ""
-    synth_ts, *_ = render_task_state(
-        snap, None, already_visible_node_ids={12, 13, 20}, current_step=10, node_steps=node_steps, compacted_step_ids={1, 2}
-    )
-    assert "Key compacted findings:" in synth_ts
-    assert "[B13, Step 1->S2]" in synth_ts
+    assert "Key compacted findings:" not in ts_block
+    assert "Core evidence:" in ts_block
+    assert "Cross-step findings by step:" in ts_block
+    assert "Step 1 [B13->S2]" in ts_block
+    assert "Step 10 (raw, S5)" in ts_block
 
 
 
