@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,7 +28,7 @@ def text_content(value: Any) -> str:
         raise UnsupportedHistory("unsupported_content")
     parts = []
     for block in value:
-        if not isinstance(block, dict) or block.get("type") not in {
+        if not isinstance(block, dict) or not isinstance(block.get("type"), str) or block.get("type") not in {
             "text",
             "input_text",
             "output_text",
@@ -73,6 +72,8 @@ def _reasoning(block: dict[str, Any]) -> str:
 def assistant_text(message: Message) -> str:
     """Readable content only. Never send signatures/ciphertext to the graph."""
     content = message.get("content")
+    if message.get("reasoning_content") is not None and not isinstance(message["reasoning_content"], str):
+        raise UnsupportedHistory("invalid_reasoning_content")
     thinking = message.get("reasoning_content") or ""
     parts: list[str] = []
     if thinking:
@@ -82,6 +83,21 @@ def assistant_text(message: Message) -> str:
             if not isinstance(block, dict):
                 raise UnsupportedHistory("invalid_assistant_block")
             kind = block.get("type")
+            if not isinstance(kind, str):
+                raise UnsupportedHistory("invalid_assistant_block_type")
+            if kind == "reasoning":
+                for key in ("summary", "content"):
+                    entries = block.get(key)
+                    if entries is not None and (not isinstance(entries, list) or any(
+                        not isinstance(part, dict) or not isinstance(part.get("text"), str)
+                        or not isinstance(part.get("type", ""), str)
+                        for part in entries
+                    )):
+                        raise UnsupportedHistory(f"invalid_reasoning_{key}")
+                if any(block.get(key) is not None and not isinstance(block[key], str) for key in ("id", "encrypted_content")):
+                    raise UnsupportedHistory("invalid_reasoning_metadata")
+            if kind == "thinking" and not isinstance(block.get("thinking", ""), str):
+                raise UnsupportedHistory("invalid_thinking_block")
             if kind in {"thinking", "reasoning"}:
                 exposed = block.get("thinking", "") if kind == "thinking" else _reasoning(block)
                 if exposed and exposed != thinking:
@@ -104,89 +120,120 @@ def xml_json(tag: str, value: dict[str, Any]) -> str:
     return f"<{tag}>\n{text}\n</{tag}>"
 
 
-def tool_calls(message: Message) -> dict[str, dict[str, Any]]:
+def _native_call_blocks(message: Message) -> list[dict[str, Any]]:
+    """Use the same native container as graph serialization, including saved trajectories."""
+    blocks = message.get("content")
+    if not isinstance(blocks, list) or not blocks:
+        blocks = message.get("thinking_blocks")
+        if blocks is not None:
+            if not isinstance(blocks, list):
+                raise UnsupportedHistory("invalid_thinking_blocks")
+            assistant_text({"content": blocks})
+    return [
+        block for block in blocks or ()
+        if isinstance(block, dict) and block.get("type") in ("tool_use", "function_call")
+    ]
+
+
+def _has_any_tool_call_attempt(message: Message) -> bool:
+    """Check whether an assistant message attempted any tool/function call, raising `UnsupportedHistory` on non-list `tool_calls` (`R5-P0-04A`, `R6-P1-10`)."""
+    if not isinstance(message, dict):
+        raise UnsupportedHistory("invalid_message_container")
+    raw_tc = message.get("tool_calls")
+    if raw_tc is not None and not isinstance(raw_tc, list):
+        raise UnsupportedHistory("invalid_tool_calls_container")
+    if raw_tc:
+        return True
+    return bool(_native_call_blocks(message))
+
+
+def _parse_call_seq(seq: list[Any]) -> dict[str, dict[str, Any]]:
     calls: dict[str, dict[str, Any]] = {}
-    raw_calls = message.get("tool_calls") or []
-    content = message.get("content")
-    # Native block lists sometimes carry calls without the duplicate top-level
-    # tool_calls field. Read them without changing the original message.
-    if not raw_calls and isinstance(content, list):
-        raw_calls = [
-            block
-            for block in content
-            if isinstance(block, dict) and block.get("type") in {"tool_use", "function_call"}
-        ]
-    for call in raw_calls:
-        if not isinstance(call, dict):
+    for call in seq:
+        if not isinstance(call, dict) or not isinstance(call.get("type", ""), str):
             raise UnsupportedHistory("invalid_tool_call")
         call_id = call.get("call_id") or call.get("id")
-        function = call.get("function") or call
-        if not isinstance(function, dict):
+        raw_fn = call.get("function")
+        if raw_fn is not None and not isinstance(raw_fn, dict):
             raise UnsupportedHistory("invalid_tool_function")
+        function = raw_fn if isinstance(raw_fn, dict) else call
         name = function.get("name")
         arguments = function.get("arguments", function.get("args", function.get("input", {})))
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise UnsupportedHistory("invalid_tool_arguments") from exc
-        if not isinstance(call_id, str) or not call_id or call_id in calls:
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in calls:
             raise UnsupportedHistory("missing_or_duplicate_call_id")
-        if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+        if not isinstance(name, str) or not name.strip() or not isinstance(arguments, dict):
             raise UnsupportedHistory("invalid_tool_arguments")
+        try:
+            json.dumps(arguments, allow_nan=False, sort_keys=True)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise UnsupportedHistory("invalid_tool_arguments") from exc
         calls[call_id] = {"id": call_id, "name": name, "arguments": arguments}
     return calls
 
 
-_THINKING_TAG_RE = re.compile(r"<thinking>\s*(.*?)\s*</thinking>", flags=re.S)
+def tool_calls(message: Message) -> dict[str, dict[str, Any]]:
+    if not isinstance(message, dict):
+        raise UnsupportedHistory("invalid_message_container")
+    raw_top = message.get("tool_calls")
+    if raw_top is not None and not isinstance(raw_top, list):
+        raise UnsupportedHistory("invalid_tool_calls_container")
+    top_seq = raw_top if isinstance(raw_top, list) and raw_top else []
+    native_seq = _native_call_blocks(message)
+    top_calls = _parse_call_seq(top_seq) if top_seq else {}
+    native_calls = _parse_call_seq(native_seq) if native_seq else {}
+    if top_seq and native_seq and json.dumps(top_calls, sort_keys=True) != json.dumps(native_calls, sort_keys=True):
+        raise UnsupportedHistory("conflicting_dual_tool_calls")
+    return top_calls if top_seq else native_calls
+
+
 _TRUNCATION_REMINDER_PREFIX = (
     "[system reminder] Your previous reply hit the output token limit and was cut off mid-sentence."
 )
 _BCG_AUDIT_NUDGE_PREFIX = "<bcg_finalization_audit>"
 
 
-def _stitched_assistant_text(segments: list[Message]) -> str:
-    """Stitch a truncation-continued assistant reply into one coherent graph turn."""
-    if len(segments) == 1:
-        return assistant_text(segments[0])
-    thinking_parts: list[str] = []
-    body_parts: list[str] = []
-    for seg in segments:
-        rendered = assistant_text(seg)
-        for m in _THINKING_TAG_RE.finditer(rendered):
-            inner = m.group(1).strip()
-            if inner:
-                thinking_parts.append(inner)
-        visible = _THINKING_TAG_RE.sub("", rendered).strip("\n")
-        if visible:
-            body_parts.append(visible)
-    out: list[str] = []
-    if thinking_parts:
-        out.append("<thinking>\n" + "\n\n".join(thinking_parts) + "\n</thinking>")
-    stitched_body = "".join(body_parts).strip()
-    if stitched_body:
-        out.append(stitched_body)
-    return "\n\n".join(out)
+_TRUNCATION_REMINDER_RE = re.compile(
+    r"^\[system reminder\][^\n]{0,200}(?:output token limit|hit the token limit|cut off|continue seamlessly)",
+    re.I,
+)
+
+
+def valid_message_metadata(message: Message) -> bool:
+    """Validate provider fields before interpreting a control message or a turn."""
+    return (
+        isinstance(message, dict)
+        and isinstance(message.get("role"), str)
+        and all(message.get(key) is None or isinstance(message[key], str) for key in ("bcg_origin", "finish_reason"))
+    )
 
 
 def is_truncation_continuation_nudge(message: Message) -> bool:
     """True when ``message`` is the loop's mid-turn output-length continuation reminder."""
-    if not isinstance(message, dict) or message.get("role") != "user":
+    if not valid_message_metadata(message) or message.get("role") != "user":
         return False
-    if message.get("bcg_origin") == "user":
+    if message.get("bcg_origin") in ("user", "human"):
         return False
     try:
         txt = text_content(message.get("content")).lstrip()
     except UnsupportedHistory:
         return False
-    return txt.startswith(_TRUNCATION_REMINDER_PREFIX)
+    if txt.startswith(_TRUNCATION_REMINDER_PREFIX):
+        return True
+    if message.get("bcg_origin") == "runtime_nudge" and _TRUNCATION_REMINDER_RE.match(txt):
+        return True
+    return False
 
 
 def is_bcg_finalization_audit_nudge(message: Message) -> bool:
     """True when ``message`` is BCGObserver's one-shot pre-finalization epistemic audit."""
-    if not isinstance(message, dict) or message.get("role") != "user":
+    if not valid_message_metadata(message) or message.get("role") != "user":
         return False
-    if message.get("bcg_origin") == "user":
+    if message.get("bcg_origin") in ("user", "human"):
         return False
     try:
         txt = text_content(message.get("content")).lstrip()
@@ -211,9 +258,9 @@ def split_truncation_continuation_tail(
         m_asst = messages[cut - 2]
         if (
             (is_truncation_continuation_nudge(m_nudge) or is_bcg_finalization_audit_nudge(m_nudge))
-            and isinstance(m_asst, dict)
+            and valid_message_metadata(m_asst)
             and m_asst.get("role") == "assistant"
-            and not tool_calls(m_asst)
+            and not _has_any_tool_call_attempt(m_asst)
         ):
             m_nudge.setdefault("bcg_origin", "runtime_nudge")
             cut -= 2
@@ -237,70 +284,41 @@ class Step:
     def complete(self) -> bool:
         return set(self.calls) == {result.get("tool_call_id") for result in self.results}
 
-    def graph_turns(self) -> list[dict[str, str]]:
-        parts = [_stitched_assistant_text([self.assistant, *self.continuations])]
-        parts.extend(xml_json("tool_call", call) for call in self.calls.values())
-        turns = [{"role": "assistant", "content": "\n\n".join(p for p in parts if p)}]
-        if self.results:
-            results = [
-                xml_json(
-                    "tool_result",
-                    {
-                        "tool_call_id": message.get("tool_call_id", ""),
-                        "name": self.calls[message.get("tool_call_id", "")]["name"],
-                        "content": text_content(message.get("content")),
-                        "is_error": bool(message.get("is_error", False)),
-                    },
-                )
-                for message in self.results
-            ]
-            # A parallel batch is ONE tool graph turn, paired by call id.
-            turns.append({"role": "tool", "content": "\n\n".join(results)})
-        return turns
-
 
 @dataclass
 class Projection:
+    """Indices and raw messages retained at a confirmed prefix boundary."""
+
     retained: list[Message]
     retained_indices: list[int]
-    turns: list[dict[str, str]]
     question: str
-    query: str
     evicted_steps: int
-    # Indices in `turns`, before runtime prepends its graph system marker.
-    # Keep empty-extraction and parallel-tool steps in the window as well.
-    evicted_step_turn_indices: list[list[int]] = field(default_factory=list)
-    # Original Assistant positions, for replacing a complete step in-place.
-    evicted_step_message_indices: list[int] = field(default_factory=list)
-    # 1-based Agent step numbers actually selected for compaction (supports non-contiguous selection).
-    evicted_step_nums: list[int] = field(default_factory=list)
-    # Turn indices in `turns` for ALL completed steps (1..N) when full shadow ingestion is used.
-    all_step_turn_indices: list[list[int]] = field(default_factory=list)
-    # Total completed Agent steps present in `messages`.
-    total_steps: int = 0
+    total_steps: int
 
 
 def has_explicit_user_provenance(messages: list[Message]) -> bool:
     """True when the loop stamped genuine human inputs with ``bcg_origin='user'``."""
-    return any(m.get("bcg_origin") == "user" for m in messages)
+    return any(isinstance(m, dict) and m.get("bcg_origin") == "user" for m in messages)
 
 
 def is_human_user_message(message: Message, *, explicit_provenance: bool = False) -> bool:
     """Distinguish genuine human turns from runtime/observer control nudges and reports."""
-    if message.get("role") != "user":
+    if not valid_message_metadata(message) or message.get("role") != "user":
         return False
     origin = message.get("bcg_origin")
-    if origin in {"agent_report", "runtime_nudge"} or message.get("transient"):
+    if origin in ("agent_report", "runtime_nudge") or message.get("transient"):
         return False
     if is_truncation_continuation_nudge(message) or is_bcg_finalization_audit_nudge(message):
         return False
-    return origin == "user" if explicit_provenance else True
+    return origin in ("user", "human") if explicit_provenance else True
 
 
 def _parse_history(
     messages: list[Message],
 ) -> tuple[list[Step], Step | None, list[tuple[int, str]], list[tuple[int, str]], list[int]]:
     """Validate and segment raw messages into complete Agent steps and user/report/nudge markers."""
+    if not isinstance(messages, list):
+        raise UnsupportedHistory("invalid_messages_container")
     explicit_prov = has_explicit_user_provenance(messages)
     steps: list[Step] = []
     active: Step | None = None
@@ -310,13 +328,17 @@ def _parse_history(
     seen_calls: set[str] = set()
     pending_cont_nudge_idx: int | None = None
     for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise UnsupportedHistory("invalid_message_container")
+        if not valid_message_metadata(message):
+            raise UnsupportedHistory("invalid_message_metadata")
         role = message.get("role")
         if role in {"system", "developer"}:
             continue
         if role == "tool":
             pending_cont_nudge_idx = None
             call_id = message.get("tool_call_id")
-            if active is None or call_id not in active.calls:
+            if not isinstance(call_id, str) or active is None or call_id not in active.calls:
                 raise UnsupportedHistory("orphan_tool_result")
             if any(item.get("tool_call_id") == call_id for item in active.results):
                 raise UnsupportedHistory("duplicate_tool_result")
@@ -355,7 +377,7 @@ def _parse_history(
                     and not steps[-1].calls
                 ):
                     # Superseded pre-audit draft when the agent subsequently resumed tool calls:
-                    # keep out of graph ingestion so plan.turns stays strictly prefix-monotonic.
+                    # keep out of graph ingestion so the graph receives only confirmed inputs.
                     pending_cont_nudge_idx = None
                     draft_step = steps.pop()
                     nudges.extend(draft_step.indices)
@@ -387,86 +409,11 @@ def _parse_history(
     return steps, active, users, reports, nudges
 
 
-def partition(messages: list[Message], recent_turns: int, *, include_trailing_users: bool = False) -> Projection:
-    """Pin human inputs; runtime nudges and host-tagged reports age out with steps."""
+def partition_prefix(messages: list[Message], folded_upto_step: int) -> Projection:
+    """Keep human requests and the open tail. A parallel tool batch is one step."""
     steps, active, users, reports, nudges = _parse_history(messages)
-    evicted = [] if recent_turns < 0 else steps[:-recent_turns] if recent_turns else steps[:]
-    removed = {index for step in evicted for index in step.indices}
-    first_step = min(
-        (step.start for step in steps + ([active] if active else [])), default=len(messages)
-    )
-    frontier = max(
-        [index for index, _ in users if index < first_step]
-        + [index for step in evicted for index in step.indices],
-        default=-1,
-    )
-    # Reports and runtime control nudges after the frontier remain visible for
-    # the immediate next model call, then age out once a step completes after
-    # them. Runtime nudges never enter graph construction.
-    removed.update(index for index, _ in reports if index <= frontier)
-    removed.update(index for index in nudges if index <= frontier)
-    retained_indices = [index for index in range(len(messages)) if index not in removed]
-    events = [
-        # Compaction ingests new human follow-ups immediately while still
-        # pinning them verbatim. Other modes keep their existing write timing.
-        (index, [{"role": "user", "content": text}]) for index, text in users
-        if index <= frontier or include_trailing_users
-    ]
-    events.extend((step.start, step.graph_turns()) for step in evicted)
-    events.extend(
-        (index, [{"role": "tool", "content": text}])
-        for index, text in reports if index <= frontier
-    )
-    turns = []
-    evicted_starts = {step.start for step in evicted}
-    step_turn_indices = []
-    for index, group in sorted(events):
-        if index in evicted_starts:
-            step_turn_indices.append(list(range(len(turns), len(turns) + len(group))))
-        turns.extend(group)
-    question = "\n\n".join(text for _, text in users)
-    query_parts = [users[-1][1]] if users else []
-    query_parts.extend(text for index, text in reports if index > frontier)
-    for step in steps[len(evicted) :]:
-        query_parts.extend(turn["content"] for turn in step.graph_turns())
-    if active:
-        query_parts.extend(turn["content"] for turn in active.graph_turns())
-    return Projection(
-        [messages[index] for index in retained_indices],
-        retained_indices,
-        turns,
-        question,
-        "\n\n".join(query_parts)[-8_000:] or question[-8_000:],
-        len(evicted),
-        step_turn_indices,
-        [step.start for step in evicted],
-        list(range(1, len(evicted) + 1)),
-        step_turn_indices,
-        len(steps),
-    )
-
-
-def partition_targeted(
-    messages: list[Message],
-    compacted_step_nums: Collection[int],
-    *,
-    include_trailing_users: bool = True,
-) -> Projection:
-    """Select an arbitrary (possibly non-contiguous) subset of completed steps for in-place compaction.
-
-    Unlike prefix-only ``partition``, ``turns`` always contains ALL completed steps in
-    chronological order so shadow online graph ingestion remains strictly prefix-monotonic.
-    """
-    steps, active, users, reports, nudges = _parse_history(messages)
-    compacted_set = {
-        s for s in compacted_step_nums if type(s) is int and 1 <= s <= len(steps)
-    }
-    evicted_pairs = [
-        (idx + 1, step) for idx, step in enumerate(steps) if (idx + 1) in compacted_set
-    ]
-    evicted = [step for _, step in evicted_pairs]
-    evicted_step_nums = [snum for snum, _ in evicted_pairs]
-
+    evicted = steps[:max(0, folded_upto_step)]
+    # Reports and control nudges stay visible until the prefix passes them.
     removed = {index for step in evicted for index in step.indices}
     first_step = min(
         (step.start for step in steps + ([active] if active else [])), default=len(messages)
@@ -480,50 +427,10 @@ def partition_targeted(
     removed.update(index for index in nudges if index <= evict_frontier)
     retained_indices = [index for index in range(len(messages)) if index not in removed]
 
-    all_frontier = max(
-        [index for index, _ in users if index < first_step]
-        + [index for step in steps for index in step.indices],
-        default=-1,
-    )
-    events = [
-        (index, [{"role": "user", "content": text}])
-        for index, text in users
-        if index <= all_frontier or include_trailing_users
-    ]
-    events.extend((step.start, step.graph_turns()) for step in steps)
-    events.extend(
-        (index, [{"role": "tool", "content": text}])
-        for index, text in reports if index <= all_frontier
-    )
-
-    turns: list[dict[str, str]] = []
-    start_to_step_num = {step.start: idx + 1 for idx, step in enumerate(steps)}
-    all_step_turn_indices: list[list[int]] = [[] for _ in steps]
-    for index, group in sorted(events):
-        snum = start_to_step_num.get(index)
-        if snum is not None:
-            all_step_turn_indices[snum - 1] = list(range(len(turns), len(turns) + len(group)))
-        turns.extend(group)
-
-    evicted_step_turn_indices = [all_step_turn_indices[snum - 1] for snum in evicted_step_nums]
-    question = "\n\n".join(text for _, text in users)
-    query_parts = [users[-1][1]] if users else []
-    query_parts.extend(text for index, text in reports if index > evict_frontier)
-    for idx, step in enumerate(steps):
-        if (idx + 1) not in compacted_set:
-            query_parts.extend(turn["content"] for turn in step.graph_turns())
-    if active:
-        query_parts.extend(turn["content"] for turn in active.graph_turns())
     return Projection(
-        [messages[index] for index in retained_indices],
-        retained_indices,
-        turns,
-        question,
-        "\n\n".join(query_parts)[-8_000:] or question[-8_000:],
-        len(evicted),
-        evicted_step_turn_indices,
-        [step.start for step in evicted],
-        evicted_step_nums,
-        all_step_turn_indices,
-        len(steps),
+        retained=[messages[index] for index in retained_indices],
+        retained_indices=retained_indices,
+        question="\n\n".join(text for _, text in users),
+        evicted_steps=len(evicted),
+        total_steps=len(steps),
     )

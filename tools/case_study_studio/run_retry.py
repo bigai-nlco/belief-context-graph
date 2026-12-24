@@ -204,7 +204,6 @@ def _prepare(root: Path, work: Path, ids: list[str], full_ids: list[str],
     from benchmarks.public.reports import drb2
     from benchmarks.public.runner.run_reports import export_judge_results, summarize
     from tools.case_study_studio.run_version import public_version
-    from workflows._shared.case_study import CASE_NAME, export_batch
 
     canonical = _owned(root, "drb2")
     subset = _owned(work, "drb2")
@@ -238,7 +237,7 @@ def _prepare(root: Path, work: Path, ids: list[str], full_ids: list[str],
     # Reuse the official reducer/exports; neither the Agent nor Judge runs for kept tasks.
     for i in all_ids:
         base = subset if i in ready else canonical
-        for name in ("result.json", "judge/drb2_rubric.json", CASE_NAME):
+        for name in ("result.json", "judge/drb2_rubric.json"):
             origin = _owned(base, f"trials/{i}/{name}")
             if origin.is_file():
                 dest = joined / "trials" / i / name
@@ -246,9 +245,11 @@ def _prepare(root: Path, work: Path, ids: list[str], full_ids: list[str],
                 os.link(origin, dest)
     totals = summarize(joined, all_ids)
     export_judge_results(joined, {**config, **manifest, "task_ids": all_ids})
-    bundles = {p.name: p for p in export_batch(joined, task_ids=all_ids)}
-    for name in sorted(bundles.keys() | {p.name for p in canonical.glob("case-studies*.json.gz") if _BUNDLE.fullmatch(p.name)}):
-        target(f"drb2/{name}", bundles.get(name))
+    # Retire stale legacy materializations in the same reversible publication journal.
+    # A download always uses the current per-task packages.
+    for p in sorted(canonical.glob("case-studies*.json.gz")):
+        if _BUNDLE.fullmatch(p.name):
+            target(f"drb2/{p.name}")
     target("drb2/summary.json", joined / "summary.json")
     target("drb2/judge/drb2_result.jsonl", joined / "judge/drb2_result.jsonl")
 

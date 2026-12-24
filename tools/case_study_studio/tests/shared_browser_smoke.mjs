@@ -159,7 +159,10 @@ try{
   assert(await evaluate('[...document.querySelectorAll(".run-table tbody tr")].every(row=>row.cells.length===9)'),'each task has a dedicated score cell');
   assert.equal(await evaluate('document.querySelector(".run-table tbody tr:nth-child(2) .task-score").textContent'),'—');
   // Simulate scoring transitions in the fixture response, without changing any saved result.
-  assert.equal(await evaluate('document.querySelector(".run-score-total").textContent'),'—');
+  assert.equal(await evaluate('document.querySelector(".run-token-stat > strong").textContent'),'160');
+  assert.equal(await evaluate('document.querySelector(".run-token-stat > small").textContent'),'累计模型 Token 160');
+  assert.equal(await evaluate('document.querySelector("strong.run-score-average").textContent'),'—');
+  assert.equal(await evaluate('document.querySelector("small.run-score-total").textContent'),'总分 —');
   assert.equal(await evaluate('document.querySelector(".run-score-coverage").textContent'),'已评分 0 / 2 题');
   await evaluate(`window.scoreTestFetch=window.fetch;window.scoreTestTask={};window.scoreTestTask2={};
     window.fetch=async(...args)=>{const response=await window.scoreTestFetch(...args);
@@ -177,19 +180,19 @@ try{
     await until(()=>evaluate(`document.querySelector('.run-table tbody tr:first-child .task-score').textContent===${JSON.stringify(label)}`),'score cell '+label);
     assert(await evaluate(`!document.querySelector('.run-table tbody tr:first-child .task-status').textContent.includes('评分')`),'score is not duplicated under execution status');
     const scored=scoring_status==='official_protocol_scored';
-    assert.equal(await evaluate('document.querySelector(".run-score-total").textContent'),scored?(official_score*100).toFixed(1):'—');
+    assert.equal(await evaluate('document.querySelector("strong.run-score-average").textContent'),scored?(official_score*100).toFixed(1):'—');
     assert.equal(await evaluate('document.querySelector(".run-score-coverage").textContent'),`已评分 ${scored?1:0} / 2 题`);
     if(official_score===0.10091743119266056)await shot('score-column.png');
   }
   await evaluate(`window.scoreTestTask={scoring_status:'official_protocol_scored',official_score:1};
     window.scoreTestTask2={scoring_status:'official_protocol_scored',official_score:.5,status:'completed'};
     document.dispatchEvent(new Event('visibilitychange'));`);
-  await until(()=>evaluate('document.querySelector(".run-score-total").textContent==="150.0"'),'sum updates after second score');
-  assert.equal(await evaluate('document.querySelector(".run-score-average").textContent'),'已评分题均分 75.0 / 100');
+  await until(()=>evaluate('document.querySelector("strong.run-score-average").textContent==="75.0"'),'mean updates after second score');
+  assert.equal(await evaluate('document.querySelector("small.run-score-total").textContent'),'总分 150.0');
   assert.equal(await evaluate('document.querySelector(".run-score-coverage").textContent'),'已评分 2 / 2 题');
   for(const width of [1440,1100,430,320]){
     await command('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
-    assert.equal(await evaluate('document.querySelectorAll(".run-stats>.run-stat").length'),5);
+    assert.equal(await evaluate('document.querySelectorAll(".run-stats>.run-stat").length'),6);
     assert(await evaluate(`(()=>{const p=document.querySelector('.run-stats').getBoundingClientRect();
       return [...document.querySelectorAll('.run-stat')].every(c=>{const r=c.getBoundingClientRect();
         return r.left>=p.left-1&&r.right<=p.right+1&&c.scrollWidth<=c.clientWidth+1;});})()`),'all five stat cards fit at '+width);
@@ -353,8 +356,8 @@ try{
   assert.equal((await api('settings')).launch_requires_admin,false);
   assert.equal(await evaluate('document.querySelector("#launch-form [name=drb2]").type'),'hidden');
   const launchSettings=await api('settings');
-  assert.deepEqual(launchSettings.context_modes,['bcg','bcg_no_retrieval','bcg_compaction','default','simple_default','benchmark_default','quest','clm']);
-  assert.deepEqual(await evaluate('[...document.querySelector("#launch-mode").options].map(o=>[o.value,o.textContent])'),[['bcg_compaction','BCG Compaction'],['bcg','BCG'],['default','Default'],['simple_default','Simple Default'],['benchmark_default','FrontierAgent (Single Agent)'],['quest','QUEST'],['clm','CLM']]);
+  assert.deepEqual(launchSettings.context_modes,['bcg','bcg_compaction','default','simple_default','benchmark_default','quest','clm']);
+  assert.deepEqual(await evaluate('[...document.querySelector("#launch-mode").options].map(o=>[o.value,o.textContent])'),[['bcg_compaction','BCG 单调前缀'],['default','Default'],['simple_default','Simple Default'],['benchmark_default','FrontierAgent (Single Agent)'],['quest','QUEST'],['clm','CLM']]);
   assert.deepEqual(await evaluate('[...document.querySelector("#launch-profile").options].map(o=>o.textContent)'),['Qwen3.5-9B','GPT-6-Luna','GPT-6-Sol'],'Agent choices show model names only');
   assert.equal(await evaluate('document.querySelector("#launch-graph-profile option[value=gpt6-luna]").textContent'),'GPT-6-Luna');
   assert.equal(await evaluate('document.querySelector("#launch-form").textContent.includes("批次按编号排队")'),false);
@@ -366,7 +369,10 @@ try{
   assert.deepEqual(launchSettings.graph_profiles.map(p=>p.id),['gpt6-luna','gpt6-sol','qwen35-9b']);
   const selectModel=(id,value)=>evaluate(`{const e=document.querySelector(${JSON.stringify(id)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));}`);
   await selectModel('#launch-mode','default');
+  assert.equal(await evaluate("document.querySelector('#launch-judge-profile').value"),'gpt-5.5');
+  await selectModel('#launch-judge-profile','gpt-6-luna');
   await selectModel('#launch-profile','gpt6-sol');
+  assert.equal(await evaluate("new FormData(document.querySelector('#launch-form')).get('judge_profile')"),'gpt-6-luna','Judge choice is independent of Agent');
   assert.deepEqual(await modelSelections(),Array(3).fill('gpt6-sol'));
   assert(await evaluate('document.querySelector("#launch-graph-profile").disabled && document.querySelector("#launch-tsg-profile").disabled'));
   await selectModel('#launch-mode','bcg_compaction');await selectModel('#launch-tsg-mode','on');
@@ -422,7 +428,7 @@ try{
   await click('[data-close=launch-dialog]');await click('#launch-button');
   assert.equal(await evaluate('document.querySelector("#launch-mode").value'),'default','reopening preserves the selected context mode');
   await shot('launch-default-mode.png');
-  await selectModel('#launch-mode','bcg');
+  await selectModel('#launch-mode','bcg_compaction');
   assert(await evaluate('document.querySelector("#launch-task-state").disabled && document.querySelector("#launch-task-state").checked'));
   assert(await evaluate('!document.querySelector("#launch-graph-profile").disabled'));
   assert.equal(await evaluate('document.querySelector("#launch-graph-profile").value'),'qwen35-9b','Graph choice survives Default mode');
@@ -435,8 +441,8 @@ try{
     await shot('launch-bcg-'+width+'.png');
   }
   await command('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
-  await evaluate('document.querySelector("#launch-mode").value="bcg";document.querySelector("#launch-mode").dispatchEvent(new Event("change",{bubbles:true}))');
-  assert(await evaluate('document.querySelector("#launch-context-info").textContent.includes("这 2 轮之前的 3 轮")'));
+  await evaluate('document.querySelector("#launch-mode").value="bcg_compaction";document.querySelector("#launch-mode").dispatchEvent(new Event("change",{bubbles:true}))');
+  assert(await evaluate('document.querySelector("#launch-context-info").textContent.includes("BCG 单调前缀")'));
   assert(await evaluate('document.querySelector("#launch-task-state").checked && document.querySelector("#launch-task-state").disabled'));
   assert.equal(await evaluate('document.querySelector("#launch-form [name=drb2]").value'),launchSettings.default_tasks.drb2.join(','),'launch form uses the server default task list');
   assert.equal(launchSettings.default_tasks.drb2.length,32);
@@ -511,7 +517,7 @@ try{
   assert.equal((await api('runs')).runs.length,1,'empty selection does not queue a run');
   await fill('#task-id-input','drb2:2,5,5');await click('#task-add');
   assert.equal(await taskIds(),'2,5','batch add deduplicates');
-  await fill('#task-id-input','1-33');await click('#task-add');
+  await fill('#task-id-input','1-131');await click('#task-add');
   assert.equal(await taskIds(),'2,5','over-limit paste leaves selection unchanged');
   assert(await evaluate('document.querySelector("#task-picker-error").textContent.includes("最多选择")'));
   await fill('#task-id-input','');
@@ -572,37 +578,36 @@ try{
   assert.equal(await evaluate('document.querySelectorAll("#cancel-form [name=admin]").length'),0);
   await shot('cancel-dialog.png');await click('#cancel-form [type=submit]');
   await until(async()=> (await api('runs/2')).status==='cancelled','cancel queue');
-  // Historical/API full-graph records remain accurately labelled even though
-  // the launch UI offers BCG, Default and CLM. This mock server never runs jobs.
-  const legacyRun=await api('runs',aliceToken,'POST',{
-    title:'Legacy full-graph fixture',profile:'qwen35-9b',graph_profile:'qwen35-9b',
-    mode:'bcg_no_retrieval',task_state:true,tasks:{drb2:['2']},
+  // The API alias and the single BCG launch option select the same prefix implementation.
+  const prefixRun=await api('runs',aliceToken,'POST',{
+    title:'Prefix fixture',profile:'qwen35-9b',graph_profile:'qwen35-9b',
+    mode:'bcg',task_state:true,tasks:{drb2:['2']},
     workers:1,timeout:3600,max_turns:200,search_calls:50,fetch_calls:50,
   });
-  await navigate('/?run='+legacyRun.id);
-  await until(()=>evaluate('document.querySelector(".run-heading .eyebrow")?.textContent==="RUN-0003"'),'queued full-graph batch');
-  const fullGraphRun=await api('runs/3');
-  assert.equal(fullGraphRun.mode,'bcg_no_retrieval');
-  assert.equal(fullGraphRun.task_state,true);
-  assert.equal(await evaluate('document.querySelector(".run-item.selected .run-mode-label").textContent'),'BCG w/o Retrieval');
+  await navigate('/?run='+prefixRun.id);
+  await until(()=>evaluate('document.querySelector(".run-heading .eyebrow")?.textContent==="RUN-0003"'),'queued prefix batch');
+  const prefixDetail=await api('runs/3');
+  assert.equal(prefixDetail.mode,'bcg');
+  assert.equal(prefixDetail.task_state,true);
+  assert.equal(await evaluate('document.querySelector(".run-item.selected .run-mode-label").textContent'),'BCG');
   assert.equal(await evaluate('document.querySelector(".run-heading").textContent.includes("+ 任务状态")'),false);
-  assert.equal(fullGraphRun.graph,'Qwen3.5-9B','Graph model selection is saved and shown while queued');
-  assert.equal(fullGraphRun.judge.enabled,true);
+  assert.equal(prefixDetail.graph,'Qwen3.5-9B','Graph model selection is saved and shown while queued');
+  assert.equal(prefixDetail.judge.enabled,true);
   assert(await evaluate('document.querySelector(".run-heading").textContent.includes("Report 评分：0 / 0")'),'queued fixture has no scored reports');
-  assert(await evaluate('document.querySelector(".run-heading").textContent.includes("模式：BCG w/o Retrieval")'));
-  assert(await evaluate('document.querySelector(".run-item.selected").textContent.includes("BCG w/o Retrieval")'));
+  assert(await evaluate('document.querySelector(".run-heading").textContent.includes("模式：BCG")'));
+  assert(await evaluate('document.querySelector(".run-item.selected").textContent.includes("BCG")'));
   for(const width of [1440,430,320]){
     await command('Emulation.setDeviceMetricsOverride',{width,height:1000,deviceScaleFactor:1,mobile:false});
     assert(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),'long mode name does not widen run list');
-    await shot('run-no-retrieval-'+width+'.png');
+    await shot('run-prefix-'+width+'.png');
   }
   await command('Emulation.setDeviceMetricsOverride',{width:1440,height:1000,deviceScaleFactor:1,mobile:false});
   await click('#run-mode-trigger');
   await click('#run-mode-menu input[value="default"]');
   await until(()=>evaluate('document.querySelectorAll("#run-list .run-item").length===1 && document.querySelector(".run-heading .eyebrow")?.textContent==="RUN-0002"'),'mode multi-select filters and selects matching run');
-  await click('#run-mode-menu input[value="bcg_no_retrieval"]');
+  await click('#run-mode-menu input[value="bcg"]');
   await until(()=>evaluate('document.querySelectorAll("#run-list .run-item").length===2'),'checking a second mode expands matches');
-  assert.equal(await evaluate('document.querySelector("#run-mode-trigger-label").textContent'),'w/o Retrieval + Default');
+  assert.equal(await evaluate('document.querySelector("#run-mode-trigger-label").textContent'),'BCG + Default');
   assert.equal(await evaluate('document.querySelector("#runs-list-summary").textContent'),'匹配 2 / 3 条运行记录');
   await fill('#run-mode-search','no-such-mode');
   assert(await evaluate('!!document.querySelector("[data-clear-run-filter]")'),'empty search state offers one-click reset');

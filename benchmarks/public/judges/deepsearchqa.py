@@ -102,6 +102,8 @@ async def _call_deepsearchqa_judge_once(prompt: str) -> tuple[Verdict, dict | No
         prompt, max_completion_tokens=8192,
         default_model=_DSQA_DEFAULT_JUDGE_MODEL,
     )
+    if kwargs["model"] == "gpt-6-luna":
+        kwargs["reasoning_effort"] = "high"
     content = await _judge_call_with_effort_fallback(kwargs, label="DSQA")
     if not content:
         return "NOT_ATTEMPTED", None
@@ -119,6 +121,8 @@ async def _call_deepsearchqa_judge_once(prompt: str) -> tuple[Verdict, dict | No
         logger.warning("DSQA judge output not parseable JSON: %r", content[:300])
         return "NOT_ATTEMPTED", None
 
+    if not isinstance(parsed, dict):
+        return "NOT_ATTEMPTED", None
     ac = parsed.get("Answer Correctness")
     if not isinstance(ac, dict):
         logger.warning("DSQA judge missing 'Answer Correctness': %r", parsed)

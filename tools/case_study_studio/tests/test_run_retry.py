@@ -134,7 +134,8 @@ def test_scoped_publication_and_reclaim(sample: Sample) -> None:
     assert read_json(root / "drb2/summary.json")["status_counts"] == {"completed": 3}
     assert c.detail(rid)["status"] == "finished_with_judge_errors"  # another completed task wasn't graded
     assert {json.loads(line)["idx"] for line in (root / "drb2/judge/drb2_result.jsonl").read_text().splitlines()} == {2, 5}
-    combined = read_bundle(root / "drb2/case-studies.json.gz")["cases"]
+    assert not (root / "drb2/case-studies.json.gz").exists()
+    combined = read_bundle(export_batch(root / "drb2")[0])["cases"]
     assert {i["task_id"] for i in combined} == {"2", "5", "8"}
     assert "obsolete failed record" not in json.dumps(combined)
     assert read_json(root / "batch.json")["code_version"] == {"commit": "original"}

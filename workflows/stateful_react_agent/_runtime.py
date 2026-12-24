@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
-from typing import ClassVar
+from collections.abc import Sequence
+from typing import Any, ClassVar
 
 from frontier_agent.components.finalization import (
     COMMON_RECOVERY_NUDGE_PREFIXES,
     build_recovery_context,
     chat_with_fallback_budget,
+    has_malformed_tool_protocol,
     minimal_best_effort_answer,
 )
 from frontier_agent.core.llm import LLMClient
@@ -424,6 +427,224 @@ def _is_non_retryable_finalize_error(exc: Exception) -> bool:
     )
 
 
+def _checked_tool_ids(msg: Message) -> set[str] | None:
+    """Use the graph parser's protocol checks for both finalization and repair."""
+    from .bcg.messages import UnsupportedHistory, tool_calls
+
+    try:
+        return set(tool_calls(msg))
+    except UnsupportedHistory:
+        return None
+
+
+def _clean_recovery_message(msg: Message) -> Message:
+    """Keep valid provider blocks intact, including encrypted reasoning on matched calls."""
+    from .bcg.messages import UnsupportedHistory, assistant_text, text_content
+
+    clean = dict(msg)
+    for key in ("bcg_origin", "finish_reason", "reasoning_content"):
+        if clean.get(key) is not None and not isinstance(clean[key], str):
+            del clean[key]
+    role = msg.get("role")
+    if role == "tool":
+        clean.pop("tool_calls", None)
+    for field in ("content", "thinking_blocks"):
+        content = msg.get(field)
+        if not isinstance(content, list):
+            if field == "thinking_blocks" and content is not None:
+                clean.pop(field, None)
+            elif content is not None and not isinstance(content, str):
+                clean[field] = str(content) if isinstance(content, (int, float, bool)) else ""
+            continue
+        kept = []
+        for block in content:
+            if not isinstance(block, dict):
+                if isinstance(block, str) and block:
+                    kept.append({"type": "text", "text": block})
+                continue
+            kind = block.get("type")
+            if field == "content" and kind in ("image", "image_url", "input_image", "audio", "input_audio"):
+                # Legitimate multimodal inputs continue to use raw-history fallback.
+                kept.append(block)
+                continue
+            try:
+                if role == "assistant":
+                    assistant_text({"content": [block]})
+                else:
+                    text_content([block])
+            except UnsupportedHistory:
+                continue
+            kept.append(block)
+        if kept != content:
+            clean[field] = kept if field == "thinking_blocks" or kept else ""
+    return clean
+
+
+def has_strict_malformed_tool_protocol(messages: Sequence[object]) -> bool:
+    """Strict superset of `has_malformed_tool_protocol` also checking JSON-dict tool arguments, container types,
+    AND dual-representation agreement between top-level `tool_calls` and native `function_call`/`tool_use` blocks (`R5-P0-02`, `R6-P0-03`).
+    """
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return True
+    expected: set[str] = set()
+    seen: set[str] = set()
+    seen_all_cids: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict):
+            return True
+        role = msg.get("role")
+        if role not in ("system", "developer", "user", "assistant", "tool") or _clean_recovery_message(msg) != msg:
+            return True
+        if role == "tool":
+            cid = msg.get("tool_call_id")
+            if not isinstance(cid, str) or cid not in expected or cid in seen:
+                return True
+            seen.add(cid)
+            continue
+        if expected:
+            if seen != expected:
+                return True
+            seen.clear()
+        cids = _checked_tool_ids(msg)
+        if cids is None or (cids and role != "assistant"):
+            return True
+        if seen_all_cids & cids:
+            return True
+        seen_all_cids.update(cids)
+        expected = cids
+    return bool(expected and seen != expected)
+
+
+def sanitize_malformed_tool_protocol_in_place(
+    messages: list[Message], *, human_indices: set[int] | None = None,
+) -> None:
+    """Repair broken/unmatched tool calls or orphan tool results in `messages` after synthetic rescue succeeds
+    so subsequent multi-turn user follow-ups NEVER inherit dangling `function_call` turns (`R6-P0-03B`)!
+    """
+    repaired = [_clean_recovery_message(msg) if isinstance(msg, dict) else None for msg in messages]
+    cleaned: list[Message] = []
+    new_human_indices: set[int] = set()
+    seen_cids: set[str] = set()
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = repaired[i]
+        if msg is None or msg.get("role") not in ("system", "developer", "user", "assistant", "tool"):
+            i += 1
+            continue
+        role = str(msg.get("role") or "")
+        if role == "tool":
+            # Orphan tool message outside a matched assistant block: drop protocol-invalid orphan shell
+            i += 1
+            continue
+        if role == "user" and human_indices is not None and i in human_indices:
+            new_human_indices.add(len(cleaned))
+        cids = _checked_tool_ids(msg)
+        if cids == set():
+            if role != "assistant" or msg.get("content") or msg.get("reasoning_content"):
+                cleaned.append(msg)
+            i += 1
+            continue
+
+        j = i + 1
+        got_cids: set[str] = set()
+        valid = role == "assistant" and bool(cids) and not seen_cids.intersection(cids or ())
+        while j < n and isinstance(repaired[j], dict) and repaired[j].get("role") == "tool":
+            tcid = repaired[j].get("tool_call_id")
+            if not isinstance(tcid, str) or tcid in got_cids:
+                valid = False
+            else:
+                got_cids.add(tcid)
+            j += 1
+        if valid and got_cids == cids:
+            seen_cids.update(got_cids)
+            cleaned.extend(repaired[i:j])
+        else:
+            visible = {k: v for k, v in msg.items() if k != "tool_calls"}
+            for field in ("content", "thinking_blocks"):
+                if isinstance(msg.get(field), list):
+                    visible[field] = [
+                        b for b in msg[field]
+                        if not (isinstance(b, dict) and b.get("type") in ("tool_use", "function_call"))
+                    ]
+            if role != "assistant" or text_of(visible.get("content")).strip():
+                cleaned.append(visible)
+        i = j
+    messages[:] = cleaned
+    if human_indices is not None:
+        human_indices.clear()
+        human_indices.update(new_human_indices)
+
+
+def _is_replaceable_trailing_nudge(
+    msg: object,
+    *,
+    human_indices: set[int] | None = None,
+    msg_idx: int | None = None,
+) -> bool:
+    from .bcg.messages import valid_message_metadata
+
+    if not valid_message_metadata(msg) or msg.get("role") != "user":
+        return False
+    # Explicit human provenance ALWAYS wins over text prefix heuristics (`R6-P0-01`)!
+    if msg.get("bcg_origin") in ("user", "human"):
+        return False
+    if human_indices is not None and msg_idx is not None and msg_idx in human_indices:
+        return False
+    if msg.get("bcg_origin") == "runtime_nudge" or msg.get("transient"):
+        return True
+    if human_indices is not None:
+        # When `_human_user_indices` is tracked on `BCGMemory` and `msg_idx` is not in it, check only strict framework markers
+        pass
+    txt = text_of(msg.get("content")).strip()
+    if txt.startswith(("[system reminder]", "<bcg_finalization_audit>")):
+        return True
+    if any(txt.startswith(str(p)) for p in _RECOVERY_NUDGE_PREFIXES):
+        return True
+    return False
+
+
+def build_bcg_safe_recovery_messages(
+    history: list[Message],
+    *,
+    bcg_mem: Any | None,
+    task_description: str,
+    final_prompt: str,
+    context_max_tokens: int | None = None,
+) -> list[Message]:
+    """Build synthetic protocol-clean recovery messages while preserving BCG frozen `<belief_graph>`/`<task_state>`
+    as `system` entries (`recovery.py` skips `developer`!), enforcing token-mode budgeting so `item_max_chars` never
+    chops `<belief_graph>`, and tagging `bcg_synthetic_recovery=True` so `BCGClient` never resets `BCGMemory` (`R5-P0-02`)!
+    """
+    src_msgs = list(history)
+    eff_ctx_max = context_max_tokens
+    if bcg_mem is not None:
+        if eff_ctx_max is None:
+            eff_ctx_max = (
+                getattr(bcg_mem, "_known_effective_input_limit", None)
+                or (getattr(getattr(bcg_mem, "settings", None), "input_limit_tokens", None) or None)
+                or 57_344
+            )
+        frozen_sys: list[Message] = []
+        for fm in (
+            getattr(bcg_mem, "_frozen_prefix_graph_msg", None),
+            getattr(bcg_mem, "_frozen_prefix_task_state_msg", None),
+        ):
+            if isinstance(fm, dict) and str(fm.get("content") or "").strip():
+                frozen_sys.append({"role": "system", "content": str(fm["content"])})
+        if frozen_sys:
+            src_msgs = [*frozen_sys, *src_msgs]
+    rec_msgs = _build_recovery_messages(
+        src_msgs,
+        task_description=task_description,
+        final_prompt=final_prompt,
+        context_max_tokens=eff_ctx_max,
+    )
+    if bcg_mem is not None:
+        rec_msgs = [{**m, "bcg_synthetic_recovery": True, "bcg_origin": "runtime_nudge"} for m in rec_msgs]
+    return rec_msgs
+
+
 async def force_final_answer(
     result: AgentLoopResult,
     llm: LLMClient,
@@ -434,6 +655,7 @@ async def force_final_answer(
     salvage_infra_errors: bool = True,
     final_prompt: str | None = None,
     language: str = "",
+    context_max_tokens: int | None = None,
 ) -> AgentLoopResult:
     """Run a tool-free LLM call to extract a plain-text final answer.
 
@@ -454,11 +676,34 @@ async def force_final_answer(
             else _FINAL_ANSWER_NUDGE
         )
     )
-    recovery_messages = _build_recovery_messages(
-        list(result.messages),
-        task_description=task_description,
-        final_prompt=prompt,
+    history = list(result.messages)
+    bcg_mem = getattr(llm, "memory", None) or getattr(getattr(llm, "_inner", None), "memory", None) or getattr(getattr(llm, "inner", None), "memory", None)
+    use_live_bcg_history = bool(
+        bcg_mem is not None
+        and getattr(bcg_mem, "uses_compaction_window", False)
+        and not has_strict_malformed_tool_protocol(history)
     )
+    human_idxs = getattr(bcg_mem, "_human_user_indices", None) if bcg_mem is not None else None
+    popped_nudge_ref: Message | None = None
+    nudge_msg: Message | None = None
+    if use_live_bcg_history:
+        if len(history) > 1 and _is_replaceable_trailing_nudge(
+            history[-1],
+            human_indices=human_idxs,
+            msg_idx=len(history) - 1,
+        ):
+            popped_nudge_ref = history.pop()
+        nudge_msg = user_msg(prompt)
+        nudge_msg["bcg_origin"] = "runtime_nudge"
+        recovery_messages = [*history, nudge_msg]
+    else:
+        recovery_messages = build_bcg_safe_recovery_messages(
+            history,
+            bcg_mem=bcg_mem,
+            task_description=task_description,
+            final_prompt=prompt,
+            context_max_tokens=context_max_tokens,
+        )
     ask_timeout = max(float(timeout), 1.0)
 
     text = ""
@@ -473,7 +718,20 @@ async def force_final_answer(
             )
             content = _strip_leaked_tool_calls(_strip_thinking(text_of(resp.content)))
             if content:
-                result.messages.extend(recovery_messages)
+                if use_live_bcg_history and nudge_msg is not None:
+                    # Append ONLY the newly added rescue nudge + final answer — NEVER duplicate `history` or pop human follow-ups (`R5-P0-01`, `R6-P0-01`)!
+                    if popped_nudge_ref is not None and result.messages and result.messages[-1] is popped_nudge_ref:
+                        result.messages.pop()
+                    result.messages.append(nudge_msg)
+                elif bcg_mem is not None:
+                    # Sanitize broken/orphan tool calls in `result.messages` so future multi-turn user follow-ups stay protocol-clean (`R6-P0-03B`)!
+                    sanitize_malformed_tool_protocol_in_place(result.messages, human_indices=human_idxs)
+                    mal_nudge = user_msg(prompt)
+                    mal_nudge["bcg_origin"] = "runtime_nudge"
+                    result.messages.append(mal_nudge)
+                else:
+                    clean_rec = [{k: v for k, v in m.items() if k != "bcg_synthetic_recovery"} for m in recovery_messages]
+                    result.messages.extend(clean_rec)
                 result.messages.append(
                     assistant_msg_with_reasoning(
                         content,
@@ -535,6 +793,10 @@ class ReactToolResultPostProcessor(ToolResultPostProcessor):
     # or create a silent gap before the next offset.
     _PASS_THROUGH = frozenset({
         "read_file", "web_fetch", "web_search",
+        # read_source and find_in_source enforce their own bounded pagination
+        # (MAX_READ_CHARS=20_000 / max_matches<=20) and append a trailing cursor
+        # (`Continue: read_source(...)`) that IS the continuation contract.
+        "read_source", "find_in_source",
         # Paginates itself and its trailing offset IS the recovery contract —
         # the same reason read_file is whitelisted. Head-capping it would cut the
         # continuation pointer off the content the call exists to fetch back, so
@@ -577,12 +839,13 @@ class ReactToolResultPostProcessor(ToolResultPostProcessor):
             return content
 
         if name in self._CONFIGURED_EXEC_TOOLS:
-            # Gate ① is configurable. Gate ② must track it or a deployment
-            # raising TOOL_EXEC_RESULT_MAX_CHARS can lose the overflow pointer.
-            budget = (
+            # Gate ① is configurable; ReportPython bounds `run_python_code` at 20,000 chars + footer.
+            # Gate ② must never cut below Gate ①'s own bounded output or recovery pointer.
+            base_exec = (
                 get_config().tool_exec_result_max_chars
                 + self._EXEC_FOOTER_HEADROOM
             )
+            budget = max(20_500, base_exec) if name == "run_python_code" else base_exec
         else:
             budget = self._BUDGETS.get(name, self._BUDGET_DEFAULT)
         if name == "bash":

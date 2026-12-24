@@ -10,6 +10,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from bcg.core.billing import response_cost
+
+from ..upstream_backoff import UpstreamBackoff
 from .responses import ResponsesTransport
 
 
@@ -32,6 +35,7 @@ class Bridge:
         self.policy, self.llm, self.out, self.trial = policy, llm, out, trial
         self.token = secrets.token_urlsafe(32)
         self.call = self.attempt = 0
+        self.backoff = UpstreamBackoff(trial)
         self.servers = []
         self.connections: set[asyncio.Task] = set()
         self.sandbox = None
@@ -120,8 +124,13 @@ class Bridge:
             self.call, self.attempt = int(request["call"]), 0
             return self.status()
         if op == "exec":
-            result = await asyncio.to_thread(self.sandbox.commands.run, request["command"],
-                                            timeout=min(180, int(request.get("timeout", 120))))
+            timeout = min(180, int(request.get("timeout", 120)))
+            try:
+                result = await asyncio.to_thread(self.sandbox.commands.run, request["command"], timeout=timeout)
+            except TimeoutError:
+                # The sandbox already reaped the command. Let the harness observe
+                # a failed tool call without replaying it or aborting the trial.
+                return {"stdout": "", "stderr": f"Command timed out after {timeout}s", "return_code": 124}
             return {"stdout": result.stdout, "stderr": result.stderr, "return_code": result.exit_code}
         if op in {"upload", "download"}:
             if request["path"] != "/tmp/.live_ctx/LIVE_CTX_MAIN.txt":
@@ -238,14 +247,17 @@ class Bridge:
                 upstream_headers = {"Content-Type": "application/json"}
                 if self.llm.get("api_key"):
                     upstream_headers["Authorization"] = "Bearer " + self.llm["api_key"]
+                await self.backoff.wait()
                 async with httpx.AsyncClient(timeout=610, trust_env=False) as client:
                     response = await client.post(url, content=body, headers=upstream_headers)
                 code, result = response.status_code, response.content
+                self.backoff.observe(code == 429, response.headers.get("retry-after"))
                 save_bytes(turn / f"{stem}.response.json", result)
                 save_bytes(turn / "output.json", result)
                 save(turn / f"{stem}.timing.json", {"seconds": time.time() - started, "http_status": code})
                 if code == 200:
                     data = response.json()
+                    charge = response_cost(response.headers, data.get("usage"))
                     if self.responses:
                         data = self.responses.for_harness(data)
                         result = json.dumps(data, ensure_ascii=False).encode()
@@ -260,7 +272,8 @@ class Bridge:
                         calls.append({"id": tc.get("id"), "name": function.get("name"), "args": args})
                     self.event({"t": "llm", "turn": call, "content": message.get("content"),
                                 "thinking": message.get("reasoning_content") or message.get("reasoning") or "",
-                                "tool_calls": calls, "usage": data.get("usage") or {},
+                                "tool_calls": calls, "usage": {**(data.get("usage") or {}),
+                                    **({"cost": charge} if charge is not None else {})},
                                 "finish_reason": choice.get("finish_reason")})
             except Exception as exc:
                 # Never echo HTTP exceptions containing private request headers.

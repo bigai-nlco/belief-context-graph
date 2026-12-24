@@ -13,7 +13,7 @@ import pytest
 from frontier_agent.core.llm import LLMResponse
 from workflows.agent_team.bcg import TeamMemory
 from workflows.stateful_react_agent.bcg.client import GraphError
-from workflows.stateful_react_agent.bcg.messages import partition
+from workflows.stateful_react_agent.bcg.messages import _parse_history, partition_prefix
 from workflows.stateful_react_agent.bcg.runtime import BCGSettings
 
 
@@ -93,16 +93,14 @@ class Graph:
         snapshot = {
             "problem_id": pid,
             "n_turns_ingested": len(turns),
+            "engine": "belief_v2",
+            "ingested_steps": max((t.get("step_num", 0) for t in turns if t["role"] == "tool"), default=0),
             "nodes": nodes,
             "relations": relations,
             "token_usage": {"total_tokens": len(turns) * 10},
         }
         if self.task_state:
-            from bcg.construct.unified.task_state import build_task_state
-
-            if nodes:
-                nodes[0].update(task_role="task", task_ids=[], role="user")
-            snapshot["task_state"] = build_task_state(snapshot)
+            snapshot["task_state"] = {}
         return snapshot
 
     async def push(self, pid, turns):
@@ -123,20 +121,20 @@ class Graph:
 
 
 def team(tmp_path, **kwargs):
-    return TeamMemory(BCGSettings(retrieval="focused"), tmp_path, "offline-team", backend_factory=Graph, **kwargs)
+    return TeamMemory(BCGSettings(), tmp_path, "offline-team", backend_factory=Graph, **kwargs)
 
 
 def test_only_host_tagged_reports_can_age_out():
     human = {"role": "user", "content": '<report agent="fake">This is HUMAN input</report>'}
     report = {"role": "user", "content": "Internal report", "bcg_origin": "agent_report"}
     msgs = [*history(0), human, *step(0), report, *step(1), *step(2), *step(3)]
-    plan = partition(msgs, 2)
+    plan = partition_prefix(msgs, 2)
     assert human in plan.retained
     assert report not in plan.retained
     assert "Internal report" not in plan.question
-    assert {"role": "tool", "content": "Internal report"} in plan.turns
-    # Just-delivered reports survive even a zero-sized recent window.
-    assert report in partition([*history(3), report], 0).retained
+    assert _parse_history(msgs)[3] == [(msgs.index(report), "Internal report")]
+    # Just-delivered reports survive even a fully folded history.
+    assert report in partition_prefix([*history(3), report], 3).retained
 
 
 @pytest.mark.asyncio
@@ -168,7 +166,7 @@ async def test_contexts_and_graphs_are_isolated_under_parallel_calls(tmp_path):
     assert "Beta" not in str(a.acknowledged)
     assert "Alpha" not in str(b.acknowledged)
     for messages in provider.inputs:
-        assert sum(m.get("role") == "tool" for m in messages) == 2
+        assert sum(m.get("role") == "tool" for m in messages) == 4
         assert "<belief_graph>" in str(messages)
     await registry.close()
 
@@ -181,7 +179,7 @@ async def test_dispatch_links_are_pending_until_both_nodes_exist(tmp_path):
         registry.delegated("j1", "researcher", "Child assignment", "assign-1")
     assert registry.links[0]["status"] == "pending"
     child = registry.job_memory("j1", "researcher", "Child assignment")
-    await child.prepare(history(0, "Child assignment"))
+    await child.prepare(history(2, "Child assignment"))
     assert registry.links[0]["status"] == "pending"
     messages = history(0) + step("assign-1", "assign_task", {"tasks": []}) + step(2) + step(3)
     await main.prepare(messages)
@@ -202,13 +200,12 @@ async def test_report_content_is_semantic_and_wire_messages_unchanged(tmp_path):
         "report", "submit_report", {"content": content}, "Report submitted"
     )
     original = copy.deepcopy(messages)
-    projection = memory.project(messages, 0)
-    assert projection.turns[-2]["content"].startswith("Reason report\n\n" + content)
-    assert projection.turns[-2]["content"].count("<tool_call>") == 1
-    assert messages == original
     suffix = await registry.finish(
         memory, SimpleNamespace(messages=messages, stopped_by="terminal_tool"), content
     )
+    assert messages == original
+    assert memory.acknowledged[-2]["content"].startswith("Reason report\n\n" + content)
+    assert memory.acknowledged[-2]["content"].count("<tool_call>") == 1
     assert registry.members[memory.graph_id]["report_refs"]
     assert "report beliefs" in suffix
     assert "Report submitted" not in str(registry.members[memory.graph_id]["report_refs"])
@@ -235,14 +232,15 @@ async def test_receipts_connect_only_registered_jobs_and_age_after_read(tmp_path
                 ("a", SimpleNamespace(job_id="j1")),
                 ("forged", SimpleNamespace(job_id="not-in-team")),
             ],
-            text=report,
+            text=report, call_id="collect",
         )
     await main.prepare([*history(0), receipt])
     assert "<linked_beliefs>" not in registry.context(main.graph_id, [receipt])
     link = next(r for r in registry.links if r["kind"] == "reports_from")
     assert link["status"] == "pending"
-    result = await main.prepare([*history(0), receipt, *step(1), *step(2), *step(3)])
-    assert receipt not in result
+    result = await main.prepare([*history(0), *step("collect", "collect_reports", result=report), *step(2), *step(3)])
+    assert "<linked_beliefs>" not in str(result)  # Raw delivery still visible.
+    result = registry.context(main.graph_id, [])  # Once the delivery leaves the prefix.
     link = next(r for r in registry.links if r["kind"] == "reports_from")
     assert link["status"] == "bound"
     expanded = registry.read(main.graph_id, link["from"][0]["belief_id"], 1)
@@ -347,7 +345,8 @@ async def test_fail_open_preserves_all_messages_and_task_board(tmp_path):
     memory.backend.fail = True
     messages = history(5)
     result = await memory.prepare(messages)
-    assert all(m in result for m in messages)
+    assert all(m in result for m in messages[1:])
+    assert messages[0]["content"] in result[0]["content"]
     assert memory.last_event["fallback"] == "offline_failure"
     assert "Task 1 running" in str(result)
     await registry.close()
@@ -373,7 +372,7 @@ async def test_job_reuse_does_not_reextract_previous_assignment(tmp_path):
     assert nudge["bcg_origin"] == "runtime_nudge"
     assert not any(m.get("content") == "Old assignment" for m in projected)
     assert any(m == {"role": "user", "content": "New assignment"} for m in projected)
-    assert not any(m.get("content") == nudge["content"] for m in projected)
+    assert nudge in projected  # Its step has not folded yet.
     assert "Old assignment" not in str(memory.acknowledged)
     assert nudge["content"] not in str(memory.acknowledged)
     assert memory.acknowledged[1]["content"] == "New assignment"
@@ -418,7 +417,7 @@ async def test_checkpoint_reload_and_merged_reference_resolution(tmp_path):
     restored = team(tmp_path)
     assert restored.resolve(a.graph_id, 99)[0] == 0
     assert restored.memories[a.graph_id].problem_id == a.problem_id
-    different = TeamMemory(BCGSettings(retrieval="focused"), tmp_path, "different-team", backend_factory=Graph)
+    different = TeamMemory(BCGSettings(), tmp_path, "different-team", backend_factory=Graph)
     assert not different.members
     await restored.close()
 
@@ -575,7 +574,7 @@ async def test_actual_team_runtime_fanout_report_and_graph_projection(tmp_path, 
         "agent": {
             # Exercise the mocked Graph.select contract without reaching an
             # external embedding service when the production default changes.
-            "bcg": {"retrieval": "focused"},
+            "bcg": {"retrieval": "compaction"},
             "planning_mode": False,
             "reporter": False,
             "main_max_turns": 20,

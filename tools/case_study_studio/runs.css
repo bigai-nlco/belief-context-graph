@@ -279,7 +279,8 @@
 .event-report-quote{padding:14px 0}
 .ai-review-mode [hidden]{display:none!important}
 
-.run-stats{grid-template-columns:repeat(5,minmax(0,1fr))}
+.run-stats{grid-template-columns:repeat(6,minmax(0,1fr))}
+.run-cost-stat small,.run-token-stat small{display:block;color:var(--muted);font-size:11px;line-height:1.5;font-variant-numeric:tabular-nums}
 .run-stat{min-width:0}
 .run-stat strong{overflow-wrap:anywhere}
 .run-score-stat{background:linear-gradient(180deg,#f8fafd 0%,var(--paper) 60%)}

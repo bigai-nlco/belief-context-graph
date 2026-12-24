@@ -7,7 +7,7 @@ from collections.abc import Collection, Sequence
 from bcg.config.loader import defaults_dict
 
 DEFAULT_BACKEND = str(defaults_dict()["backend"])
-BACKENDS = ("unified", "hybrid")
+BACKENDS = ("unified",)
 
 
 def split_backend_args(

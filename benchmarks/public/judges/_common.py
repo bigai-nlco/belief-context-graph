@@ -123,6 +123,9 @@ def _effort_chain(model: str, initial: str) -> list[str]:
 
     For non-reasoning models returns ``[""]`` so the kwarg is never sent.
     """
+    # Keep the explicitly selected Luna benchmark effort on every retry.
+    if model == "gpt-6-luna" and initial:
+        return [initial]
     if not _model_supports_reasoning_effort(model):
         return [""]
     chain: list[str] = []
@@ -156,7 +159,7 @@ async def _judge_call_with_effort_fallback(kwargs: dict, *, label: str) -> str:
                 # earlier ``return ""`` here defeated the retry budget by
                 # giving up after a single transient failure.
                 logger.warning("%s judge call error (%s, effort=%s, attempt=%d): %s",
-                               label, kwargs.get("model"), attempt_effort, attempt_idx, exc)
+                               label, kwargs.get("model"), attempt_effort, attempt_idx, type(exc).__name__)
                 await asyncio.sleep(1.0)
                 continue
             content = (resp.choices[0].message.content or "").strip()

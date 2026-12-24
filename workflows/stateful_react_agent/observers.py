@@ -35,9 +35,13 @@ from workflows._shared.sdk_shim import (
 from workflows.stateful_react_agent._runtime import (
     _build_recovery_messages,
     _forced_final_stop_reasons,
+    _is_replaceable_trailing_nudge,
     _minimal_best_effort_answer,
     _strip_leaked_tool_calls,
+    build_bcg_safe_recovery_messages,
     force_final_answer,
+    has_strict_malformed_tool_protocol,
+    sanitize_malformed_tool_protocol_in_place,
     scrub_leaked_tool_calls,
     unwrap_fenced_images,
 )
@@ -89,7 +93,7 @@ class VisibleAnswerGuard(BaseObserver):
         if text:
             self.retrying = False
             return None
-        if self.retrying or ctx.finish_reason in {"refusal", "content_filter", "safety"}:
+        if self.retrying or ctx.finish_reason in ("refusal", "content_filter", "safety"):
             logger.warning("turn=%s: no tool call or visible answer; ending without a report", ctx.turn)
             return Intervention(pop_last_message=True, stop_reason=NO_VISIBLE_ANSWER)
         self.retrying = True
@@ -140,6 +144,7 @@ class FinalAnswerSalvageObserver(BaseObserver):
         final_prompt: str | None = None,
         language: str = "",
         phase_deadline_monotonic: float | None = None,
+        context_max_tokens: int | None = None,
     ) -> None:
         self._llm = llm
         self._timeout = timeout
@@ -149,6 +154,7 @@ class FinalAnswerSalvageObserver(BaseObserver):
         self._final_prompt = final_prompt
         self._language = language
         self._phase_deadline_monotonic = phase_deadline_monotonic
+        self._context_max_tokens = context_max_tokens
 
     async def on_loop_end(self, result: AgentLoopResult) -> None:
         # D5b: cancel/pause leaves no terminal — don't synthesise a salvage
@@ -172,6 +178,7 @@ class FinalAnswerSalvageObserver(BaseObserver):
             salvage_infra_errors=self._salvage_infra_errors,
             final_prompt=self._final_prompt,
             language=self._language,
+            context_max_tokens=self._context_max_tokens,
         )
 
 
@@ -573,24 +580,33 @@ class ReportSynthesisObserver(BaseObserver):
 
         report_prompt = get_report_prompt(self._task_description, self._language)
         history = list(result.messages)
-        if has_malformed_tool_protocol(history):
+        rep_bcg_mem = (
+            getattr(self._llm, "memory", None)
+            or getattr(getattr(self._llm, "_inner", None), "memory", None)
+            or getattr(getattr(self._llm, "inner", None), "memory", None)
+        )
+        rep_human_idxs = getattr(rep_bcg_mem, "_human_user_indices", None) if rep_bcg_mem is not None else None
+        used_malformed_recovery = has_strict_malformed_tool_protocol(history)
+        popped_rep_nudge_ref: Message | None = None
+        if used_malformed_recovery:
             # A malformed/orphan tool call can make every reporter fallback leg
             # fail with the same provider-side 400. Recover only in that case;
-            # healthy runs preserve their full structured conversation.
-            messages = _build_recovery_messages(
+            # healthy runs preserve their full structured conversation (`R5-P0-02`).
+            messages = build_bcg_safe_recovery_messages(
                 history,
+                bcg_mem=rep_bcg_mem,
                 task_description=self._task_description,
                 final_prompt=report_prompt,
                 context_max_tokens=self._context_max_tokens,
             )
         else:
             messages = history
-            if (
-                messages
-                and isinstance(messages[-1], dict)
-                and messages[-1].get("role") == "user"
+            if len(messages) > 1 and _is_replaceable_trailing_nudge(
+                messages[-1],
+                human_indices=rep_human_idxs,
+                msg_idx=len(messages) - 1,
             ):
-                messages.pop()
+                popped_rep_nudge_ref = messages.pop()
             report_msg = user_msg(report_prompt)
             report_msg["bcg_origin"] = "runtime_nudge"
             messages.append(report_msg)
@@ -677,13 +693,10 @@ class ReportSynthesisObserver(BaseObserver):
 
         if status == "success" and report:
             # Append a compact report-prompt + response pair to the user-visible
-            # history. The exact protocol-clean reporter request is captured in
-            # the reporter timing row below.
-            if (
-                result.messages
-                and isinstance(result.messages[-1], dict)
-                and result.messages[-1].get("role") == "user"
-            ):
+            # history, preserving genuine human follow-ups (`R6-P0-01`) and sanitizing broken tool calls (`R6-P0-03B`)!
+            if used_malformed_recovery and rep_bcg_mem is not None:
+                sanitize_malformed_tool_protocol_in_place(result.messages, human_indices=rep_human_idxs)
+            elif popped_rep_nudge_ref is not None and result.messages and result.messages[-1] is popped_rep_nudge_ref:
                 result.messages.pop()
             final_report_msg = user_msg(report_prompt)
             final_report_msg["bcg_origin"] = "runtime_nudge"

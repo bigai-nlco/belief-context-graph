@@ -1,21 +1,6 @@
-"""
-graph.py
-========
-The in-memory belief graph mutated by the streaming engine.
+"""Beliefs, evidence records, directed semantic relations and task snapshots.
 
-Current schema:
-  * nodes / beliefs  — dict id -> active node. A node has node_type="belief" or
-                       node_type="decision". The public attribute is still named
-                       `beliefs` for compatibility with existing merge code.
-  * evidence         — dict id -> evidence node. Belief/decision nodes hold
-                       evidence_ids instead of embedding evidence records.
-  * relations        — typed edges between nodes. Valid types are:
-                       depends_on, supplements, contradicts.
-  * merges           — audit records of applied node merges.
-  * sessions         — per-run summaries appended at trajectory end.
-
-Ids are allocated monotonically as nodes are created, but relations are no
-longer direction-constrained by chronological order.
+Node, evidence and relation identifiers are allocated monotonically.
 """
 
 from __future__ import annotations
@@ -38,8 +23,6 @@ class BeliefGraph:
         *,
         task_state_enabled: bool = False,
     ) -> None:
-        # Keep the historical attribute name so merge.py and callers that expect
-        # graph.beliefs continue to work. Values can now be belief or decision nodes.
         self.beliefs: dict[int, dict[str, Any]] = {}
         self.evidence: dict[int, dict[str, Any]] = {}
         self.relations: list[dict[str, Any]] = []
@@ -51,6 +34,7 @@ class BeliefGraph:
         self.confidence_config = normalize_confidence_config(confidence_config)
         self.task_state_enabled = task_state_enabled
         self.task_state_organized: dict[str, Any] | None = None
+        self.task_state_organized_history: dict[int, dict[str, Any]] = {}
 
     # -- ids / nodes -------------------------------------------------------
     @property
@@ -194,6 +178,7 @@ class BeliefGraph:
                 "note": note.strip(),
                 "weight": self._clean_relation_weight(r, rtype),
                 "activated_condition": self._clean_relation_condition(r, rtype),
+                **({"created_step": int(r["created_step"])} if isinstance(r.get("created_step"), int) else {}),
             }
             k = self._rel_key(clean)
             if k in seen:
@@ -257,11 +242,14 @@ class BeliefGraph:
         if self.task_state_enabled:
             import copy
 
-            from .task_state import build_task_state
-
-            ts = build_task_state(d)
+            ts: dict[str, Any] = {}
             if self.task_state_organized is not None:
                 ts["organized"] = copy.deepcopy(self.task_state_organized)
+            if self.task_state_organized_history:
+                ts["organized_history"] = {
+                    str(k): copy.deepcopy(v)
+                    for k, v in sorted(self.task_state_organized_history.items())
+                }
             d["task_state"] = ts
         return d
 

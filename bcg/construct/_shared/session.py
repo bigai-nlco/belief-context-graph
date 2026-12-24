@@ -1,14 +1,8 @@
-"""Shared streaming trajectory session for both construct backends.
-
-Extracted from the two backends' former ``online.py`` copies: the live
-one-trajectory session state machine (``StreamingTrajectorySession``) plus
-``resolve_dated_output_root`` and small helpers. Backend-specific wiring
-(config loading, model clients, builder classes) is injected by the
-backends; this module imports only shared primitives.
-"""
+"""Transactional streaming session for a single graph trajectory."""
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -28,7 +22,6 @@ from .._shared.llm import (
     unbind_usage_tracker,
 )
 from .._shared.loaders import sanitize_name
-from .._shared.roles import normalize_role
 
 
 class TrajectoryClosedError(RuntimeError):
@@ -188,6 +181,7 @@ class StreamingTrajectorySession:
         self._finalized = False
         self._in_batch_push = False
         self._result: dict[str, Any] | None = None
+        self._disk_rollback_dirty: set[str] = set()
 
     # ------------------------------------------------------------------ state
     @property
@@ -282,8 +276,14 @@ class StreamingTrajectorySession:
             # run.py-compatible: run.py can read this back
             "trajectory": list(self._messages),
         }
-        with open(self._trajectory_path, "w", encoding="utf-8") as f:
-            json.dump(doc, f, ensure_ascii=False, indent=2)
+        tmp_traj = self._trajectory_path.parent / f".traj-{uuid.uuid4().hex}.json.tmp"
+        try:
+            with open(tmp_traj, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_traj, self._trajectory_path)
+            self._disk_rollback_dirty.discard("trajectory")
+        finally:
+            tmp_traj.unlink(missing_ok=True)
 
     def _snapshot(self, *, stage: str) -> dict[str, Any]:
         """Current graph snapshot, tagged with streaming metadata."""
@@ -306,18 +306,22 @@ class StreamingTrajectorySession:
                 "sessions": [],
                 "token_usage": self._usage_tracker.summary(self.pricing),
                 "generated_at": _now(),
+                **({"disk_rollback_dirty": sorted(self._disk_rollback_dirty)} if self._disk_rollback_dirty else {}),
             }
-        return builder.graph.snapshot(
-            extra={
-                "problem_id": self.problem_id,
-                "item_id": self.problem_id,
-                "stage": stage,
-                "finalized": self._finalized,
-                "stream_turn_index": max(0, self._n_ingested - 1),
-                "n_turns_ingested": self._n_ingested,
-                "token_usage": self._usage_tracker.summary(self.pricing),
-            }
-        )
+        extra_fields: dict[str, Any] = {
+            "problem_id": self.problem_id,
+            "item_id": self.problem_id,
+            "stage": stage,
+            "finalized": self._finalized,
+            "stream_turn_index": max(0, self._n_ingested - 1),
+            "n_turns_ingested": self._n_ingested,
+            "token_usage": self._usage_tracker.summary(self.pricing),
+            **({"disk_rollback_dirty": sorted(self._disk_rollback_dirty)} if self._disk_rollback_dirty else {}),
+        }
+        extra_fn = getattr(builder, "extra_snapshot_fields", None)
+        if callable(extra_fn):
+            extra_fields.update(extra_fn())
+        return copy.deepcopy(builder.graph.snapshot(extra=extra_fields))
 
     def _emit_snapshot(self, *, stage: str) -> dict[str, Any]:
         """Snapshot, append to belief_graph.jsonl (or replace in slim mode), refresh belief_graph_latest.json."""
@@ -329,60 +333,23 @@ class StreamingTrajectorySession:
                 with open(tmp_jsonl, "w", encoding="utf-8") as f:
                     f.write(json.dumps(snap, ensure_ascii=False) + "\n")
                 os.replace(tmp_jsonl, self._graph_jsonl_path)
+                self._disk_rollback_dirty.discard("graph_jsonl")
             finally:
                 tmp_jsonl.unlink(missing_ok=True)
         else:
             with open(self._graph_jsonl_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(snap, ensure_ascii=False) + "\n")
+            self._disk_rollback_dirty.discard("graph_jsonl")
         tmp_latest = self._graph_latest_path.parent / f".latest-{uuid.uuid4().hex}.json.tmp"
         try:
             with open(tmp_latest, "w", encoding="utf-8") as f:
                 json.dump(snap, f, ensure_ascii=False, indent=2)
             os.replace(tmp_latest, self._graph_latest_path)
+            self._disk_rollback_dirty.discard("graph_latest")
         finally:
             tmp_latest.unlink(missing_ok=True)
         return snap
 
-    def select_context(
-        self,
-        query: str,
-        *,
-        strategy: str = "connected",
-        focus_query: str | None = None,
-        question: str | None = None,
-        node_char_budget: int = 6_600,
-        max_depth: int = 4,
-    ) -> dict[str, Any]:
-        """Select a query-relevant connected subgraph without mutating it."""
-        from .context_selection import select_connected_context, select_focused_context
-
-        with self._lock, self._engine():
-            snapshot = self._snapshot(stage="query")
-            if strategy == "focused":
-                result = select_focused_context(
-                    snapshot,
-                    query,
-                    focus_query or query,
-                    question or query,
-                    embedder=self.embedder,
-                    node_char_budget=node_char_budget,
-                    max_depth=max_depth,
-                )
-            elif strategy == "connected":
-                result = select_connected_context(
-                    snapshot,
-                    query,
-                    embedder=self.embedder,
-                    node_char_budget=node_char_budget,
-                    max_depth=max_depth,
-                )
-            else:
-                raise ValueError(
-                    f"unsupported context-selection strategy: {strategy!r}"
-                )
-        return {"problem_id": self.problem_id, **result}
-
-    # ------------------------------------------------------------- ingestion
     def _ingest(
         self,
         role: str,
@@ -390,11 +357,15 @@ class StreamingTrajectorySession:
         *,
         date: str | None = None,
         has_answer: bool | None = None,
+        turn_meta: dict[str, Any] | None = None,
     ) -> None:
         """Feed one assembled turn to the engine and record it for trajectory.json."""
         builder = self._ensure_builder()
         with self._engine():
-            builder.ingest_turn(role, content, date=date, has_answer=has_answer)
+            if getattr(builder, "accepts_turn_meta", False):
+                builder.ingest_turn(role, content, date=date, has_answer=has_answer, turn_meta=turn_meta)
+            else:
+                builder.ingest_turn(role, content, date=date, has_answer=has_answer)
         msg: dict[str, Any] = {"role": role, "content": content}
         if date is not None:
             msg["date"] = date
@@ -439,125 +410,123 @@ class StreamingTrajectorySession:
                             snap = self._emit_snapshot(stage="organized_task_state")
             return snap
 
-    @staticmethod
-    def _batchable_tool_result(turn: dict[str, Any]) -> bool:
-        """Whether a raw turn can safely participate in extraction batching."""
-
-        if not isinstance(turn, dict):
-            return False
-        if normalize_role(str(turn.get("role") or "user")) != "tool":
-            return False
-        if bool(turn.get("is_trajectory_end", False)):
-            return False
-        return bool(turn.get("is_message_end", True))
-
-    @staticmethod
-    def _batchable_assistant(turn: dict[str, Any]) -> bool:
-        """Whether an Assistant turn can anchor a combined extraction batch."""
-
-        if not isinstance(turn, dict):
-            return False
-        if normalize_role(str(turn.get("role") or "user")) != "assistant":
-            return False
-        if bool(turn.get("is_trajectory_end", False)):
-            return False
-        return bool(turn.get("is_message_end", True))
-
     def push_many(self, turns: list[dict[str, Any]]) -> dict[str, Any]:
-        """Push an atomic ordered batch, coalescing consecutive tool results.
-
-        Only builders that explicitly expose ``prepare_tool_result_batch`` opt
-        in. All snapshots, stream logs, trajectory messages, and graph updates
-        are still emitted one turn at a time by ``_push_locked``.
-        """
+        """Push an ordered batch and publish its snapshot only after commit."""
 
         latest: dict[str, Any] | None = None
         with self._lock:
             prev_batch = self._in_batch_push
+            saved_msg_len = len(self._messages)
+            saved_n_ing = self._n_ingested
+            saved_n_recv = self._n_received
+            saved_buf = (self._buf_role, list(self._buf_parts), self._buf_date, self._buf_has_answer)
+            had_builder = self._builder is not None
+            saved_builder_tx = (
+                self._builder._capture_tx_state()
+                if (self._builder is not None and hasattr(self._builder, "_capture_tx_state"))
+                else None
+            )
             self._in_batch_push = True
+            saved_stream_size: int | None = None
+            saved_graph_exists = False
+            saved_graph_bytes: bytes | None = None
+            saved_graph_size: int | None = None
+            saved_latest_bytes: bytes | None = None
+            backups_ready = False
             try:
-                index = 0
-                while index < len(turns):
-                    if not self._buf_parts and self._batchable_assistant(turns[index]):
-                        run_end = index + 1
-                        while run_end < len(turns) and self._batchable_tool_result(
-                            turns[run_end]
-                        ):
-                            run_end += 1
-                        if run_end > index + 1:
-                            builder = self._ensure_builder()
-                            prepare_pair = getattr(
-                                builder,
-                                "prepare_assistant_tool_result_batch",
-                                None,
-                            )
-                            if callable(prepare_pair):
-                                assistant_content = str(turns[index].get("content") or "")
-                                tool_contents = [
-                                    str(turn.get("content") or "")
-                                    for turn in turns[index + 1 : run_end]
-                                ]
-                                try:
-                                    with self._engine():
-                                        prepared_count = prepare_pair(
-                                            assistant_content,
-                                            tool_contents,
-                                        )
-                                except Exception as exc:
-                                    prepared_count = 0
-                                    print(
-                                        f"  [warn] {self.problem_id}: Assistant/Tool "
-                                        f"batch preparation failed ({exc}); using "
-                                        "sequential extraction",
-                                        file=sys.stderr,
-                                    )
-                                if prepared_count == run_end - index:
-                                    for turn in turns[index:run_end]:
-                                        latest = self._push_locked(turn)
-                                    index = run_end
-                                    continue
+                is_slim_snap = os.environ.get("BCG_SLIM_SNAPSHOTS", "").strip().lower() in {"1", "true", "yes", "on"}
+                saved_stream_size = self._stream_log_path.stat().st_size if self._stream_log_path.exists() else None
+                saved_graph_exists = self._graph_jsonl_path.exists()
+                saved_graph_bytes = (
+                    self._graph_jsonl_path.read_bytes()
+                    if (saved_graph_exists and is_slim_snap)
+                    else None
+                )
+                saved_graph_size = (
+                    self._graph_jsonl_path.stat().st_size
+                    if (saved_graph_exists and not is_slim_snap)
+                    else None
+                )
+                saved_latest_bytes = self._graph_latest_path.read_bytes() if self._graph_latest_path.exists() else None
+                backups_ready = True
+                for turn in turns:
+                    latest = self._push_locked(turn)
 
-                    run_end = index
-                    if not self._buf_parts and self._batchable_tool_result(turns[index]):
-                        while run_end < len(turns) and self._batchable_tool_result(
-                            turns[run_end]
-                        ):
-                            run_end += 1
-                    if run_end - index >= 2:
-                        builder = self._ensure_builder()
-                        prepare = getattr(builder, "prepare_tool_result_batch", None)
-                        if callable(prepare):
-                            contents = [
-                                str(turn.get("content") or "")
-                                for turn in turns[index:run_end]
-                            ]
-                            try:
-                                with self._engine():
-                                    prepare(contents)
-                            except Exception as exc:
-                                # Batch preparation is an optimization. A failure
-                                # must preserve the existing per-turn behavior.
-                                print(
-                                    f"  [warn] {self.problem_id}: tool-result batch "
-                                    f"preparation failed ({exc}); using sequential extraction",
-                                    file=sys.stderr,
-                                )
-                        for turn in turns[index:run_end]:
-                            latest = self._push_locked(turn)
-                        index = run_end
-                        continue
-
-                    latest = self._push_locked(turns[index])
-                    index += 1
+                organized_in_batch = False
+                if not self._finalized and self._builder is not None:
+                    maybe_org = getattr(self._builder, "maybe_organize_task_state", None)
+                    if callable(maybe_org):
+                        with self._engine():
+                            if maybe_org():
+                                organized_in_batch = True
+                                latest = self._emit_snapshot(stage="organized_task_state")
+                if not self._finalized and self._builder is not None and getattr(self._builder, "accepts_turn_meta", False):
+                    self._write_trajectory(complete=False)
+                    if not organized_in_batch:
+                        latest = self._emit_snapshot(stage="turn")
+            except Exception:
+                # A failed backup read precedes all writes. Missing backup data
+                # must never be interpreted as proof that the file did not exist.
+                if not backups_ready:
+                    raise
+                del self._messages[saved_msg_len:]
+                self._n_ingested = saved_n_ing
+                self._n_received = saved_n_recv
+                self._buf_role, self._buf_parts, self._buf_date, self._buf_has_answer = saved_buf
+                if not had_builder:
+                    self._builder = None
+                elif saved_builder_tx is not None and self._builder is not None and hasattr(self._builder, "_restore_tx_state"):
+                    self._builder._restore_tx_state(saved_builder_tx)
+                # Roll back each disk artifact independently and record any unrecovered artifact in `_disk_rollback_dirty` (`R6-P1-06`)!
+                try:
+                    if saved_stream_size is None:
+                        self._stream_log_path.unlink(missing_ok=True)
+                    elif self._stream_log_path.exists():
+                        with open(self._stream_log_path, "r+b") as sf:
+                            sf.truncate(saved_stream_size)
+                    self._disk_rollback_dirty.discard("stream_log")
+                except OSError:
+                    self._disk_rollback_dirty.add("stream_log")
+                try:
+                    if not saved_graph_exists:
+                        self._graph_jsonl_path.unlink(missing_ok=True)
+                    elif saved_graph_bytes is not None:
+                        tmp_rg = self._graph_jsonl_path.parent / f".rb-graph-{uuid.uuid4().hex}.tmp"
+                        try:
+                            tmp_rg.write_bytes(saved_graph_bytes)
+                            os.replace(tmp_rg, self._graph_jsonl_path)
+                        finally:
+                            tmp_rg.unlink(missing_ok=True)
+                    elif saved_graph_size is not None and self._graph_jsonl_path.exists():
+                        with open(self._graph_jsonl_path, "r+b") as gf:
+                            gf.truncate(saved_graph_size)
+                    self._disk_rollback_dirty.discard("graph_jsonl")
+                except OSError:
+                    self._disk_rollback_dirty.add("graph_jsonl")
+                try:
+                    if saved_latest_bytes is None:
+                        self._graph_latest_path.unlink(missing_ok=True)
+                    else:
+                        tmp_rl = self._graph_latest_path.parent / f".rb-latest-{uuid.uuid4().hex}.tmp"
+                        try:
+                            tmp_rl.write_bytes(saved_latest_bytes)
+                            os.replace(tmp_rl, self._graph_latest_path)
+                        finally:
+                            tmp_rl.unlink(missing_ok=True)
+                    self._disk_rollback_dirty.discard("graph_latest")
+                except OSError:
+                    self._disk_rollback_dirty.add("graph_latest")
+                try:
+                    if saved_msg_len == 0 and not had_builder:
+                        self._trajectory_path.unlink(missing_ok=True)
+                    else:
+                        self._write_trajectory(self._finalized)
+                    self._disk_rollback_dirty.discard("trajectory")
+                except OSError:
+                    self._disk_rollback_dirty.add("trajectory")
+                raise
             finally:
                 self._in_batch_push = prev_batch
-
-            if not self._finalized and self._builder is not None:
-                maybe_org = getattr(self._builder, "maybe_organize_task_state", None)
-                if callable(maybe_org):
-                    with self._engine():
-                        if maybe_org():
-                            latest = self._emit_snapshot(stage="organized_task_state")
 
         return latest if latest is not None else self._snapshot(stage="turn")
 
@@ -637,14 +606,17 @@ class StreamingTrajectorySession:
             self._buf_date = None
             self._buf_has_answer = None
 
-        self._ingest(role, content, date=date, has_answer=has_answer)
+        self._ingest(role, content, date=date, has_answer=has_answer, turn_meta=turn)
         ctx_state = turn.get("context_state")
         if isinstance(ctx_state, dict) and self._builder is not None:
             set_ctx = getattr(self._builder, "set_client_context_state", None)
             if callable(set_ctx):
                 set_ctx(ctx_state)
-        self._write_trajectory(complete=is_traj_end)
-        snap = self._emit_snapshot(stage="turn")
+        if self._in_batch_push and not is_traj_end and self._builder is not None and getattr(self._builder, "accepts_turn_meta", False):
+            snap = self._snapshot(stage="turn")
+        else:
+            self._write_trajectory(complete=is_traj_end)
+            snap = self._emit_snapshot(stage="turn")
 
         # 4) finalize on the last turn
         if is_traj_end:
@@ -655,7 +627,7 @@ class StreamingTrajectorySession:
     def finalize(self) -> dict[str, Any]:
         """
         Run the same session-end merge pass used by ``pipeline.run_item`` and
-        write result.json. Safe to call explicitly if the producer forgot
+        write the final snapshot. Safe to call explicitly if the producer forgot
         ``is_trajectory_end``.
 
         Thread-safe the same way push() is (see there); also safe to call
@@ -681,7 +653,7 @@ class StreamingTrajectorySession:
             f"  [online] trajectory {self.problem_id!r} finalized: "
             f"{snap.get('n_nodes')} node(s), "
             f"{len(snap.get('relations', []))} relation(s), "
-            f"{len(snap.get('merges', []))} merge(s) -> {self.out_dir / 'result.json'}"
+            f"{len(snap.get('merges', []))} merge(s) -> {self._graph_latest_path}"
         )
         return snap
 

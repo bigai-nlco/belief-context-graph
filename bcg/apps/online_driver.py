@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from bcg.apps.cli_help import RichArgumentParser
-from bcg.apps.cli_options import add_run_options
 from bcg.config.runtime import RuntimeConfig, resolve_runtime_config
 from bcg.construct.dispatch import DEFAULT_BACKEND, split_backend_args
 
@@ -106,28 +105,9 @@ def _add_common_args(parser: argparse.ArgumentParser, runtime: RuntimeConfig) ->
     parser.add_argument("--quiet", "-q", action="store_true")
 
 
-def _run_hybrid(argv: list[str]) -> None:
-    from bcg.construct.hybrid.online import SessionManager
-
-    runtime = resolve_runtime_config(argv)
-    parser = argparse.ArgumentParser(
-        prog="bcg construct replay hybrid",
-        description="Replay JSONL turns through the hybrid construction backend.",
-    )
-    _add_common_args(parser, runtime)
-    args = parser.parse_args(argv)
-    manager = SessionManager(
-        config_path=args.config,
-        model_key=args.model_key,
-        embedding_key=args.embedding_key,
-        output_root=Path(args.output_dir),
-    )
-    _run_stream(manager, args)
-
-
 def _run_unified(argv: list[str]) -> None:
     from bcg.construct.unified.online import SessionManager
-    from bcg.construct.unified.stream import StreamOptions
+    from bcg.construct.unified.options import GraphBuildSettings
 
     runtime = resolve_runtime_config(argv)
     parser = argparse.ArgumentParser(
@@ -135,17 +115,9 @@ def _run_unified(argv: list[str]) -> None:
         description="Replay JSONL turns through the unified construction backend.",
     )
     _add_common_args(parser, runtime)
-    add_run_options(parser, runtime.settings.runner)
     args = parser.parse_args(argv)
 
-    options = StreamOptions(
-        evidence_mode=args.evidence_mode,
-        incremental_merge=args.incremental_merge,
-        incremental_merge_threshold=args.incremental_merge_threshold,
-        verify_merge=args.verify_merge,
-        context_chars=args.context_chars,
-        min_content_len=args.min_content_len,
-    )
+    options = GraphBuildSettings()
     manager = SessionManager(
         config_path=args.config,
         model_key=args.model_key,
@@ -165,7 +137,7 @@ def _run_stream(manager: Any, args: argparse.Namespace) -> None:
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
-_BACKENDS = {"unified": _run_unified, "hybrid": _run_hybrid}
+_BACKENDS = {"unified": _run_unified}
 
 
 def main(argv: list[str] | None = None) -> None:

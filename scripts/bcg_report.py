@@ -65,20 +65,12 @@ NO_SOURCE = "No recorded source"
 # Classify action vs tool-result nodes using the same provenance as the v1
 # renderer. Legacy text heuristics remain for archived split/v0 graphs.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-try:
-    from workflows.stateful_react_agent.bcg.rendering import (
-        CONFIDENCE_LABELS,
-        SPLIT_ACTIONS_HEADER,
-        confidence_label,
-    )
-    from workflows.stateful_react_agent.bcg.rendering import (
-        classify_node as _runtime_classify,
-    )
-except Exception:  # any import problem means "use the copy"
-    _runtime_classify = None
-    confidence_label = None
-    CONFIDENCE_LABELS = ()
-    SPLIT_ACTIONS_HEADER = "## Completed actions - already done, do not repeat"
+from workflows._shared.snapshot_files import open_text, originals
+# Archived reports may contain labels from previous renderers.
+_runtime_classify = None
+confidence_label = None
+CONFIDENCE_LABELS = ()
+SPLIT_ACTIONS_HEADER = "## Completed actions - already done, do not repeat"
 # Built-in labels also work when the agent repository is not importable.
 # In v1 these are node metadata on the FIRST line (before multiline results).
 KNOWN_CONFIDENCE_LABELS = tuple(dict.fromkeys((*CONFIDENCE_LABELS,
@@ -153,7 +145,7 @@ def read_json(path: Path) -> Any:
 def read_jsonl(path: Path) -> list[Any]:
     rows: list[Any] = []
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
+        with open_text(path, errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -1200,7 +1192,7 @@ def load_graph_nodes(trial: Path) -> tuple[dict[int, dict[str, Any]], list[Any]]
     """Every node ever seen (merged-away ones included) and the acknowledged turns."""
     nodes: dict[int, dict[str, Any]] = {}
     acknowledged: list[Any] = []
-    for path in sorted(trial.rglob("graph_snapshots.jsonl")):
+    for path in originals(trial, "graph_snapshots.jsonl"):
         if "bcg_team" in path.parts:
             continue
         for event in read_jsonl(path):

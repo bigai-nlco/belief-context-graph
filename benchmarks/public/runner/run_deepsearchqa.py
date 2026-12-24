@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import os
 import re
 import time
 from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,8 @@ from uuid import uuid4
 from benchmarks.public.judges.deepsearchqa import score_deepsearchqa_full
 from benchmarks.public.reports.models import BenchmarkTask
 from benchmarks.public.reports.runtime import DEEPSEARCHQA_NAME, ReportPolicy, report_policy
-from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES, GRAPH_MODES
+from benchmarks.public.runner.trial_resume import prepare_trial
+from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES
 
 _ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_DSQA_DIR = _ROOT / "benchmarks" / "public" / "datasets" / "DeepSearchQA"
@@ -74,8 +77,11 @@ def _sum_usage(items: list[dict[str, int | None]]) -> dict[str, int | None]:
 
 
 def collect_usage(trial: Path, *, mode: str = "bcg_compaction") -> dict[str, Any]:
+    from bcg.core.billing import response_cost
+
     agent_calls: list[dict[str, int | None]] = []
     summary_calls: list[dict[str, int | None]] = []
+    charges: list[float] = []
     fallback_count = 0
     if (trial / "agent").is_dir():
         for path in (trial / "agent").rglob("*.jsonl"):
@@ -84,6 +90,10 @@ def collect_usage(trial: Path, *, mode: str = "bcg_compaction") -> dict[str, Any
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if mode == "codex_cli" and event.get("t") in ("llm", "benchmark_summary"):
+                    charge = response_cost(None, event.get("usage"))
+                    if charge is not None:
+                        charges.append(charge)
                 if event.get("t") == "llm":
                     agent_calls.append(_token_usage(event.get("usage") or {}))
                 elif event.get("t") == "benchmark_summary":
@@ -111,7 +121,7 @@ def collect_usage(trial: Path, *, mode: str = "bcg_compaction") -> dict[str, Any
     if mode in (*GRAPH_FREE_REACT_MODES, "clm", "codex_cli") and not graphs:
         graph_usage = {key: 0 for key in ("input_tokens", "output_tokens", "total_tokens")}
     agent_usage = _sum_usage([*agent_calls, *summary_calls])
-    return {
+    result = {
         "agent_model_calls": len(agent_calls),
         "compaction_summary_calls": len(summary_calls),
         "agent": agent_usage,
@@ -119,10 +129,19 @@ def collect_usage(trial: Path, *, mode: str = "bcg_compaction") -> dict[str, Any
         "combined": _sum_usage([agent_usage, graph_usage]),
         "graph_fallback_calls": fallback_count,
     }
+    if mode == "codex_cli":
+        result["agent_cost"] = {
+            "currency": "USD",
+            "reported_usd": sum(charges) if charges else None,
+            "reported_calls": len(charges),
+            "unpriced_calls": len(agent_calls) + len(summary_calls) - len(charges),
+        }
+    return result
 
 
 def resolve_profile(pipeline: str, name: str) -> dict[str, Any]:
     import yaml
+
     from workflows.stateful_react_agent.profile import load_react_profile
 
     inline = yaml.safe_load(Path(name).read_text(encoding="utf-8")) if Path(name).is_file() else None
@@ -232,11 +251,11 @@ async def execute_dsqa_task(
     answer = str(state.get("final_answer") or state.get("final_content") or "").strip()
     if state.get("stopped_by") == "no_visible_answer":
         status, error, answer = "empty_answer", "no_visible_answer", ""
-    elif not answer and status == "completed":
-        status = "empty_answer"
     elif state.get("llm_error") or state.get("stopped_by") in {"llm_error", "user_rejected", "aborted"}:
         status = "agent_error"
         error = str(state.get("llm_error") or state.get("llm_error_reason") or state.get("stopped_by"))
+    elif not answer and status == "completed":
+        status = "empty_answer"
 
     (trial / "answer.txt").write_text(answer, encoding="utf-8")
     usage = collect_usage(trial, mode=config["mode"])
@@ -256,7 +275,7 @@ async def execute_dsqa_task(
         "answer_chars": len(answer),
         "tool_calls_total": len(policy.trace),
         "tool_calls_by_name": dict(tool_counts),
-        "scoring_status": "not_judged" if status == "empty_answer" else "pending_judge",
+        "scoring_status": "pending_judge" if status == "completed" else "not_judged",
         "is_correct": False if status == "empty_answer" else None,
         "f1": 0.0 if status == "empty_answer" else None,
         "dsqa_metrics": (
@@ -274,6 +293,10 @@ async def execute_dsqa_task(
 
 def _worker(output: Path, task_id: str) -> None:
     config = json.loads((output / "run.json").read_text(encoding="utf-8"))
+    if (output.parent.parent / "dsqa_scope.json").exists():
+        allowed = suite_task_ids(output, Path(config["data_file"]))
+        if config.get("task_ids") != allowed or task_id not in (allowed or []):
+            raise ValueError("Cannot start a worker outside the current DSQA scope.")
     raw = json.loads((output / "_cases" / f"{task_id}.json").read_text(encoding="utf-8"))
     # Strict zero-leakage assertion: worker case JSON never carries ground_truth or answer_type
     assert "ground_truth" not in raw and "answer_type" not in raw
@@ -300,6 +323,10 @@ async def grade_trial(
     if not res_path.is_file():
         return {"task_id": tid, "scoring_status": "awaiting_run"}
     rec = json.loads(res_path.read_text(encoding="utf-8"))
+    # A provider or worker failure can leave a plausible partial answer.
+    # Preserve the attempt for recovery, even on a forced judge pass.
+    if rec.get("status") != "completed":
+        return {**rec, "scoring_status": "not_judged"}
     if rec.get("scoring_status") == "scored" and not force:
         return rec
 
@@ -370,8 +397,15 @@ def _summarize_unlocked(output: Path, rows: list[dict[str, str]]) -> dict[str, A
             records.append(json.loads(p.read_text(encoding="utf-8")))
 
     status_counts = dict(Counter(rec.get("status", "unknown") for rec in records))
-    scoring_counts = dict(Counter(rec.get("scoring_status", "unknown") for rec in records))
-    scored = [rec for rec in records if rec.get("scoring_status") == "scored" and isinstance(rec.get("dsqa_metrics"), dict)]
+    scoring_counts = dict(Counter(
+        rec.get("scoring_status", "unknown") if rec.get("status") == "completed" else "not_judged"
+        for rec in records
+    ))
+    scored = [
+        rec for rec in records
+        if rec.get("status") == "completed" and rec.get("scoring_status") == "scored"
+        and isinstance(rec.get("dsqa_metrics"), dict)
+    ]
 
     def _agg(subset: list[dict[str, Any]]) -> dict[str, Any]:
         if not subset:
@@ -426,10 +460,60 @@ def _summarize_unlocked(output: Path, rows: list[dict[str, str]]) -> dict[str, A
     return summary
 
 
-async def run_batch(args: argparse.Namespace) -> int:
+def suite_task_ids(output: Path, data_file: Path) -> list[str] | None:
+    """An optional suite scope is always a prefix of the original shared order."""
+    root = output.parent.parent
+    order_path = root / "dsqa_task_order.json"
+    scope_path = root / "dsqa_scope.json"
+    if not order_path.is_file() and not scope_path.is_file():
+        return None
+    order = json.loads(order_path.read_text(encoding="utf-8"))
+    ids = order["task_ids"]
+    if not ids or len(set(ids)) != len(ids) or order.get("data_sha256") != hashlib.sha256(data_file.read_bytes()).hexdigest():
+        raise ValueError("Invalid DSQA suite order or dataset digest.")
+    if scope_path.is_file():
+        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+        limit = scope.get("limit")
+        if (type(limit) is not int or not 0 < limit <= len(ids)
+                or scope.get("data_sha256") != order["data_sha256"]
+                or scope.get("task_ids") != ids[:limit]):
+            raise ValueError("DSQA scope must be an exact, nonempty prefix of the suite.")
+        return ids[:limit]
+    return ids
+
+
+def verify_order(output: Path, data_file: Path, rows: list[dict[str, str]]) -> list[str]:
+    """Check the shared suite order before writing a manifest or launching workers."""
+    ids = [str(row["task_id"]) for row in rows]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate DSQA task IDs.")
+    fixed = suite_task_ids(output, data_file)
+    if fixed is not None:
+        if fixed != ids:
+            raise ValueError("DSQA dataset or task order differs from the suite manifest.")
+        previous = output / "run.json"
+        if previous.exists() and json.loads(previous.read_text(encoding="utf-8")).get("task_ids") != ids:
+            raise ValueError("Existing DSQA run used a different task order.")
+    return ids
+
+
+async def run_batch(
+    args: argparse.Namespace, *, before_worker: Callable[[], Awaitable[None]] | None = None
+) -> int:
     data_file = Path(args.data_file).resolve()
-    rows = load_dsqa_rows(data_file, task_ids=args.task_ids, limit=args.limit)
     output = Path(args.out).resolve()
+    limit = args.limit
+    if not limit and not args.task_ids and (output.parent.parent / "dsqa_scope.json").exists():
+        limit = len(suite_task_ids(output, data_file) or [])
+    rows = load_dsqa_rows(data_file, task_ids=args.task_ids, limit=limit)
+    task_ids = verify_order(output, data_file, rows)
+    workers = max(1, args.workers)
+    limit_file = output.parent.parent / ".dsqa_worker_ceiling"
+    if limit_file.is_file():
+        ceiling = int(limit_file.read_text(encoding="utf-8"))
+        if ceiling < 1:
+            raise ValueError("The DSQA worker ceiling must be positive.")
+        workers = min(workers, ceiling)
     output.mkdir(parents=True, exist_ok=True)
 
     resolved = resolve_profile(args.pipeline, args.profile)
@@ -462,7 +546,8 @@ async def run_batch(args: argparse.Namespace) -> int:
         "mode": mode,
         "profile": str(Path(args.profile).resolve()) if Path(args.profile).is_file() else args.profile,
         "data_file": str(data_file),
-        "task_ids": [str(r["task_id"]) for r in rows],
+        "task_ids": task_ids,
+        "workers": workers,
         "max_turns": args.max_turns,
         "timeout": args.timeout,
         "search_calls": args.search_calls,
@@ -482,69 +567,77 @@ async def run_batch(args: argparse.Namespace) -> int:
             "metadata": {},
         })
 
-    sem = asyncio.Semaphore(max(1, args.workers))
+    sem = asyncio.Semaphore(workers)
 
-    async def _one(row: dict[str, str]) -> None:
-        tid = str(row["task_id"])
-        trial = output / "trials" / tid
-        res_file = trial / "result.json"
-        need_run = True
-        if res_file.is_file() and not args.force_rerun:
-            try:
-                prev = json.loads(res_file.read_text(encoding="utf-8"))
-                if prev.get("status") == "completed":
-                    need_run = False
-            except json.JSONDecodeError:
-                need_run = True
+    # Assign the next row and start its child in one critical section. Waiting
+    # for generation and judging stay parallel, regardless of the lane width.
+    dispatch_lock = asyncio.Lock()
+    ordered = iter(enumerate(rows, 1))
+    batch_id = uuid4().hex
 
-        if need_run:
-            async with sem:
-                trial.mkdir(parents=True, exist_ok=True)
-                with (trial / "worker.log").open("a", encoding="utf-8") as wlog:
-                    proc = await asyncio.create_subprocess_exec(
-                        os.sys.executable,
-                        "-u",
-                        "-m",
-                        "benchmarks.public.runner.run_deepsearchqa",
-                        "_worker",
-                        "--out",
-                        str(output),
-                        "--task-id",
-                        tid,
-                        cwd=str(_ROOT),
-                        stdout=wlog,
-                        stderr=asyncio.subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    failure = "worker_error"
-                    t0 = time.monotonic()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=args.timeout or None)
-                    except TimeoutError:
-                        failure = "timeout"
-                    finally:
-                        if proc.returncode is None:
-                            try:
-                                os.killpg(proc.pid, 15)
-                                await asyncio.wait_for(proc.wait(), 5)
-                            except Exception:
-                                try:
-                                    os.killpg(proc.pid, 9)
-                                except Exception:
-                                    pass
-                                await proc.wait()
-                    if not res_file.is_file():
-                        write_json(res_file, {
-                            "benchmark": DEEPSEARCHQA_NAME,
-                            "task_id": tid,
-                            "pipeline": args.pipeline,
-                            "mode": mode,
-                            "status": failure,
-                            "duration_seconds": round(time.monotonic() - t0, 3),
-                            "predicted_answer": "",
-                            "scoring_status": "not_judged",
-                            "usage": collect_usage(trial, mode=mode),
-                        })
+    async def _one() -> None:
+        async with sem:
+            async with dispatch_lock:
+                position, row = next(ordered)
+                tid = str(row["task_id"])
+                trial = output / "trials" / tid
+                res_file = trial / "result.json"
+                proc = None
+                if prepare_trial(trial, force=args.force_rerun):
+                    if before_worker is not None:
+                        # Hold the dispatch lock so concurrent batches share slots
+                        # without reordering the first launches or creating empty trials.
+                        await before_worker()
+                    trial.mkdir(parents=True, exist_ok=True)
+                    with (trial / "worker.log").open("a", encoding="utf-8") as wlog:
+                        proc = await asyncio.create_subprocess_exec(
+                            os.sys.executable,
+                            "-u",
+                            "-m",
+                            "benchmarks.public.runner.run_deepsearchqa",
+                            "_worker",
+                            "--out",
+                            str(output),
+                            "--task-id",
+                            tid,
+                            cwd=str(_ROOT),
+                            stdout=wlog,
+                            stderr=asyncio.subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    with (output / "dispatch.jsonl").open("a", encoding="utf-8") as audit:
+                        audit.write(json.dumps({
+                            "batch": batch_id, "position": position, "task_id": tid, "pid": proc.pid,
+                            "started_at": datetime.now(UTC).isoformat(),
+                        }) + "\n")
+            if proc is not None:
+                failure = "worker_error"
+                t0 = time.monotonic()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=args.timeout or None)
+                except TimeoutError:
+                    failure = "timeout"
+                finally:
+                    if proc.returncode is None:
+                        try:
+                            os.killpg(proc.pid, 15)
+                            await asyncio.wait_for(proc.wait(), 5)
+                        except Exception:
+                            with contextlib.suppress(Exception):
+                                os.killpg(proc.pid, 9)
+                            await proc.wait()
+                if not res_file.is_file():
+                    write_json(res_file, {
+                        "benchmark": DEEPSEARCHQA_NAME,
+                        "task_id": tid,
+                        "pipeline": args.pipeline,
+                        "mode": mode,
+                        "status": failure,
+                        "duration_seconds": round(time.monotonic() - t0, 3),
+                        "predicted_answer": "",
+                        "scoring_status": "not_judged",
+                        "usage": collect_usage(trial, mode=mode),
+                    })
 
         if not args.no_judge:
             await grade_trial(output, row, force=args.force_rejudge)
@@ -559,7 +652,7 @@ async def run_batch(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    await asyncio.gather(*(_one(r) for r in rows))
+    await asyncio.gather(*(_one() for _ in rows))
     final_s = summarize(output, rows)
     print(json.dumps(final_s, ensure_ascii=False, indent=2), flush=True)
     return 0 if final_s["scored"] == len(rows) and final_s["graph_fallback_calls"] == 0 else 1
@@ -571,6 +664,10 @@ async def run_judge_only(args: argparse.Namespace) -> int:
     data_file = Path(args.data_file or run_cfg["data_file"]).resolve()
     task_ids = args.task_ids or ",".join(run_cfg["task_ids"])
     rows = load_dsqa_rows(data_file, task_ids=task_ids)
+    if (output.parent.parent / "dsqa_scope.json").is_file():
+        permitted = set(suite_task_ids(output, data_file) or [])
+        if any(str(row["task_id"]) not in permitted for row in rows):
+            raise ValueError("Cannot judge tasks outside the current DSQA scope.")
     sem = asyncio.Semaphore(max(1, args.workers))
 
     async def _g(r: dict[str, str]) -> None:

@@ -70,7 +70,7 @@ From the repository root, using the prepared environment:
 ```bash
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 RUN_REPORT_SANDBOX_TESTS=1 \
   .venv/bin/python -m pytest tests/test_report_research_tools.py \
-  tests/test_react_bcg.py tests/test_bcg_task_state.py -q
+  tests/test_react_bcg.py tests/test_prefix_graph.py -q
 ```
 
 These tests use mocked source retrieval and a fake Agent/Graph backend, plus real Bubblewrap executions. They need no API key and incur no model/search charges. They cover source pagination, citation identity, blocked-source rejection, cross-call files, calculations, task isolation, read-only sources, hidden credentials and host processes, blocked network access, output/timeout limits, cancellation cleanup and production Default/BCG tool registration. They are capability/regression tests, not benchmark accuracy measurements.

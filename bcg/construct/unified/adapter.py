@@ -9,13 +9,14 @@ from bcg.core.contracts import RunOptions
 
 from . import llm
 from .online import StreamingTrajectorySession
-from .stream import StreamingBeliefBuilder, StreamOptions
+from .graph_builder import BeliefGraphBuilder
+from .options import GraphBuildSettings
 
 
 def _build_options(
     options: RunOptions,
     belief_graph_config: dict[str, Any] | None,
-) -> StreamOptions:
+) -> GraphBuildSettings:
     stream_options = _session_options(options)
     if belief_graph_config:
         stream_options.apply_belief_graph_config(belief_graph_config)
@@ -23,18 +24,11 @@ def _build_options(
 
 
 def _session_options(options: Any) -> Any:
-    if isinstance(options, StreamOptions):
+    if isinstance(options, GraphBuildSettings):
         return options
     if not isinstance(options, RunOptions):
         return options
-    return StreamOptions(
-        evidence_mode=options.evidence_mode,
-        incremental_merge=options.incremental_merge,
-        incremental_merge_threshold=options.incremental_merge_threshold,
-        verify_merge=options.verify_merge,
-        context_chars=options.context_chars,
-        min_content_len=options.min_content_len,
-    )
+    return GraphBuildSettings()
 
 
 def _serialize_options(options: Any) -> dict[str, Any]:
@@ -53,8 +47,8 @@ BACKEND = SessionBackendAdapter(
     options_builder=_build_options,
     session_options_builder=_session_options,
     options_serializer=_serialize_options,
-    builder_cls=StreamingBeliefBuilder,
-    options_cls=StreamOptions,
+    builder_cls=BeliefGraphBuilder,
+    options_cls=GraphBuildSettings,
 )
 
 __all__ = ["BACKEND"]

@@ -68,12 +68,13 @@ def test_context_window_selection(control, monkeypatch):
     monkeypatch.delenv("AGENT_COMPACTION_TRIGGER_RATIO", raising=False)
     profiles = {p["id"]: p["context_windows"] for p in control.settings()["profiles"]}
     assert [w["tokens"] for w in profiles["qwen35-9b"]] == [65536]
-    assert profiles["qwen35-9b"][0] == profiles["gpt6-luna"][1]
+    qwen = profiles["qwen35-9b"][0]
+    assert (qwen["max_input_tokens"], qwen["max_output_tokens"]) == (57344, 8192)
     for key in ("gpt6-luna", "gpt6-sol"):
         assert [(w["tokens"], w["max_input_tokens"], w["max_output_tokens"], w["clm_threshold_tokens"],
                  w["frontier_threshold_tokens"], w["quest_threshold_tokens"]) for w in profiles[key]] == [
             (262144, 229376, 32768, 227328, 209715, 80000),
-            (65536, 57344, 8192, 55296, 52428, 45875)]
+            (65536, 53248, 12288, 51200, 52428, 42598)]
     user = control.register("window")["user"]
     for preset, value in [("qwen35-9b", 262144), ("gpt6-luna", 128000), ("gpt6-luna", "65536"),
                           ("gpt6-sol", True), ("gpt6-sol", 65536.0)]:
@@ -103,11 +104,11 @@ def test_agent_effort_is_validated_and_saved_at_launch(control, preset, selectio
 
 def test_graph_classification_selection(control: Control) -> None:
     user = control.register("ablation")["user"]
-    assert control.settings()["graph_classifications"] == ["graph_model", "decision_model"]
+    assert control.settings()["graph_classifications"] == ["graph_model"]
     assert control.create_run(request_config(), user)["graph_classification"] == "graph_model"
     for mode in ("bcg", "bcg_compaction"):
-        run = control.create_run(request_config(mode=mode, graph_classification="decision_model"), user)
-        assert control.detail(run["id"])["graph_classification"] == "decision_model"
+        with pytest.raises(APIError):
+            control.create_run(request_config(mode=mode, graph_classification="decision_model"), user)
     for changes in ({"graph_classification": "other"}, {"mode": "default", "graph_classification": "decision_model"}):
         with pytest.raises(APIError):
             control.create_run(request_config(**changes), user)
@@ -175,7 +176,7 @@ def test_full_local_queue_does_not_block_cloud_submissions(control: Control) -> 
         assert control.create_run(request_config(profile="gpt6-luna"), user)["generation_pool"] == "remote"
 
 
-@pytest.mark.parametrize("mode", ["bcg", "bcg_compaction", "bcg_no_retrieval"])
+@pytest.mark.parametrize("mode", ["bcg", "bcg_compaction"])
 def test_local_agent_remote_graph_allows_two_tasks(control: Control, mode: str) -> None:
     user = control.register("two-workers")["user"]
     request = request_config(mode=mode, graph_profile="gpt6-luna", workers=2, tasks={"drb2": ["2", "5"]})
@@ -207,6 +208,22 @@ def test_invalid_graph_model_is_rejected(control: Control, graph: object) -> Non
     user = control.register("invalid-graph")["user"]
     with pytest.raises(APIError, match="建图模型"):
         control.create_run(request_config(graph_profile=graph), user)
+
+
+def test_run_judge_settings_and_queue_selection(control: Control) -> None:
+    user = control.register("judge-picker")["user"]
+    settings = control.settings()
+    assert settings["default_judge_profile"] == "gpt-5.5"
+    assert [(p["id"], p["reasoning_effort"]) for p in settings["judge_profiles"]] == [
+        ("gpt-5.5", "medium"), ("gpt-6-luna", "high")]
+    for selection, model, effort in [({}, "gpt-5.5", "medium"),
+                                     ({"judge_profile": "gpt-6-luna"}, "gpt-6-luna", "high")]:
+        run = control.create_run(request_config(**selection), user)
+        assert run["judge"] == {"enabled": True, "model": model, "reasoning_effort": effort}
+        assert json.loads(control.row(run["id"])["config"])["judge_profile"] == model
+    for invalid in (None, "", [], "gpt-6-sol"):
+        with pytest.raises(APIError, match="Judge"):
+            control.create_run(request_config(judge_profile=invalid), user)
 
 
 def test_catalog_and_progress_are_stable(control: Control) -> None:
@@ -388,7 +405,7 @@ def test_concurrent_edit_has_one_winner(control: Control) -> None:
 @pytest.mark.parametrize("changes", [
     {"profile": {}}, {"profile": "arbitrary.py"}, {"workers": 0}, {"workers": 3}, {"workers": True},
     {"tasks": {"drb2": ["../.env"]}}, {"tasks": {"drb2": [{}]}}, {"tasks": {"drb2": ["2", "2"]}},
-    {"tasks": {"unknown": ["2"]}}, {"tasks": {"drb2": [str(i) for i in range(33)]}},
+    {"tasks": {"unknown": ["2"]}}, {"tasks": {"drb2": [str(i) for i in range(1, 132)]}},
     {"tasks": {"drbench": ["DR0001"]}}, {"tasks": {"drb2": ["2"], "drbench": ["DR0001"]}},
     {"timeout": 0}, {"max_turns": 301}, {"search_calls": -1},
 ])
@@ -447,13 +464,25 @@ def test_default_32_tasks_fit_the_launch_limit(control: Control) -> None:
                 "110", "119", "120", "121", "128"]
     settings = control.settings()
     assert settings["default_tasks"] == {"drb2": expected}
-    assert settings["max_tasks"] == len(expected) == 32
+    assert len(expected) == 32 and settings["max_tasks"] == 130
     user = control.register("default-tasks-reviewer")["user"]
     result = control.create_run(request_config(tasks=settings["default_tasks"]), user)
     assert result["total"] == 32 and result["status"] == "queued"
-    assert result["judge"] == {"enabled": True}
+    assert result["judge"] == {"enabled": True, "model": "gpt-5.5", "reasoning_effort": "medium"}
     assert [task["id"] for task in result["tasks"]] == expected
     assert control.row(result["id"])["pid"] is None
+
+
+def test_full_leaderboard_selection_queues_130_real_ids(control: Control, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FRONTIER_AGENT_DATASETS_DIR", raising=False)
+    write(control.root, "benchmarks/public/datasets/drb2/tasks_and_rubrics.jsonl",
+          "\n".join(json.dumps({"idx": i, "prompt": f"Task {i}", "content": {"rubric": {}}}) for i in range(1, 133)))
+    catalog = control.settings()["task_catalog"]["drb2"]
+    assert len(catalog["tasks"]) == 132 and catalog["leaderboard_excluded_ids"] == ["112", "114"]
+    eligible = [t["id"] for t in catalog["tasks"] if t["id"] not in catalog["leaderboard_excluded_ids"]]
+    run = control.create_run(request_config(tasks={"drb2": eligible}), control.register("full-selection")["user"])
+    assert run["status"] == "queued" and run["total"] == 130
+    assert [t["id"] for t in run["tasks"]] == [str(i) for i in range(1, 133) if i not in (112, 114)]
 
 
 def test_context_mode_is_validated_saved_and_displayed(control: Control) -> None:
@@ -469,11 +498,9 @@ def test_context_mode_is_validated_saved_and_displayed(control: Control) -> None
         with pytest.raises(APIError, match="模式"):
             control.create_run(request_config(mode=mode), user)
     assert control.create_run(request_config(), user)["mode"] == "bcg"
-    result = control.create_run(request_config(mode="bcg_no_retrieval"), user)
-    assert result["mode"] == "bcg_no_retrieval" and result["graph"] == "gpt-6-luna"
-    assert json.loads(control.row(result["id"])["config"])["mode"] == "bcg_no_retrieval"
-    assert result["judge"]["enabled"]
-    assert control.settings()["context_modes"] == ["bcg", "bcg_no_retrieval", "bcg_compaction", "default", "simple_default", "benchmark_default", "quest", "clm"]
+    with pytest.raises(APIError):
+        control.create_run(request_config(mode="bcg_no_retrieval"), user)
+    assert control.settings()["context_modes"] == ["bcg", "bcg_compaction", "default", "simple_default", "benchmark_default", "quest", "clm"]
 
 
 @pytest.mark.parametrize("mode", ["simple_default", "benchmark_default"])
@@ -548,7 +575,7 @@ def test_bcg_task_state_default_and_full_graph_opt_in_are_saved(control: Control
     assert not control.detail(1)["task_state"]
     run = control.create_run(request_config(mode="bcg"), user)
     assert run["task_state"] is True
-    for mode in ("bcg", "bcg_no_retrieval"):
+    for mode in ("bcg", "bcg_compaction"):
         run = control.create_run(request_config(mode=mode, task_state=True), user)
         assert run["task_state"]
         assert json.loads(control.row(run["id"])["config"])["task_state"] is True

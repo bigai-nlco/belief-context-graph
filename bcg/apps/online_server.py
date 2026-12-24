@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-bcg/apps/online_server.py
-====================
-Single dependency-free HTTP server for BOTH belief-context-graph
-construction backends. Pick one with the first positional argument, same as
-``bcg/apps/run.py``:
-
-  python bcg/apps/online_server.py hybrid      --config bcg/model_config.json --port 8848
-  python bcg/apps/online_server.py unified  --config bcg/model_config.json --port 8848
-
-The HTTP request-handling code below (routing, (de)serialisation, endpoints)
-is identical for both backends — only the config wiring / SessionManager
-construction differs, so that part is factored into one shared handler and
-each backend gets its own small ``build_manager`` + argument parser.
+"""HTTP service for monotonic prefix graph construction.
 
 The server supports two ways to feed data:
 
@@ -55,10 +42,6 @@ Endpoints
   GET  /graph?problem_id=p1
         -> the latest snapshot for that trajectory (404 if unknown).
 
-  POST /context-selection
-        body: {"problem_id": "p1", "query": "current Agent state"}
-        -> ids of a query-relevant connected subgraph.
-
 Concurrency
 -----------
 Each problem_id is backed by its own StreamingTrajectorySession, which guards
@@ -69,13 +52,9 @@ problem_id stay strictly in arrival order.
 
 Run
 ---
-  python bcg/apps/online_server.py hybrid --config bcg/model_config.json \\
-      --model-key gpt-5.5 --host 127.0.0.1 --port 8848 --output-dir outputs_stream
+  python -m bcg.apps.online_server unified --config bcg.yaml --host 127.0.0.1 --port 8850
 
-  python bcg/apps/online_server.py unified --config bcg/model_config.json \\
-      --model-key gpt-5.5 --host 127.0.0.1 --port 8848 --output-dir outputs_stream
-
-  curl -s -X POST localhost:8848/turn -H 'content-type: application/json' \\
+  curl -s -X POST localhost:8850/turn -H 'content-type: application/json' \\
        -d '{"problem_id":"p1","role":"user","content":"hello"}'
 """
 
@@ -90,11 +69,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from bcg.apps.cli_help import RichArgumentParser
-from bcg.apps.cli_options import add_run_options, add_server_options
+from bcg.apps.cli_options import add_server_options
 from bcg.config.runtime import resolve_runtime_config
 from bcg.construct.dispatch import DEFAULT_BACKEND, split_backend_args
 from bcg.core.contracts import HTTP_SCHEMA_VERSION
-from bcg.core.errors import DecisionError
 
 
 def _bootstrap_env() -> None:
@@ -264,41 +242,6 @@ def make_handler(manager, trajectory_closed_error: type, *, quiet: bool = False)
                     self._send(200, graph)
                     return
 
-                if url.path == "/context-selection":
-                    body = _parse_json_body(raw)
-                    if not isinstance(body, dict):
-                        raise ValueError("body must be a JSON object")
-                    pid = body.get("problem_id")
-                    query = body.get("query")
-                    if not isinstance(pid, str) or not pid:
-                        raise ValueError("body must include a non-empty problem_id")
-                    if not isinstance(query, str) or not query.strip():
-                        raise ValueError("body must include a non-empty query")
-                    strategy = body.get("strategy", "connected")
-                    if strategy not in {"connected", "focused"}:
-                        raise ValueError(
-                            "body strategy must be `connected` or `focused`"
-                        )
-                    focus_query = body.get("focus_query")
-                    question = body.get("question")
-                    if focus_query is not None and not isinstance(focus_query, str):
-                        raise ValueError("body focus_query must be a string")
-                    if question is not None and not isinstance(question, str):
-                        raise ValueError("body question must be a string")
-                    result = manager.select_context(
-                        pid,
-                        query,
-                        strategy=strategy,
-                        focus_query=focus_query,
-                        question=question,
-                        node_char_budget=max(
-                            256, int(body.get("node_char_budget", 6_600))
-                        ),
-                        max_depth=max(1, min(8, int(body.get("max_depth", 4)))),
-                    )
-                    self._send(200, result)
-                    return
-
                 if url.path == "/release":
                     body = _parse_json_body(raw)
                     pid = body.get("problem_id") if isinstance(body, dict) else None
@@ -313,8 +256,6 @@ def make_handler(manager, trajectory_closed_error: type, *, quiet: bool = False)
                 self._send(400, {"error": f"invalid JSON: {e}"})
             except trajectory_closed_error as e:
                 self._send(409, {"error": str(e)})
-            except DecisionError as e:
-                self._send(502, {"code": "decision_classification_failed", "error": str(e)})
             except KeyError as e:
                 self._send(404, {"error": str(e)})
             except ValueError as e:
@@ -352,37 +293,6 @@ def _serve_forever(manager, trajectory_closed_error: type, args) -> None:
 
 
 # ---------------------------------------------------------------------------
-# hybrid backend
-# ---------------------------------------------------------------------------
-
-
-def _run_hybrid(argv: list[str]) -> None:
-    from bcg.construct.hybrid.online import SessionManager, TrajectoryClosedError
-
-    runtime = resolve_runtime_config(argv)
-    p = argparse.ArgumentParser(
-        prog="bcg/apps/online_server.py hybrid",
-        description="construct_beliefs v3 streaming HTTP server (hybrid backend).",
-    )
-    add_server_options(p, runtime.settings.server)
-    p.add_argument("--config", "-c", default=runtime.config_path)
-    p.add_argument("--output-dir", "-o", default="outputs_stream")
-    p.add_argument("--model-key", default=runtime.settings.model_key)
-    p.add_argument("--embedding-key", default=runtime.settings.embedding_key)
-    p.add_argument("--quiet", "-q", default=False, action="store_true")
-    args = p.parse_args(argv)
-
-    manager = SessionManager(
-        config_path=args.config,
-        model_key=args.model_key,
-        embedding_key=args.embedding_key,
-        output_root=Path(args.output_dir),
-    )
-    _serve_forever(manager, TrajectoryClosedError, args)
-
-
-# ---------------------------------------------------------------------------
-# unified backend
 # ---------------------------------------------------------------------------
 
 
@@ -392,7 +302,7 @@ def _run_unified(argv: list[str]) -> None:
         TrajectoryClosedError,
         resolve_dated_output_root,
     )
-    from bcg.construct.unified.stream import StreamOptions
+    from bcg.construct.unified.options import GraphBuildSettings
 
     runtime = resolve_runtime_config(argv)
     p = argparse.ArgumentParser(
@@ -413,18 +323,10 @@ def _run_unified(argv: list[str]) -> None:
     p.add_argument("--model-key", default=runtime.settings.model_key)
     p.add_argument("--embedding-key", default=runtime.settings.embedding_key)
 
-    add_run_options(p, runtime.settings.runner)
     p.add_argument("--quiet", "-q", default=False, action="store_true")
     args = p.parse_args(argv)
 
-    options = StreamOptions(
-        evidence_mode=args.evidence_mode,
-        incremental_merge=args.incremental_merge,
-        incremental_merge_threshold=args.incremental_merge_threshold,
-        verify_merge=args.verify_merge,
-        context_chars=args.context_chars,
-        min_content_len=args.min_content_len,
-    )
+    options = GraphBuildSettings()
     manager = SessionManager(
         config_path=args.config,
         model_key=args.model_key,
@@ -437,7 +339,7 @@ def _run_unified(argv: list[str]) -> None:
     _serve_forever(manager, TrajectoryClosedError, args)
 
 
-_BACKENDS = {"unified": _run_unified, "hybrid": _run_hybrid}
+_BACKENDS = {"unified": _run_unified}
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -19,11 +19,10 @@ Changed by this repository (Apache-2.0 §4(b) notice):
 * ``requests`` -> ``openai.AsyncOpenAI`` with SDK retries disabled, so each
   upstream attempt is exactly one request; threads -> asyncio.
 * A transport error sleeps briefly before the next attempt (upstream retries
-  immediately). The attempt budget and every scoring rule are unchanged; the
+  immediately). By default each batch gets at most five attempts; the
   reasoning effort is never lowered between attempts.
-* Configuration uses this repository's ``JUDGE_*`` names. Defaults are
-  ``gpt-6-luna`` with ``reasoning_effort=high``; the upstream evaluator pins
-  ``gpt-5.5`` with ``medium`` effort. The model and effort actually used are
+* Configuration uses this repository's Judge-specific names. Defaults match
+  the upstream example's ``gpt-5.5`` with ``medium`` effort. The model and effort actually used are
   recorded with every result.
 * Upstream ``print`` logging -> :mod:`logging`.
 * Parse valid JSON before applying the legacy clean-up. Validate exact rubric
@@ -47,17 +46,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from bcg.core.billing import response_cost
+
 logger = logging.getLogger(__name__)
 
 UPSTREAM_REPOSITORY = "https://github.com/imlrz/DeepResearch-Bench-II"
 UPSTREAM_COMMIT = "7c7a9a8cda9dad4e6728f4d6a89bb04541feb222"
 UPSTREAM_MODEL = "gpt-5.5"
-DEFAULT_MODEL = "gpt-6-luna"
-DEFAULT_REASONING_EFFORT = "high"
+DEFAULT_MODEL = UPSTREAM_MODEL
+DEFAULT_REASONING_EFFORT = "medium"
 DEFAULT_MAX_OUTPUT_TOKENS = 32768
 DEFAULT_TIMEOUT = 600
 DEFAULT_CHUNK_SIZE = 50
-DEFAULT_MAX_RETRIES = 10
+DEFAULT_MAX_WORKERS = 10
+DEFAULT_MAX_RETRIES = 5
 DEFAULT_MAX_PAPER_CHARS = 150000
 # Upstream README (Oct 2026): temporarily excluded from leaderboard scoring.
 LEADERBOARD_EXCLUDED_IDX = frozenset({112, 114})
@@ -177,7 +179,7 @@ class JudgeConfig:
 
 
 class ChatClient(Protocol):
-    async def complete(self, prompt: str) -> tuple[str, dict[str, int]]:
+    async def complete(self, prompt: str) -> tuple[str, dict[str, int | float]]:
         """Return ``(text, usage_metadata)`` in upstream's usage key names."""
         ...
 
@@ -206,17 +208,19 @@ class OpenAIChatClient:
             default_headers=headers or None,
         )
 
-    async def _create(self, prompt: str, max_tokens: int) -> Any:
-        return await self._client.chat.completions.create(
+    async def _create(self, prompt: str, max_tokens: int) -> tuple[Any, float | None]:
+        raw = await self._client.chat.completions.with_raw_response.create(
             model=self.config.model,
             messages=[{"role": "user", "content": prompt}],
             reasoning_effort=self.config.reasoning_effort,  # type: ignore[arg-type]
             max_completion_tokens=max_tokens,
             stream=False,
         )
+        response = raw.parse()
+        return response, response_cost(raw.headers, response.usage)
 
-    async def complete(self, prompt: str) -> tuple[str, dict[str, int]]:
-        response = await self._create(prompt, self.config.max_output_tokens)
+    async def complete(self, prompt: str) -> tuple[str, dict[str, int | float]]:
+        response, cost = await self._create(prompt, self.config.max_output_tokens)
         try:
             content = response.choices[0].message.content
         except (AttributeError, IndexError, TypeError) as exc:
@@ -228,6 +232,7 @@ class OpenAIChatClient:
         usage = response.usage
         details = getattr(usage, "completion_tokens_details", None)
         return content or "", {
+            **({"cost": cost} if cost is not None else {}),
             "promptTokenCount": getattr(usage, "prompt_tokens", 0) or 0,
             "candidatesTokenCount": getattr(usage, "completion_tokens", 0) or 0,
             "totalTokenCount": getattr(usage, "total_tokens", 0) or 0,
@@ -261,8 +266,14 @@ def parse_model_text(text: str):
         for candidate in candidates:
             try:
                 return loader(candidate.strip()), True
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                # An exact evidence quote may contain a literal control byte
+                # copied from the report. Preserve it inside the JSON string.
+                if loader is json.loads and exc.msg.startswith("Invalid control character"):
+                    try:
+                        return json.loads(candidate.strip(), strict=False), True
+                    except json.JSONDecodeError:
+                        pass
     return None, False
 
 
@@ -315,7 +326,7 @@ async def query_rubric_batch(
     task: Any,
     blocked: Any,
     paper_content: str,
-    max_retries: int = 5,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     *,
     sleep: Callable[[float], Any] = asyncio.sleep,
     record_attempt: Callable[[dict[str, Any]], None] | None = None,
@@ -329,7 +340,8 @@ async def query_rubric_batch(
     rubric_json = json.dumps(rubric_input, ensure_ascii=False, indent=2)
     base_prompt = PROMPT_TEMPLATE.format(paper=paper_content, rubric=rubric_json)
     prompt = base_prompt
-    total_usage: dict[str, int] = {}
+    total_usage: dict[str, int | float] = {}
+    spacing_errors: set[int] = set()
 
     for attempt in range(max_retries):
         started = time.monotonic()
@@ -375,6 +387,46 @@ async def query_rubric_batch(
         # repeating the same invalid/cached response. Scores still come solely
         # from the original report, rubric, and official scoring instructions.
         feedback = "\n".join(errors)[:6000]
+        if parsed is None and re.search(r'\\(?:[()\[\] ]|[A-Za-z])', text):
+            feedback += (
+                "\nCheck JSON escaping in evidence and reason. Preserve the exact source text. "
+                r"Encode every literal backslash in a math expression as \u005c, including "
+                r"\u005c( and \u005c) for the opening and closing delimiters. "
+                r"Sequences such as \(, \), \[ and \] are invalid JSON escapes."
+            )
+        # Keep earlier whitespace mistakes in the formatting feedback when a
+        # later attempt fixes one label but breaks another. Never edit scores
+        # or accept an inexact label.
+        if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
+            labels = [r.get("rubric_item") for r in parsed["results"] if isinstance(r, dict)]
+            returned = Counter(x for x in labels if isinstance(x, str))
+            missing = Counter(rubric_items) - returned
+            extras = {s.replace(" ", "") for s in returned - Counter(rubric_items)}
+            spacing_errors.update(i for i, s in enumerate(rubric_items)
+                                  if s in missing and s.replace(" ", "") in extras)
+        if spacing_errors:
+            feedback += (
+                "\nSpacing differs across rubric items. Copy these zero-based JSON values exactly. "
+                r"Each \u0020 represents one required space. Do not add other spaces inside these values."
+            )
+            for index in sorted(spacing_errors):
+                literal = json.dumps(rubric_items[index], ensure_ascii=False).replace(" ", r"\u0020")
+                feedback += f"\nresults[{index}].rubric_item = {literal}"
+        double_quotes = [
+            (i, item) for i, item in enumerate(rubric_items)
+            if isinstance(item, str) and "''" in item
+        ]
+        if double_quotes:
+            feedback += (
+                "\nSome input strings contain two consecutive ASCII apostrophes (''). "
+                "Use JSON strings for reason and evidence on every result. "
+                "For the following zero-based results indices, copy the entire quoted JSON value "
+                "from this list into rubric_item, including both literal JSON escapes "
+                r"\u0027\u0027 for the two apostrophes. Do not correct punctuation."
+            )
+            for index, item in double_quotes:
+                literal = json.dumps(item, ensure_ascii=False).replace("''", r"\u0027\u0027")
+                feedback += f"\nresults[{index}].rubric_item = {literal}"
         prompt = base_prompt + (
             f"\n\n<output_validation_feedback>\nAttempt {attempt + 1} was rejected:\n{feedback}\n"
             f"Return a complete replacement with all {len(rubric_items)} results, in input order. "
@@ -461,7 +513,7 @@ async def judge_report(
                 attempts_path.parent.mkdir(parents=True, exist_ok=True)
                 with attempts_path.open("a", encoding="utf-8") as stream:
                     attempts_path.chmod(0o600)
-                    stream.write(json.dumps({"batch": batch, **record}, ensure_ascii=False) + "\n")
+                    stream.write(json.dumps({"batch": batch, "judge_model": config.model, **record}, ensure_ascii=False) + "\n")
 
         results, usage_metadata = await query_rubric_batch(
             client, batch_items, task, blocked, text_content,
@@ -479,7 +531,7 @@ async def judge_report(
         if results is None:
             logger.error(f"[err] {label} batch {batch_idx+1} failed")
             return {
-                "error": f"batch {batch_idx+1} failed after {max_retries} retries",
+                "error": f"batch {batch_idx+1} failed after {max_retries} attempts",
                 "usage_summary": {
                     "total_tokens": total_tokens_sum, "input_tokens": total_input_tokens,
                     "output_tokens": total_output_tokens, "thoughts_tokens": total_thoughts_tokens,
@@ -627,6 +679,7 @@ def content_from_task(task: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_MAX_WORKERS",
     "DEFAULT_MODEL",
     "LEADERBOARD_EXCLUDED_IDX",
     "PROMPT_TEMPLATE",

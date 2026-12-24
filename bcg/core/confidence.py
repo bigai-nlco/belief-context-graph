@@ -2,7 +2,7 @@
 
 Only pure functions live here: no I/O, no LLM calls, no backend policy. The
 backend-specific initial-confidence policies remain in
-``bcg.construct.{unified,hybrid}.confidence``.
+``bcg.construct.unified.confidence``.
 """
 
 from __future__ import annotations
@@ -160,11 +160,7 @@ def _normalized_evidence_content(record: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Unified initial-confidence policy, shared with the SDK memory facade.
-# Moved verbatim from ``bcg.construct.unified.confidence`` so ``BCGMemory``
-# no longer depends on a concrete construct backend. The hybrid backend keeps
-# its configurable policy; this hard-rule table is the legacy unified
-# behavior (no model-supplied confidence is accepted).
+# Initial confidence is shared by graph construction and the SDK.
 # ---------------------------------------------------------------------------
 
 VALID_STANCES = frozenset({

@@ -1,15 +1,4 @@
-"""
-pipeline.py  (v3)
-=================
-Batch and async SDK drivers over the streaming engine (stream.py). Every input
-is normalised into a flat list of role-tagged turns and built by the same
-canonical graph implementation.
-
-    run_item(...)   — one item: ingest its turns in order, then finalize
-                      (backward + confidence + merge run once at the end).
-    run_input(...)  — load a file, wire client/embedder from config, process
-                      all selected items into <out_dir>/<item_id>/.
-"""
+"""Batch and async SDK drivers for the same graph builder as the HTTP service."""
 
 from __future__ import annotations
 
@@ -35,7 +24,9 @@ from .llm import (
     make_embedder,
     resolve_reasoning_effort,
 )
-from .stream import StreamingBeliefBuilder, StreamOptions
+from .._shared.writers import ArtifactWriter
+from .graph_builder import BeliefGraphBuilder
+from .options import GraphBuildSettings
 
 
 def run_item(
@@ -44,14 +35,14 @@ def run_item(
     client,
     model: str,
     out_dir: Path,
-    options: StreamOptions,
+    options: GraphBuildSettings,
     embedder=None,
     max_tokens: int | None = None,
     pricing: dict[str, Any] | None = None,
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the belief graph for ONE normalised item."""
-    builder = StreamingBeliefBuilder(
+    builder = BeliefGraphBuilder(
         client=client,
         model=model,
         item_id=item["item_id"],
@@ -67,11 +58,14 @@ def run_item(
             turn["content"],
             date=turn.get("date"),
             has_answer=turn.get("has_answer"),
+            turn_meta=turn,
         )
     meta: dict[str, Any] = {"order_sorted": item.get("order_sorted", False)}
     if extra_meta:
         meta.update(extra_meta)
-    return builder.finalize(extra_meta=meta, pricing=pricing)
+    result = builder.finalize(extra_meta=meta, pricing=pricing)
+    ArtifactWriter(out_dir).write_json("result.json", result)
+    return result
 
 
 def run_input(
@@ -81,11 +75,11 @@ def run_input(
     *,
     model_key: str | None = None,
     embedding_key: str = "embedding",
-    options: StreamOptions | None = None,
+    options: GraphBuildSettings | None = None,
     item_selector: str | None = None,
     keep_order: bool = False,
 ) -> None:
-    options = options or StreamOptions()
+    options = options or GraphBuildSettings()
     data = load_input_file(input_path)
 
     cfg = load_config(config_path, model_key=model_key)
@@ -126,8 +120,7 @@ def run_input(
             )
     else:
         print(
-            f"[warn] no {embedding_key!r} entry in {config_path} — the incremental "
-            "merge pass will be skipped",
+            f"[warn] no {embedding_key!r} entry in {config_path} — historical recall will use lexical scores",
             file=sys.stderr,
         )
 
@@ -158,17 +151,10 @@ def run_input(
 
 
 class BeliefGraphOptions(RunOptions):
-    """Public SDK options mapped onto :class:`StreamOptions`."""
+    """Public SDK options mapped onto :class:`GraphBuildSettings`."""
 
-    def to_stream_options(self) -> StreamOptions:
-        return StreamOptions(
-            evidence_mode=self.evidence_mode,
-            incremental_merge=self.incremental_merge,
-            incremental_merge_threshold=self.incremental_merge_threshold,
-            verify_merge=self.verify_merge,
-            context_chars=self.context_chars,
-            min_content_len=self.min_content_len,
-        )
+    def to_stream_options(self) -> GraphBuildSettings:
+        return GraphBuildSettings()
 
     def to_dict(self) -> dict[str, Any]:
         return {

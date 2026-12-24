@@ -8,7 +8,6 @@ Responses recorder proxy and exposing only the four controlled Sx research tools
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -217,31 +216,40 @@ async def run_codex_cli(
             resolved_cand = cand.resolve()
         except OSError:
             continue
-        if resolved_cand.is_relative_to(ws_root) and resolved_cand.is_file():
-            if resolved_cand.stat().st_size <= 8 * 1024 * 1024:
-                body = resolved_cand.read_text(encoding="utf-8", errors="replace")
-                if body.strip():
-                    text = body
-                    chosen_name = cand.name
-                    answer_source = f"workspace:{cand.name}"
-                    break
+        if (
+            resolved_cand.is_relative_to(ws_root)
+            and resolved_cand.is_file()
+            and resolved_cand.stat().st_size <= 8 * 1024 * 1024
+        ):
+            body = resolved_cand.read_text(encoding="utf-8", errors="replace")
+            if body.strip():
+                text = body
+                chosen_name = cand.name
+                answer_source = f"workspace:{cand.name}"
+                break
 
     last_msg_path = out / "home" / "last_message.txt"
-    if not text and exec_summary.get("return_code") == 0 and last_msg_path.is_file():
-        if last_msg_path.stat().st_size <= 8 * 1024 * 1024:
-            fallback_body = last_msg_path.read_text(encoding="utf-8", errors="replace")
-            if fallback_body.strip():
-                text = fallback_body
-                answer_source = "last_message"
+    if (
+        not text
+        and exec_summary.get("return_code") == 0
+        and last_msg_path.is_file()
+        and last_msg_path.stat().st_size <= 8 * 1024 * 1024
+    ):
+        fallback_body = last_msg_path.read_text(encoding="utf-8", errors="replace")
+        if fallback_body.strip():
+            text = fallback_body
+            answer_source = "last_message"
 
     if text:
         (out / chosen_name).write_text(text, encoding="utf-8")
 
     exec_summary["answer_source"] = answer_source
-    exec_summary["submitted"] = exec_summary.get("return_code") == 0 and bool(text.strip())
+    # A clean exit can still have an empty deliverable. Conversely, a process
+    # handling SIGTERM can exit 0 after the bridge has already timed out.
+    completed = exec_summary.get("return_code") == 0 and exec_summary.get("status") == "completed"
+    exec_summary["submitted"] = completed and bool(text.strip())
     save(out / "summary.json", exec_summary)
 
-    completed = bool(exec_summary["submitted"])
     error_reason = None
     if not completed:
         error_reason = str(exec_summary.get("error") or f"codex_exit_{exec_summary.get('return_code')}")
@@ -249,5 +257,5 @@ async def run_codex_cli(
         "final_answer": text,
         "stopped_by": "completed" if completed else "aborted",
         "llm_error_reason": error_reason,
-        "answer_status": "submitted" if completed else "draft",
+        "answer_status": "submitted" if exec_summary["submitted"] else "draft",
     }

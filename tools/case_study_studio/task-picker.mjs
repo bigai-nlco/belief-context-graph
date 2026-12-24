@@ -1,6 +1,6 @@
 // Task selection is independent of run creation. All changes remain in the form
 // until the user explicitly confirms a launch.
-export function parseTaskIds(text, limit=32) {
+export function parseTaskIds(text, limit=130) {
   const input=String(text).trim().replace(/^--task-ids(?:\s+|=)/,'').trim()
     .replace(/^(["'])([\s\S]*)\1$/,'$2').replace(/^drb2\s*:\s*/i,'')
     .replace(/(\d)\s*[-–]\s*(?=\d)/g,'$1-');
@@ -37,6 +37,11 @@ export function filterTasks(tasks, query) {
     `${task.id} ${task.preview||''} ${task.theme||''} ${task.language||''}`.toLocaleLowerCase().includes(word)));
 }
 
+export function leaderboardTasks(catalog) {
+  const excluded=new Set(catalog?.leaderboard_excluded_ids);
+  return catalog?.available?catalog.tasks.filter(task=>!excluded.has(task.id)):[];
+}
+
 export function taskIdsInRect(items, start, end) {
   const left=Math.min(start.x,end.x),right=Math.max(start.x,end.x);
   const top=Math.min(start.y,end.y),bottom=Math.max(start.y,end.y);
@@ -47,9 +52,14 @@ export function mountTaskPicker(root, {defaults, limit, catalog}) {
   const $=selector=>root.querySelector(selector),doc=root.ownerDocument;
   const selectedBox=$('#selected-tasks'),grid=$('#task-catalog-grid'),input=$('#task-id-input');
   const search=$('#task-catalog-search'),error=$('#task-picker-error'),hidden=$('[name=drb2]');
-  const tasks=catalog?.available?catalog.tasks:defaults.map(id=>({id,preview:''}));
-  const available=catalog?.available?new Set(tasks.map(task=>task.id)):null;
-  const byId=new Map(tasks.map(task=>[task.id,task]));
+  const tasks=catalog?.available?leaderboardTasks(catalog):defaults.map(id=>({id,preview:''}));
+  const fullIds=tasks.map(task=>task.id);
+  const available=catalog?.available?new Set(catalog.tasks.map(task=>task.id)):null;
+  const byId=new Map((catalog?.available?catalog.tasks:tasks).map(task=>[task.id,task]));
+  const fullButton=$('#task-select-all');
+  fullButton.textContent=`选择全集（${limit} 题）`;
+  fullButton.disabled=!available || fullIds.length!==limit;
+  fullButton.title=fullButton.disabled?'完整题库未加载':'替换当前选择，使用排行榜计分题目';
   let selected=[];
   let marked=new Set(),drag=null,dragFrame=0,swallowClick=false;
   const win=doc.defaultView,marquee=doc.createElement('div');
@@ -173,8 +183,9 @@ export function mountTaskPicker(root, {defaults, limit, catalog}) {
     const matches=filterTasks(tasks,search.value);
     $('#task-catalog-count').textContent=`${matches.length} / ${tasks.length} 题`;
     const choose=$('#task-select-filtered');
-    choose.disabled=!matches.length || new Set([...selected,...matches.map(task=>task.id)]).size>limit;
-    choose.title=choose.disabled?`选中结果后不能超过 ${limit} 题`:'将当前筛选结果加入已选题目';
+    const all=!fullButton.disabled && !search.value.trim();
+    choose.disabled=!matches.length || (!all && new Set([...selected,...matches.map(task=>task.id)]).size>limit);
+    choose.title=all?fullButton.title:choose.disabled?`选中结果后不能超过 ${limit} 题`:'将当前筛选结果加入已选题目';
     grid.replaceChildren(...matches.map(task=>{
       const checked=selected.includes(task.id),item=button(task.id,'task-catalog-item');
       item.dataset.taskId=task.id;item.setAttribute('aria-pressed',String(checked));
@@ -206,6 +217,10 @@ export function mountTaskPicker(root, {defaults, limit, catalog}) {
     if(selected.length!==defaults.length) showError('部分默认题号不在当前题库，已选中其余默认题目。');
   }
 
+  function selectFull() {
+    input.value='';search.value='';apply(fullIds);
+  }
+
   root.addEventListener('click',event=>{
     const target=event.target.closest('button');
     if(!target || !root.contains(target)) return;
@@ -228,6 +243,8 @@ export function mountTaskPicker(root, {defaults, limit, catalog}) {
       else if(target.id==='task-remove-marked') {apply(selected.filter(id=>!marked.has(id)));selectedBox.focus({preventScroll:true});}
       else if(target.id==='task-unmark') clearMarked();
       else if(target.id==='task-restore') restore();
+      else if(target.id==='task-select-all') selectFull();
+      else if(target.id==='task-select-filtered'&&!fullButton.disabled&&!search.value.trim()) selectFull();
       else if(target.id==='task-select-filtered')
         apply(mergeTaskIds(selected,filterTasks(tasks,search.value).map(task=>task.id),limit,available));
     } catch(exc) {showError(exc.message);}
@@ -240,7 +257,9 @@ export function mountTaskPicker(root, {defaults, limit, catalog}) {
   input.addEventListener('input',()=>showError());
   search.addEventListener('input',render);
   search.addEventListener('keydown',event=>{if(event.key==='Enter')event.preventDefault();});
-  $('#task-catalog-note').textContent=catalog?.available?'搜索题号或关键词，点击题号勾选。':'题库尚未加载，下方显示默认题组；也可直接添加其他题号。';
+  $('#task-catalog-note').textContent=catalog?.available?'按排行榜口径选题。'+
+    (catalog.leaderboard_excluded_ids?.length?`全集不含 ${catalog.leaderboard_excluded_ids.join('、')}；如需单测，可手动输入题号。`:''):
+    '题库尚未加载，下方显示默认题组；也可直接添加其他题号。';
   restore();
   return {value() {
     try {

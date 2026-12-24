@@ -134,6 +134,10 @@ def create_react_llm(profile: dict[str, Any]) -> LLMClient:
     provider = cfg.get("_provider_label") or cfg.get("provider") or "openai"
     protocol_client = build_protocol_client(cfg, title="FrontierAgent-StatefulReAct")
     if protocol_client is not None:
+        if str(cfg.get("protocol", "")).strip().lower() == "responses":
+            from .billing import ChargedResponsesClient
+
+            protocol_client = ChargedResponsesClient(protocol_client)
         return with_provider_stamp(protocol_client, str(provider))
 
     extra_body: dict[str, Any] = dict(cfg.get("extra_body") or {})

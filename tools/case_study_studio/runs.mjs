@@ -1,7 +1,8 @@
-import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, usesBeliefGraph, compactionModeLabel, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, collectRunAgentOptions, matchesRunAgentOption, runAgentFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
+import {api, storedToken, storeToken, logout, caseLink, recordsLink, canViewRecords, benchmarkLabel, modelLabel, contextModeLabel, usesBeliefGraph, classificationModeLabel, runModeSummaryLabel, matchesRunModeOption, runModeFilterSummary, collectRunAgentOptions, matchesRunAgentOption, runAgentFilterSummary, matchesRunStatusOption, runStatusFilterSummary, filterRunsByMode, defaultRunTitle, taskAnnotationStatus, canAnnotateTask, annotationProgress, reportScoreLabel, runDisplayStatus, runScoreSummary} from './shared.mjs';
 import {mountTaskPicker} from './task-picker.mjs';
 import {mountScoreDetails} from './score-details.mjs';
 import {renderVersion, versionLabel} from './run-version.mjs';
+import {meanTokensPerTask,runCostView} from './shared.mjs';
 
 const $=s=>document.querySelector(s);
 const escape=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -96,7 +97,6 @@ function renderLive(parent,html,{reset=false}={}){
   else patchLiveChildren(parent,template.content);
 }
 const classificationLabel=run=>escape(classificationModeLabel(run));
-const compactionLabel=compactionModeLabel;
 const runModeLabel=runModeSummaryLabel;
 const selectedModes=()=>[...document.querySelectorAll('#run-mode-menu input[name="run-mode-option"]:checked')].map(el=>el.value);
 const selectedAgents=()=>[...document.querySelectorAll('#run-agent-menu input[name="run-agent-option"]:checked')].map(el=>el.value);
@@ -165,16 +165,17 @@ function renderList(runs=cachedRuns){
 }
 function renderRunConfigChips(run){
   const usesGraph=usesBeliefGraph(run.mode);
+  const prefix=run.compaction_route==='prefix_graph';
   const interval=run.tsg_interval_turns||4;
   const chips=[
-    ['上下文模式',contextModeLabel(run.mode)],
+    ['上下文模式',prefix?'BCG 单调前缀':contextModeLabel(run.mode)],
     ['Agent 模型',modelLabel(run.agent)||'待启动'],
   ];
   if(run.agent_reasoning_effort)chips.push(['Agent 思考强度',effortLabel(run.agent_reasoning_effort)]);
   if(run.context_window)chips.push(['Agent Context Window',windowLabel(run.context_window)]);
   if(usesGraph){
     chips.push(['BCG 模型',modelLabel(run.graph)||'GPT-6-Luna']);
-    if(run.mode==='bcg_compaction'){
+    if(!prefix&&run.mode==='bcg_compaction'){
       chips.push(['压缩保留',run.compaction_turns==='all'?'全部轮次':`最近 ${run.compaction_turns??5} 轮`]);
       chips.push(['TS 节点筛选',run.compaction_task_state_filter?`开启（${run.compaction_task_state_hops??2} 跳）`:'关闭']);
     }
@@ -182,7 +183,7 @@ function renderRunConfigChips(run){
       chips.push(['Task State 编排','未启用全局任务状态']);
       chips.push(['TSG 模型','未启用']);
     }else if(run.task_state_organizer){
-      chips.push(['Task State 编排',`TSG 周期编排（每 ${interval} 轮）`,true]);
+      chips.push(['Task State 编排',prefix?'预算触发与积压补跑':`TSG 周期编排（每 ${interval} 轮）`,true]);
       chips.push(['TSG 模型',modelLabel(run.tsg||'gpt-6-luna'),true]);
     }else{
       chips.push(['Task State 编排','纯规则投影（不调 TSG 模型）']);
@@ -207,31 +208,36 @@ function renderRun(run){
   const current=$('#run-content');
   const agent=run.tasks.reduce((n,t)=>n+(t.agent_tokens||0),0),graph=run.tasks.reduce((n,t)=>n+(t.graph_tokens||0),0);
   const tokenLabel=run.tasks.some(t=>t.calls>0&&(t.agent_tokens==null||t.graph_tokens==null))?'已记录模型 Token · 用量不完整':'累计模型 Token';
+  const tokenAverage=meanTokensPerTask(run.tasks);
   const annotations=annotationProgress(run.tasks);
   const scores=runScoreSummary(run.tasks);
+  const cost=runCostView(run.cost);
   const scoreTotal=scores.points===null?'—':scores.points.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1});
   const annotationText=annotations.total?`已标注 ${annotations.completed} / ${annotations.total} 题`:'暂无可标注任务';
   const seconds=run.active_seconds??(run.started_at?Math.max(0,(new Date(run.finished_at||Date.now())-new Date(run.started_at))/1000):0);
   const failedIds=run.retry_task_ids||[];
+  const exportButton=['finished','finished_with_task_errors','finished_with_judge_errors','cancelled','interrupted','failed'].includes(run.status)
+    ? `<button type="button" class="button" data-export-cases="${run.id}" title="下载 ZIP；解压后可一次导入多个单题标注包">导出整批标注包</button>` : '';
   const retryButton=run.managed&&failedIds.length?`<button type="button" class="button" id="retry-failed" data-run-id="${run.id}" data-number="${escape(run.number)}" data-ids="${escape(failedIds.join(','))}" data-revision="${escape(run.finished_at)}" ${run.can_retry_failed?'':'disabled'} title="只重跑执行失败的题目，不重跑已出报告但评分失败的题目">重跑失败题目（${failedIds.length}）</button>`:'';
   renderLive(current,`<section class="run-heading" data-live-key="heading">
     <span class="eyebrow">${escape(run.number)}</span>
     <div class="run-heading-row">
       <h1>${escape(run.title)}</h1>
-      <div class="run-heading-actions"><a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${retryButton}${run.managed&&['queued','starting','running','judging'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':runDisplayStatus(run)==='judging'?'停止评分':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
+      <div class="run-heading-actions">${exportButton}<a class="button" href="./annotation-stats.html?run=${run.id}">标注统计</a>${badge(runDisplayStatus(run))}${retryButton}${run.managed&&['queued','starting','running','judging'].includes(run.status)?`<button class="button" id="stop-run" data-run-id="${run.id}" ${run.cancel_requested?'disabled':''}>${run.cancel_requested?'正在停止…':runDisplayStatus(run)==='judging'?'停止评分':'停止测试'}</button>`:''}<button type="button" class="button delete-run" id="delete-run" data-run-id="${run.id}" data-run-number="${escape(run.number)}" ${run.can_delete?'':'disabled'} title="${escape(run.delete_blocked_reason||'删除该运行及其结果和标注')}">删除运行</button></div>
     </div>
     ${renderRunConfigChips(run)}
     <p>启动时间：${time(run.started_at||run.created_at)}${run.finished_at?` · 结束：${time(run.finished_at)}`:''}</p>
-    ${run.judge?.enabled?`<p>Report 评分：${run.tasks.filter(t=>t.scoring_status==='official_protocol_scored').length} / ${run.tasks.filter(t=>t.status==='completed').length} 份报告${run.judge.model?` · Judge ${escape(modelLabel(run.judge.model))}`:''}</p>`:''}
+    ${run.judge?.enabled?`<p>Report 评分：${run.tasks.filter(t=>t.scoring_status==='official_protocol_scored').length} / ${run.tasks.filter(t=>t.status==='completed').length} 份报告${run.judge.model?` · Judge ${escape(modelLabel(run.judge.model))}`:''}${run.judge.reasoning_effort?`（${escape(run.judge.reasoning_effort)}）`:''}</p>`:''}
     ${renderVersion(run)}
     ${run.retrying_ids?.length?`<p data-live-key="retry-progress">本次重跑题号：${escape(run.retrying_ids.join('、'))}</p>`:run.last_retry?`<p data-live-key="retry-complete">最近替换：${escape(run.last_retry.task_ids.join('、'))} · ${time(run.last_retry.finished_at)}${run.last_retry.code_version?` · 重跑版本：${escape(versionLabel(run.last_retry))}`:''}</p>`:''}
     </section>
     ${run.error?`<div class="notice amber" data-live-key="run-error">${escape(run.error)}</div>`:''}
     <section class="run-stats" data-live-key="stats">
       <div class="run-stat"><span>已产出报告 / 任务数</span><strong>${run.reports} / ${run.total}</strong></div>
-      <div class="run-stat run-score-stat" title="已完成 Judge 评分的单题分数之和，每题满分 100。未评分不计入总分和均分。"><span>Judge 总分</span><strong class="run-score-total">${scoreTotal}</strong><small class="run-score-average">${scores.average===null?'暂无评分':`已评分题均分 ${scores.average.toFixed(1)} / 100`}</small><small class="run-score-coverage">已评分 ${scores.scored} / ${scores.total} 题</small></div>
+      <div class="run-stat run-score-stat" title="只按已完成 Judge 评分的题目计算均分和总分，未评分不算零分。"><span>Judge 均分（满分 100）</span><strong class="run-score-average">${scores.average===null?'—':scores.average.toFixed(1)}</strong><small class="run-score-total">总分 ${scoreTotal}</small><small class="run-score-coverage">已评分 ${scores.scored} / ${scores.total} 题</small></div>
       <div class="run-stat"><span>超时 / 错误 / 中断</span><strong>${run.failed}</strong></div>
-      <div class="run-stat"><span>${tokenLabel}</span><strong>${num(agent+graph)}</strong></div>
+      <div class="run-stat run-token-stat" title="每题平均仅统计已结束且有 Agent 和 Graph 用量的题目，含失败题，不含 Judge。累计包含运行中的已记录用量。"><span>每题平均 Token</span><strong>${num(tokenAverage.mean===null?null:Math.round(tokenAverage.mean))}</strong><small>${tokenLabel} ${num(agent+graph)}</small><small>均值计入 ${tokenAverage.count} 道已结束题目</small></div>
+      <div class="run-stat run-cost-stat" title="仅计 Agent（含归纳）与 Graph（含任务状态），不含 Judge 评分或重评。优先使用接口金额，否则按 LiteLLM 标准单价估算；无缓存明细按普通输入估算。本地模型不计 API 费，不含搜索、机器及标注费用。"><span>累计 Cost · USD（不含 Judge）</span><strong>${escape(cost.total)}</strong><small>${escape(cost.coverage)}</small><small>${escape(cost.breakdown)}</small></div>
       <div class="run-stat"><span>批次耗时</span><strong>${Math.floor(seconds/60)} <small>分钟</small></strong></div>
     </section>
     <section class="run-progress" aria-label="测试与标注进度" data-live-key="progress">
@@ -288,6 +294,23 @@ async function manualRefresh(){
   refreshFeedbackTimer=setTimeout(()=>setState('idle'),1600);
 }
 document.addEventListener('click',async event=>{
+  const batch=event.target.closest('[data-export-cases]');
+  if(batch){
+    let frame=document.querySelector('#batch-download-target');
+    if(!frame){
+      frame=document.createElement('iframe');frame.id=frame.name='batch-download-target';frame.hidden=true;
+      frame.onload=()=>{try{const msg=JSON.parse(frame.contentDocument.body.textContent);if(msg.error)notice(msg.error);}catch{/* native download or blank frame */}};
+      document.body.append(frame);
+    }
+    document.querySelector('#batch-download-form')?.remove();
+    const form=document.createElement('form'), token=document.createElement('input');
+    form.id='batch-download-form';
+    form.method='post';form.action='/api/runs/'+batch.dataset.exportCases+'/case-bundle';form.target=frame.name;form.hidden=true;
+    token.type='hidden';token.name='token';token.value=storedToken();form.append(token);
+    // Chrome schedules native form navigation after this handler; removing the
+    // form here cancels the download. Replace it on the next export instead.
+    document.body.append(form);form.submit();notice('正在打包，完成后浏览器会开始下载。');return;
+  }
   const retry=event.target.closest('#retry-failed');
   if(retry&&!retry.disabled){
     const {runId,number,ids,revision}=retry.dataset;
@@ -413,15 +436,6 @@ function updateLaunchModels(){
   const tsgList=settings?.tsg_profiles||settings?.graph_profiles||[];
   const tsg=tsgList.find(p=>p.id===$('#launch-tsg-profile').value);
   const usesGraph=usesBeliefGraph(mode);
-  const compaction=mode==='bcg_compaction';
-  const retainAll=$('#launch-compaction-policy').value==='all';
-  const tsFilter=compaction&&$('#launch-compaction-task-state-filter').checked;
-  $('#launch-compaction-field').hidden=!compaction;
-  $('#launch-compaction-policy').disabled=!compaction;
-  $('#launch-compaction-count-field').hidden=!compaction||retainAll;
-  $('#launch-compaction-turns').disabled=!compaction||retainAll;
-  $('#launch-compaction-filter-field').hidden=!compaction;
-  $('#launch-compaction-task-state-filter').disabled=!compaction;
   $('#launch-graph-profile').disabled=!usesGraph||!graph;
   const canUseTSG=usesGraph&&settings?.task_state_organizer_supported!==false;
   $('#launch-tsg-mode-field').hidden=!usesGraph;
@@ -443,13 +457,13 @@ function updateLaunchModels(){
     const workers=$('#launch-form').elements.workers;
     workers.max=max;workers.value=Math.min(Number(workers.value),max);
   }
-  const tsgInfo=tsgOn?` · TSG 模型：${escape(tsg?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}（每 4 轮对齐交付物、核销缺口与受阻熔断）`:'';
+  const tsgInfo=tsgOn?` · TSG 模型：${escape(tsg?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}`:'';
   const graphInfo=`BCG 模型：${escape(graph?.label||'GPT-6-Luna · LiteLLM · Thinking 关闭')}${tsgInfo}`;
   $('#launch-task-state').disabled=true;
-  $('#launch-task-state').checked=mode==='bcg'||compaction;
+  $('#launch-task-state').checked=usesGraph;
   if($('#launch-task-state-note'))$('#launch-task-state-note').textContent=tsgOn
-    ?'从全部历史 Graph 维护；每 4 轮调用所选 TSG 模型对齐必答交付物、保守去噪、核销缺口并执行停滞熔断。'
-    :'从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。';
+    ?'按预算和已折叠进度调用独立编排模型。'
+    :'复用建图模型，按预算和已折叠进度更新任务状态。';
   $('#launch-context-info').innerHTML=mode==='default'
     ?'单 Agent Default · 按顺序保留系统提示、用户输入、Assistant 回复和工具结果<br>不建图、不注入 Graph、不按最近两轮裁剪；仍受模型上下文长度限制<br>报告生成后自动进行同一套 LLM Judge 评分'
     :mode==='simple_default'
@@ -460,9 +474,7 @@ function updateLaunchModels(){
     ?`QUEST 上下文策略 · 阈值前保留正常交互，达到阈值${windowSpec?.quest_threshold_tokens?'（'+windowSpec.quest_threshold_tokens.toLocaleString('en-US')+' tokens）':''}后由同一模型归纳搜索、来源和已核验或待核验证据。<br>状态附在原始问题后，替换旧交互；不建图。压缩消耗计入 Agent Token。`
     :mode==='clm'
     ?`单 Agent CLM · 固定保留 System 和初始用户任务<br>模型可主动编辑历史 Context 文件。回退阈值：${windowSpec?.clm_threshold_tokens?windowSpec.clm_threshold_tokens.toLocaleString('en-US')+' tokens':'以运行时配置为准'}；超过才回退最近交互，预算提醒本身不触发自动压缩。<br>逐轮保存编辑前后 Context 与模型 I/O；报告生成后自动进行同一套 LLM Judge 评分`
-    :compaction
-    ?`每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入${escape(compactionLabel(retainAll?'all':$('#launch-compaction-turns').value||5,tsFilter))}的压缩块；最近 2 轮完整保留原始交互（含工具原文）。${tsFilter?'每轮仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点及其对应工具调用，最近 1 轮不做节点筛选，空轮跳过。':''}${retainAll?'超过模型可用输入窗口时，从最旧的完整轮次开始移除。':''}<br>保留原始用户输入。压缩块使用 User 角色，按原始轮号排列；全局 Task State 位于压缩块之后、最近原始交互之前。只展示两端均在保留范围内的关系。<br>${graphInfo} · 报告生成后进行 LLM Judge 评分`
-    :`单 Agent BCG · 永久保留用户输入 · 最近 2 轮完整交互<br>Task state 基于全图维护；近期 Graph 展示这 2 轮之前的 3 轮节点及其内部关系，不做 retrieval<br>${graphInfo} · 报告生成后自动进行 LLM Judge 评分`;
+    :`BCG 单调前缀 · 保留用户输入，按预算折叠已确认的步骤。<br>已折叠证据与任务状态构成冻结前缀，最新交互保留原文。<br>${graphInfo}`;
 }
 $('#launch-profile').addEventListener('change',event=>{
   // Also preselect disabled components, without enabling them. Other changes preserve manual overrides.
@@ -473,8 +485,7 @@ $('#launch-profile').addEventListener('change',event=>{
   updateLaunchModels();
 });
 $('#launch-context-window').addEventListener('change',updateLaunchModels);
-for(const selector of ['#launch-graph-profile','#launch-mode','#launch-tsg-mode','#launch-tsg-profile','#launch-compaction-policy','#launch-compaction-task-state-filter'])$(selector).addEventListener('change',updateLaunchModels);
-$('#launch-compaction-turns').addEventListener('input',updateLaunchModels);
+for(const selector of ['#launch-graph-profile','#launch-mode','#launch-tsg-mode','#launch-tsg-profile'])$(selector).addEventListener('change',updateLaunchModels);
 $('#launch-form').addEventListener('submit',async event=>{
   event.preventDefault();const button=event.submitter;button.disabled=true;$('#launch-error').textContent='';
   try{
@@ -484,21 +495,20 @@ $('#launch-form').addEventListener('submit',async event=>{
     const tasks={drb2:ids};
     const body={title:form.get('title'),profile:form.get('profile'),mode:form.get('mode'),tasks,task_state:['bcg','bcg_compaction'].includes(form.get('mode'))||form.has('task_state')};
     if(form.has('agent_reasoning_effort'))body.agent_reasoning_effort=form.get('agent_reasoning_effort');
+    body.judge_profile=form.get('judge_profile');
     body.context_window=Number(form.get('context_window'));
-    if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&form.get('graph_profile')){
+    if(['bcg','bcg_compaction'].includes(body.mode)&&form.get('graph_profile')){
       body.graph_profile=form.get('graph_profile');
       body.graph_classification='graph_model';
     }
-    if(['bcg','bcg_no_retrieval','bcg_compaction'].includes(body.mode)&&$('#launch-tsg-mode').value==='on'&&!$('#launch-tsg-mode').disabled){
+    if(['bcg','bcg_compaction'].includes(body.mode)&&$('#launch-tsg-mode').value==='on'&&!$('#launch-tsg-mode').disabled){
       body.task_state_organizer=true;
       body.tsg_profile=$('#launch-tsg-profile').value||form.get('tsg_profile');
     }
-    if(body.mode==='bcg_compaction'){
-      body.compaction_turns=form.get('compaction_policy')==='all'?'all':Number(form.get('compaction_turns'));
-      body.compaction_task_state_filter=$('#launch-compaction-task-state-filter').checked;
-    }
     for(const key of ['workers','timeout','max_turns','search_calls','fetch_calls'])body[key]=Number(form.get(key));
-    const run=await api('runs',{method:'POST',body});if(hasActiveFilter()&&!filterRunsByMode([run],currentFilter()).length)resetRunFilter();selected=run.id;history.replaceState(null,'','?run='+selected);event.target.elements.title.value='';suggestedRunTitle='';$('#launch-dialog').close();notice(`${run.number} 已加入队列`);await refresh();
+    const run=await api('runs',{method:'POST',body});
+    $('#launch-judge-profile').value=settings.default_judge_profile;
+    if(hasActiveFilter()&&!filterRunsByMode([run],currentFilter()).length)resetRunFilter();selected=run.id;history.replaceState(null,'','?run='+selected);event.target.elements.title.value='';suggestedRunTitle='';$('#launch-dialog').close();notice(`${run.number} 已加入队列`);await refresh();
   }catch(error){$('#launch-error').textContent=error.message;}finally{button.disabled=false;}
 });
 $('#cancel-form').addEventListener('submit',async event=>{
@@ -551,8 +561,9 @@ $('#delete-form').addEventListener('submit',async event=>{
 });
 try{
   settings=await api('settings');
-  $('#launch-compaction-turns').value=settings.default_compaction_turns||5;
-  $('#launch-compaction-policy option[value=all]').disabled=!settings.compaction_retention_modes?.includes('all');
+  const judgeSelect=$('#launch-judge-profile');
+  judgeSelect.innerHTML=(settings.judge_profiles||[]).map(p=>`<option value="${escape(p.id)}">${escape(modelLabel(p.model))}（${escape(p.reasoning_effort)}）</option>`).join('');
+  judgeSelect.value=settings.default_judge_profile;
   $('#launch-graph-profile').innerHTML=(settings.graph_profiles||[]).map(p=>`<option value="${escape(p.id)}" title="${escape(p.label)}">${escape(modelLabel(p.model))}</option>`).join('');
   $('#launch-graph-profile').value=settings.default_graph_profile||'gpt6-luna';
   const tsgProfiles=settings.tsg_profiles||settings.graph_profiles||[];

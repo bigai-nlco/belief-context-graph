@@ -89,6 +89,7 @@ def _turns_from_messages(messages: Any) -> list[dict[str, Any]]:
         if isinstance(m, dict):
             out.append(
                 {
+                    **m,
                     "role": m.get("role") or "user",
                     "content": m.get("content", "") or "",
                     "date": m.get("date"),
@@ -114,6 +115,7 @@ def _flatten_sessions(
                 "date_parsed": parse_date(date),
                 "turns": [
                     {
+                        **t,
                         "role": t.get("role") or "user",
                         "content": t.get("content", "") or "",
                         "date": date,

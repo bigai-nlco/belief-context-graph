@@ -207,9 +207,8 @@ uv run python -m benchmarks.public.runner.run_reports judge \
 ```
 
 The judge uses `JUDGE_API_KEY` / `JUDGE_BASE_URL` (falling back to `OPENAI_*`) and
-`JUDGE_MODEL`, default `gpt-6-luna`; the upstream evaluator pins `gpt-5.5`.
-`DRB2_JUDGE_REASONING_EFFORT` defaults to `high` (upstream: `medium`) and is never lowered
-on retries. The model actually used is written to every graded result. A 16-token
+`JUDGE_MODEL`, default `gpt-5.5`. `DRB2_JUDGE_REASONING_EFFORT` defaults to `medium` and is never lowered on retries.
+The limits are 32,768 output tokens, 600 seconds per request, 50 rubric items per chunk, 150,000 report characters, and 10 concurrent reports. Each chunk gets at most **5 attempts** (the [upstream example](https://github.com/imlrz/DeepResearch-Bench-II/blob/main/.env_example) sets 10). The model actually used is written to every graded result. A 16-token
 probe with the grading model and parameters runs first; an unusable judge stops the
 command before any report is graded.
 

@@ -73,7 +73,6 @@ class SessionBackendAdapter:
 
 _BACKEND_MODULES = {
     "unified": "bcg.construct.unified.adapter",
-    "hybrid": "bcg.construct.hybrid.adapter",
 }
 _BACKENDS: dict[str, ConstructBackend] = {}
 

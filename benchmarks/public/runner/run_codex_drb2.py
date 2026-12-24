@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -32,6 +33,7 @@ from benchmarks.public.reports.models import BenchmarkTask
 from benchmarks.public.reports.report_scoring import ReportScoringContext, score_report_task
 from benchmarks.public.reports.runtime import ReportPolicy, report_policy
 from benchmarks.public.reports.selection import parse_task_ids, select_tasks
+from benchmarks.public.runner.trial_resume import prepare_trial
 
 _ROOT = Path(__file__).resolve().parents[3]
 _RUBRIC_SCORED = "official_protocol_scored"
@@ -71,6 +73,7 @@ def _public_profile(value: Any) -> Any:
 
 def resolve_profile(name: str) -> dict[str, Any]:
     import yaml
+
     from workflows.stateful_react_agent.profile import load_react_profile
 
     inline = yaml.safe_load(Path(name).read_text(encoding="utf-8")) if Path(name).is_file() else None
@@ -101,8 +104,11 @@ def _sum_usage(items: list[dict[str, int | None]]) -> dict[str, int | None]:
 
 
 def collect_usage(trial: Path) -> dict[str, Any]:
+    from bcg.core.billing import response_cost
+
     agent_calls: list[dict[str, int | None]] = []
     summary_calls: list[dict[str, int | None]] = []
+    charges: list[float] = []
     if (trial / "agent").is_dir():
         for path in (trial / "agent").rglob("*.jsonl"):
             for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -110,6 +116,10 @@ def collect_usage(trial: Path) -> dict[str, Any]:
                     ev = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if ev.get("t") in ("llm", "benchmark_summary"):
+                    charge = response_cost(None, ev.get("usage"))
+                    if charge is not None:
+                        charges.append(charge)
                 if ev.get("t") == "llm":
                     agent_calls.append(_token_usage(ev.get("usage") or {}))
                 elif ev.get("t") == "benchmark_summary":
@@ -118,6 +128,12 @@ def collect_usage(trial: Path) -> dict[str, Any]:
     agent_usage = _sum_usage([*agent_calls, *summary_calls])
     return {
         "agent_model_calls": len(agent_calls),
+        "agent_cost": {
+            "currency": "USD",
+            "reported_usd": sum(charges) if charges else None,
+            "reported_calls": len(charges),
+            "unpriced_calls": len(agent_calls) + len(summary_calls) - len(charges),
+        },
         "compaction_summary_calls": len(summary_calls),
         "compaction_summary_usage": _sum_usage(summary_calls) if summary_calls else dict(zero),
         "agent": agent_usage,
@@ -183,11 +199,11 @@ async def execute_drb2_task(task: BenchmarkTask, config: dict[str, Any], trial: 
     report = str(state.get("final_answer") or "").strip()
     if state.get("stopped_by") == "no_visible_answer":
         status, error, report = "empty_report", "no_visible_answer", ""
-    elif not report and status == "completed":
-        status = "empty_report"
     elif state.get("llm_error") or state.get("stopped_by") in {"llm_error", "user_rejected", "aborted"}:
         status = "agent_error"
         error = str(state.get("llm_error") or state.get("llm_error_reason") or state.get("stopped_by"))
+    elif not report and status == "completed":
+        status = "empty_report"
 
     (trial / "report.md").write_text(report, encoding="utf-8")
     metrics, scoring_errors = score_report_task(
@@ -517,19 +533,8 @@ async def run_batch(args: argparse.Namespace) -> int:
         tid = t.task_id
         trial = output / "trials" / tid
         res_file = trial / "result.json"
-        need_run = True
-        if res_file.is_file() and not args.force_rerun:
-            try:
-                prev = json.loads(res_file.read_text(encoding="utf-8"))
-                if prev.get("status") == "completed":
-                    need_run = False
-            except json.JSONDecodeError:
-                need_run = True
-
-        if need_run:
-            async with worker_sem:
-                if trial.exists() and args.force_rerun:
-                    pass
+        async with worker_sem:
+            if prepare_trial(trial, force=args.force_rerun):
                 trial.mkdir(parents=True, exist_ok=True)
                 t0 = time.monotonic()
                 failure = "worker_error"
@@ -559,10 +564,8 @@ async def run_batch(args: argparse.Namespace) -> int:
                                 os.killpg(proc.pid, 15)
                                 await asyncio.wait_for(proc.wait(), 5)
                             except Exception:
-                                try:
+                                with contextlib.suppress(Exception):
                                     os.killpg(proc.pid, 9)
-                                except Exception:
-                                    pass
                                 await proc.wait()
                 if not res_file.is_file():
                     write_json(

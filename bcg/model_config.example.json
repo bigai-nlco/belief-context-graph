@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy this file to model_config.json and fill in real values. Top-level keys are model names (model-key); any key starting with 'embedding' is reserved and never used as the default chat model. Shared by BOTH backends (construct.hybrid and construct.unified). See README.md > Configuration.",
+  "_comment": "BCG configuration for the monotonic prefix graph. Keep API keys in the environment.",
   "_comment_api_key": "Both backends resolve API keys through api_key_env names loaded from the project-root .env. Do not place secrets in this JSON file.",
   "gpt-5.5": {
     "api_key_env": "OPENAI_API_KEY",
@@ -27,97 +27,15 @@
     "model_kwargs": {}
   },
   "belief_graph": {
-    "_comment": "Shared construct settings. Both backends consume stance, entities, confidence, Tool Result, and edge-window settings; hybrid additionally consumes runtime, merge, extractor, chunking, and edge-model routing.",
-    "extractor": {
-      "_comment": "Generative node extractor: a small model (Qwen) behind an OpenAI-compatible endpoint (e.g. vLLM). Every semantic chunk of a turn is extracted concurrently into zero or more belief/decision nodes. Replaces the former local DistilBART summarizer. Stance, entities, and event_time are NOT produced here (handled by the stance classifier, post-merge NER, and the graph builder).",
+    "engine": "belief_v2",
+    "task_state": {
       "enabled": true,
-      "provider": "openai",
-      "base_url": "http://localhost:8001/v1",
-      "api_key_env": "BELIEF_GRAPH_LOCAL_API_KEY",
-      "model": "Qwen3.5-4B",
-      "temperature": 0,
-      "max_tokens": 2048,
-      "max_concurrency": 4,
-      "request_timeout": 60,
-      "retries": 5,
-      "context_scope": "graph",
-      "reasoning_effort": "none",
-      "include_turn_content": false,
-      "require_excerpt": false,
-      "dynamic_node_cap": true,
-      "node_cap_unit": "char",
-      "node_cap_ratio": 0.004,
-      "node_cap_min": 1,
-      "node_cap_max": 0
-    },
-    "stance": {
-      "_comment": "Required local English four-class zero-shot statement-stance classifier. It runs on each exact semantic chunk before belief/decision/evidence creation; no asserted fallback is used.",
-      "enabled": true,
-      "model_path": "/path/to/your/deberta-v3-large-zeroshot-v2.0",
-      "device": "cpu",
-      "dtype": "auto",
-      "batch_size": 16,
-      "max_length": 512,
-      "dynamic_batching": true,
-      "dynamic_batch_wait_ms": 10,
-      "dynamic_batch_max_texts": 128,
-      "local_files_only": true,
-      "hypothesis_template": "{description}",
-      "labels": {
-        "asserted": {
-          "description": "The speaker presents this as a direct and definite assertion, without framing it as a memory, inference, judgment, guess, or uncertainty."
-        },
-        "recalled": {
-          "description": "The speaker presents this as something remembered or recalled from past experience or memory."
-        },
-        "judged": {
-          "description": "The speaker presents this as a judgment, assessment, interpretation, conclusion, or inference rather than a directly observed fact."
-        },
-        "speculated": {
-          "description": "The speaker presents this as a guess, possibility, prediction, hypothesis, or otherwise uncertain speculation."
-        }
+      "organizer": {
+        "enabled": true,
+        "memory_control": true,
+        "wakeup_mode": "budget_zone",
+        "catchup_debt_steps": 6
       }
-    },
-    "edge_generation": {
-      "_comment": "Non-thinking Qwen edge generator. It receives all nodes from one two-turn window after incremental merge and may return no edges.",
-      "enabled": true,
-      "provider": "openai",
-      "base_url": "http://localhost:8001/v1",
-      "api_key_env": "BELIEF_GRAPH_LOCAL_API_KEY",
-      "model": "Qwen3.5-4B",
-      "temperature": 0,
-      "max_tokens": 2048,
-      "retries": 5,
-      "reasoning_effort": "none",
-      "fail_on_error": true,
-      "search_previous_turns": true,
-      "max_previous_windows": 3
-    },
-    "runtime": {
-      "evidence_mode": "chunk",
-      "context_chars": 12000,
-      "extraction_history_turns": 2,
-      "min_content_len": 0
-    },
-    "incremental_merge": {
-      "enabled": true,
-      "threshold": 0.76,
-      "keep_newest_text": false
-    },
-    "entities": {
-      "_comment": "Local named-entity recognition runs only after a merge round is complete and canonical node summaries are stable. Supported methods: pattern, rules, ml, huggingface. regex and llm are rejected.",
-      "method": "ml",
-      "spacy_model": "en_core_web_sm",
-      "huggingface_model": "dslim/bert-base-NER",
-      "device": "auto",
-      "confidence_threshold": 0.5,
-      "merge_overlapping": true,
-      "include_standard_types": true,
-      "fallback_methods": [
-        "rules",
-        "pattern"
-      ],
-      "patterns": []
     },
     "confidence": {
       "_comment": "Configurable confidence policy. Initial confidence combines source reliability with the model-inferred four-class stance; additional merged evidence is scored with its own inferred stance; relation_propagation controls edge-derived factor_confidence.",
@@ -154,14 +72,6 @@
         "min_confidence_delta": 0.001,
         "max_iterations": 3
       }
-    },
-    "chunking": {
-      "_comment": "SemanticSplitterNodeParser-style adjacent embedding-distance breakpoint chunking, shared by run.py and online_server.py.",
-      "enabled": true,
-      "breakpoint_percentile_threshold": 95.0,
-      "buffer_size": 1,
-      "min_chunk_sentences": 1,
-      "isolate_tool_calls": true
     }
   }
 }

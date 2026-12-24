@@ -1,5 +1,28 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {meanTokensPerTask,runCostView} from '../shared.mjs';
+
+test('per-task token mean uses finished tasks with known usage, independent of judging',()=>{
+  const row=(status,agent_tokens,graph_tokens)=>({status,agent_tokens,graph_tokens,judge_tokens:5000});
+  assert.deepEqual(meanTokensPerTask([]),{mean:null,count:0});
+  assert.deepEqual(meanTokensPerTask([row('running',40,5),row('queued',0,0),row('not_run',0,0),
+    row('completed',null,5),row('timeout',100,null)]),{mean:null,count:0});
+  assert.deepEqual(meanTokensPerTask([row('completed',101,20),row('timeout',20,0),row('running',100,70)]),
+    {mean:70.5,count:2});
+  assert.deepEqual(meanTokensPerTask([row('completed',0,0)]),{mean:0,count:1});
+});
+
+test('cost card distinguishes unknown, zero and partially estimated USD',()=>{
+  assert.equal(runCostView({agent:{unpriced_calls:1}}).total,'—');
+  assert.equal(runCostView({agent:{priced_calls:3}}).total,'$0.00');
+  const c=runCostView({agent:{priced_calls:1,estimated_calls:1,estimated_usd:.125},
+    graph:{priced_calls:1,reported_usd:.25},judge:{priced_calls:1,reported_usd:10,unpriced_calls:1}});
+  assert.equal(c.total,'≈ $0.375');
+  assert.equal(c.coverage,'含估算');
+  assert.equal(c.breakdown,'Agent $0.125 · Graph $0.25');
+  assert.equal(runCostView({agent:{unpriced_calls:1}}).coverage,'部分未计价');
+  assert.deepEqual(runCostView({judge:{priced_calls:1,reported_usd:10}}),runCostView({}));
+});
 import {RUN_MODE_OPTIONS,benchmarkLabel,modelLabel,contextModeLabel,compactionModeLabel,runModeSummaryLabel,runModeFilterSummary,collectRunAgentOptions,runAgentFilterSummary,runStatusFilterSummary,filterRunsByMode,remoteLocation,caseLink,defaultRunTitle,bindAIAnnotation,saveSharedCase,taskAnnotationStatus,canAnnotateTask,annotationProgress,reportScoreLabel,runDisplayStatus,runScoreSummary} from '../shared.mjs';
 
 test('model labels use display capitalization without changing API identifiers',()=>{

@@ -1,12 +1,4 @@
-"""Shared LLM infrastructure for both construct backends.
-
-Extracted verbatim from the two backends' former ``llm.py`` copies: token
-usage tracking, prompt/embedding audit logging, the OpenAI-compatible
-``EmbeddingClient`` with its in-memory cache, and pairwise cosine similarity.
-Modules here must not import from ``bcg.construct.unified`` or
-``bcg.construct.hybrid``; backend-specific config loading and model calls stay
-in each backend's ``llm.py``.
-"""
+"""Model usage tracking, audit logging and embedding support."""
 
 from __future__ import annotations
 
@@ -21,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from openai import OpenAI
+
+from bcg.core.billing import response_cost
 
 
 def _estimate_tokens(text: str) -> int:
@@ -50,15 +44,7 @@ def _coerce_usage(usage: Any) -> dict[str, Any]:
     pt = _get("prompt_tokens")
     ct = _get("completion_tokens")
     tt = _get("total_tokens")
-    total_cost: float | None = None
-    raw_cost = getattr(usage, "cost", None)
-    if raw_cost is None and isinstance(usage, dict):
-        raw_cost = usage.get("cost")
-    try:
-        if raw_cost is not None:
-            total_cost = float(raw_cost)
-    except (TypeError, ValueError):
-        total_cost = None
+    total_cost = response_cost(None, usage)
     reasoning: int | None = None
 
     details = getattr(usage, "completion_tokens_details", None)
@@ -95,11 +81,7 @@ def _coerce_usage(usage: Any) -> dict[str, Any]:
             ct = dump.get("completion_tokens")
             tt = dump.get("total_tokens")
             if total_cost is None:
-                try:
-                    if dump.get("cost") is not None:
-                        total_cost = float(dump["cost"])
-                except (TypeError, ValueError):
-                    total_cost = None
+                total_cost = response_cost(None, dump)
             completion_details = dump.get("completion_tokens_details") or {}
             output_details = dump.get("output_tokens_details") or {}
             if reasoning is None and isinstance(completion_details, dict):
@@ -506,7 +488,7 @@ class _UsageProxy:
     Every attribute access is forwarded to the tracker bound to the CURRENT
     context, so existing call sites (``USAGE.set_label(...)``,
     ``USAGE.record(...)``, ``USAGE.reset()``, ``USAGE.summary(...)``, ...) in
-    stream.py / merge.py / pipeline.py keep working completely unmodified,
+    graph construction can share one interface,
     while different concurrently-running sessions transparently get different
     underlying trackers.
     """
@@ -544,7 +526,7 @@ def set_prompt_log_path(path: Any) -> None:
     The caller should set this to <out_dir>/logs/prompts.jsonl so each item /
     trajectory keeps its own prompt audit file. Kept for backward
     compatibility with call sites that don't need the token-based bind/unbind
-    pair (e.g. stream.py's one-shot call at builder construction time).
+    pair.
     """
     bind_prompt_log_path(path)
 
@@ -575,9 +557,22 @@ def unbind_embedding_log_path(token: contextvars.Token) -> None:
     _embedding_log_path_var.reset(token)
 
 
-def _record_usage(resp: Any, *, model: str, prompt: str, label: str | None) -> None:
+def create_chat_with_charge(client: Any, kwargs: dict) -> tuple[Any, float | None]:
+    resource = client.chat.completions
+    if isinstance(client, OpenAI):
+        raw = resource.with_raw_response.create(**kwargs)
+        resp = raw.parse()
+        return resp, response_cost(raw.headers, resp.usage)
+    # Offline replays and compatible custom clients may only expose create().
+    resp = resource.create(**kwargs)
+    return resp, response_cost(None, getattr(resp, "usage", None))
+
+
+def _record_usage(resp: Any, *, model: str, prompt: str, label: str | None, charge: float | None = None) -> None:
     """Record token usage and provider cost from a chat-completions response."""
     counts = _coerce_usage(getattr(resp, "usage", None))
+    if charge is not None:
+        counts["total_cost"] = charge
     if counts["prompt_tokens"] is not None or counts["completion_tokens"] is not None:
         USAGE.record(
             model=model,
@@ -603,6 +598,7 @@ def _record_usage(resp: Any, *, model: str, prompt: str, label: str | None) -> N
         prompt_tokens=pt,
         completion_tokens=ct,
         total_tokens=pt + ct,
+        total_cost=counts["total_cost"],
         response_id=str(getattr(resp, "id", "") or "") or None,
         label=label,
         estimated=True,

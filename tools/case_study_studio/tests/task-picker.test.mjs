@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {parseTaskIds,mergeTaskIds,filterTasks,taskIdsInRect} from '../task-picker.mjs';
+import {parseTaskIds,mergeTaskIds,filterTasks,taskIdsInRect,leaderboardTasks} from '../task-picker.mjs';
 
 test('task input accepts paste formats, ranges and stable deduplication',()=>{
   assert.deepEqual(parseTaskIds('2，5  30\n5; 2'),['2','5','30']);
@@ -15,9 +15,21 @@ test('task input accepts paste formats, ranges and stable deduplication',()=>{
 test('malformed and excessive inputs fail atomically',()=>{
   for(const spec of ['3-1','abc','0','-1','2.5','1-999999999','9007199254740993', '2,<script>','drbench:2'])
     assert.throws(()=>parseTaskIds(spec));
-  assert.throws(()=>parseTaskIds('1-33'),/最多选择 32/);
-  assert.throws(()=>parseTaskIds('1-32,100'),/最多选择 32/);
+  assert.throws(()=>parseTaskIds('1-131'),/最多选择 130/);
+  assert.throws(()=>parseTaskIds('1-130,132'),/最多选择 130/);
   assert.deepEqual(parseTaskIds('1-32,2,3').length,32);
+});
+
+test('full selection uses original leaderboard IDs including 131 and 132',()=>{
+  const tasks=Array.from({length:132},(_,i)=>({id:String(i+1)}));
+  const catalog={available:true,tasks,leaderboard_excluded_ids:['112','114']};
+  const eligible=leaderboardTasks(catalog);
+  const ids=filterTasks(eligible,'').map(t=>t.id);
+  assert.equal(ids.length,130);
+  assert.deepEqual(ids,tasks.map(t=>t.id).filter(id=>id!=='112' && id!=='114'));
+  assert.deepEqual(filterTasks(eligible,'114'),[]);
+  assert.equal(catalog.tasks.length,132);
+  assert.deepEqual(leaderboardTasks({available:false,tasks:[]}),[]);
 });
 
 test('selection preserves existing order, enforces capacity and validates real IDs',()=>{

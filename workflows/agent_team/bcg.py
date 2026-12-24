@@ -25,10 +25,10 @@ from frontier_agent.core.tool import tool
 from workflows.stateful_react_agent.bcg.client import GraphBackend, GraphError
 from workflows.stateful_react_agent.bcg.llm import BCGClient
 from workflows.stateful_react_agent.bcg.messages import (
-    Projection,
+    Step,
+    UnsupportedHistory,
+    _parse_history,
     assistant_text,
-    partition,
-    tool_calls,
 )
 from workflows.stateful_react_agent.bcg.runtime import (
     CONTEXT_GUIDE,
@@ -91,54 +91,37 @@ class TeamGraphMemory(BCGMemory):
             team.settings, team.directory / graph_id, f"{team.scope}:{graph_id}", backend=backend
         )
 
-    def project(self, messages: list[Message], recent_turns: int) -> Projection:
-        # Persistent sub-agent sessions can accept several jobs. Prior jobs are
-        # available through their own graphs, not mislabelled as this job's input.
+    def _job_history(self, messages: list[Message]) -> list[Message]:
+        """A reused specialist session must ingest only its current assignment."""
         record = self.team.members[self.graph_id]
-        indices = list(range(len(messages)))
         if record.get("job_id"):
-            start = next(
-                (
-                    i
-                    for i, m in enumerate(messages)
-                    if m.get("role") == "user" and m.get("content") == record["question"]
-                ),
-                None,
-            )
-            if start is not None:
-                indices = [i for i in range(start) if messages[i].get("role") == "system"]
-                indices += list(range(start, len(messages)))
-        projected = copy.deepcopy([messages[i] for i in indices])
-        accepted = {
-            m.get("tool_call_id")
-            for m in projected
-            if m.get("role") == "tool"
-            and not m.get("is_error")
-            and not str(m.get("content", "")).startswith("submit_report rejected:")
-        }
-        for message in projected:
-            if message.get("role") != "assistant":
+            for index, msg in enumerate(messages):
+                if msg.get("role") == "user" and msg.get("content") == record["question"]:
+                    return [m for m in messages[:index] if m.get("role") == "system"] + messages[index:]
+        return messages
+
+    def _step_for_graph(self, step: Step) -> Step:
+        # Expose accepted reports to the extractor only. Never rewrite the transcript.
+        reports = []
+        for result in step.results:
+            call = step.calls.get(result.get("tool_call_id"))
+            if not call or call["name"] != "submit_report" or result.get("is_error"):
                 continue
-            reports = [
-                c["arguments"].get("content", "")
-                for c in tool_calls(message).values()
-                if c["name"] == "submit_report" and c["id"] in accepted
-            ]
-            if reports:
-                # The graph extractor ignores tool-call JSON for semantic
-                # claims. Expose the report body as assistant text as well.
-                # This copy is for construction only, never for model replay.
-                message["content"] = "\n\n".join(
-                    [
-                        assistant_text(message),
-                        *(r for r in reports if isinstance(r, str)),
-                    ]
-                )
-                message.pop("reasoning_content", None)
-        plan = partition(projected, recent_turns)
-        plan.retained_indices = [indices[i] for i in plan.retained_indices]
-        plan.retained = [messages[i] for i in plan.retained_indices]
-        return plan
+            if str(result.get("content", "")).startswith("submit_report rejected:"):
+                continue
+            text = call["arguments"].get("content")
+            if isinstance(text, str) and text:
+                reports.append(text)
+        if not reports:
+            return step
+        enriched = copy.copy(step)
+        enriched.assistant = dict(step.assistant)
+        enriched.assistant["content"] = "\n\n".join([assistant_text(step.assistant), *reports])
+        enriched.assistant.pop("reasoning_content", None)
+        return enriched
+
+    def launch_background_ingest(self, messages_ref: list[Message], **kwargs: Any) -> None:
+        super().launch_background_ingest(self._job_history(messages_ref), **kwargs)
 
     def _tag_untracked_loop_nudges(self, messages: list[Message]) -> None:
         if self._human_user_indices is not None:
@@ -158,7 +141,9 @@ class TeamGraphMemory(BCGMemory):
 
     async def prepare(self, messages: list[Message]) -> list[Message]:
         self.latest_messages = list(messages)
-        result = await super().prepare(messages)
+        result = await super().prepare(self._job_history(messages))
+        # References must be resolvable before the next cross-graph tool call.
+        await self._wait_background_ingest()
         self.team.refresh(self)
         extra = self.team.context(self.graph_id, result)
         # One total graph budget, split between local memory and cross-graph
@@ -188,7 +173,19 @@ class TeamGraphMemory(BCGMemory):
         return out
 
     async def flush_final(self, messages: list[Message]) -> None:
-        await super().flush_final(messages)
+        # At terminal submission no further lookahead will arrive. Export the
+        # last completed tool step for cross-graph references, without folding it.
+        scoped = self._job_history(messages)
+        await self._wait_background_ingest()
+        try:
+            steps, _, _, _, _ = _parse_history(scoped)
+            last = max((i for i, step in enumerate(steps, 1) if step.calls), default=0)
+            if last:
+                async with self.lock:
+                    await self._sync_graph_steps(scoped, up_to_completed_step=last, suppress_organizer=True)
+        except (GraphError, UnsupportedHistory) as exc:
+            logger.warning("Could not export the final team graph step: %s", exc)
+        await super().flush_final(scoped)
         self.team.refresh(self)
 
 
@@ -393,6 +390,9 @@ class TeamMemory:
         record["entry_ids"] = [
             i for i, n in nodes.items() if (n.get("source") or {}).get("turn_id") == 1
         ]
+        if not record["entry_ids"] and nodes:
+            # The prefix builder stores the question separately from beliefs.
+            record["entry_ids"] = [min(nodes)]
         report_turns = record.get("report_turns", [])
         record["report_ids"] = [
             i

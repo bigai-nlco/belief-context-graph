@@ -11,10 +11,39 @@ import signal
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from ..upstream_backoff import UpstreamBackoff
+
+_EVENT_LINE_LIMIT = 32 * 1024 * 1024
+
+
+async def _read_event_line(reader: asyncio.StreamReader) -> bytes:
+    """Read one NDJSON event, replacing an oversized record with a single diagnostic."""
+    discarded = 0
+    while True:
+        try:
+            line = await reader.readuntil(b"\n")
+        except asyncio.LimitOverrunError as exc:
+            # Unlike readline(), readuntil() leaves the buffer intact. Only
+            # discard the known delimiter-free bytes, never the next event.
+            remaining = exc.consumed
+            discarded += remaining
+            while remaining:
+                size = min(remaining, 64 * 1024)
+                await reader.readexactly(size)
+                remaining -= size
+            continue
+        except asyncio.IncompleteReadError as exc:
+            line = exc.partial  # Also accept a final record without a newline.
+        if discarded:
+            summary = {"type": "bridge.event_truncated", "bytes": discarded + len(line)}
+            return json.dumps(summary).encode("ascii") + b"\n"
+        return line
 
 
 def save(path: Path, value: Any) -> None:
@@ -124,6 +153,7 @@ class CodexBridge:
         self.trial = trial
         self.token = secrets.token_urlsafe(32)
         self.call_count = 0
+        self.backoff = UpstreamBackoff(trial)
         self.compaction_calls = 0
         self.servers: list[asyncio.AbstractServer] = []
         self.connections: set[asyncio.Task[Any]] = set()
@@ -398,17 +428,24 @@ class CodexBridge:
                 "Accept-Encoding": "identity",
                 "Accept": "text/event-stream" if payload.get("stream") else "application/json",
             }
-            api_key = self.llm.get("api_key") or os.getenv("LITELLM_OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY")
+            api_key = (
+                self.llm.get("api_key")
+                or os.getenv("GREATROUTER_OPENAI_API_KEY")
+                or os.getenv("LITELLM_OPENAI_API_KEY")
+                or os.getenv("OPENAI_API_KEY")
+            )
             if api_key:
                 upstream_headers["Authorization"] = f"Bearer {api_key}"
 
             assert self.http_client is not None
             url = self._upstream_responses_url()
+            await self.backoff.wait()
             async with self.http_client.stream("POST", url, content=out_body, headers=upstream_headers) as resp:
                 status_code = resp.status_code
                 ct = resp.headers.get("content-type", "application/json")
                 is_sse = status_code == 200 and ("text/event-stream" in ct.lower() or bool(payload.get("stream")))
                 if not is_sse:
+                    self.backoff.observe(status_code == 429, resp.headers.get("retry-after"))
                     raw_resp = await resp.aread()
                     save_bytes(turn_dir / "output.json", raw_resp)
                     save(
@@ -422,7 +459,9 @@ class CodexBridge:
                     if status_code == 200:
                         with contextlib.suppress(json.JSONDecodeError):
                             resp_obj = json.loads(raw_resp)
-                            self._record_turn_event(resp_obj, call_idx=call_idx, is_compaction=is_compaction)
+                            self._record_turn_event(
+                                resp_obj, call_idx=call_idx, is_compaction=is_compaction, headers=resp.headers
+                            )
                     writer.write(
                         f"HTTP/1.1 {status_code} Response\r\nContent-Type: {ct}\r\n"
                         f"Content-Length: {len(raw_resp)}\r\nConnection: close\r\n\r\n".encode("latin1")
@@ -455,9 +494,17 @@ class CodexBridge:
                 raw_sse = bytes(captured)
                 save_bytes(turn_dir / "output.sse", raw_sse)
                 resp_obj = _extract_response_from_sse(raw_sse)
+                # GreatRouter can end an HTTP 200 stream with an error event.
+                # Leave reconnects and the model call cap under CLI control.
+                self.backoff.observe(
+                    resp_obj is None and b"GR_UPSTREAM_STREAM_ERROR" in raw_sse,
+                    resp.headers.get("retry-after"),
+                )
                 if resp_obj is not None:
                     save(turn_dir / "output.json", resp_obj)
-                    self._record_turn_event(resp_obj, call_idx=call_idx, is_compaction=is_compaction)
+                    self._record_turn_event(
+                        resp_obj, call_idx=call_idx, is_compaction=is_compaction, headers=resp.headers
+                    )
                 save(
                     turn_dir / "timing.json",
                     {
@@ -484,8 +531,19 @@ class CodexBridge:
             writer.close()
             self.connections.discard(task)
 
-    def _record_turn_event(self, resp_obj: dict[str, Any], *, call_idx: int, is_compaction: bool) -> None:
-        usage = dict(resp_obj.get("usage") or {})
+    def _record_turn_event(
+        self, resp_obj: dict[str, Any], *, call_idx: int, is_compaction: bool,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
+        from bcg.core.billing import response_cost
+
+        raw_usage = resp_obj.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        charge = response_cost(headers, usage)
+        if charge is not None:
+            usage["cost"] = charge
+        else:
+            usage.pop("cost", None)
         if is_compaction:
             self.event(
                 {
@@ -612,37 +670,48 @@ class CodexBridge:
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
+                limit=_EVENT_LINE_LIMIT,
                 stderr=log_fp,
                 env=clean_env,
                 start_new_session=True,
             )
 
-            async def _drain_events() -> None:
+            def _record_event(line: bytes) -> None:
                 nonlocal command_exec_count
+                decoded = line.decode("utf-8", errors="replace")
+                events_fp.write(decoded)
+                events_fp.flush()
+                try:
+                    ev = json.loads(decoded)
+                except (ValueError, RecursionError):
+                    return
+                if not isinstance(ev, dict) or ev.get("type") != "item.completed":
+                    return
+                item = ev.get("item")
+                if not isinstance(item, dict) or item.get("type") != "command_execution":
+                    return
+                command_exec_count += 1
+                self.event(
+                    {
+                        "t": "tool",
+                        "turn": self.call_count,
+                        "name": "bash",
+                        "args": {"command": item.get("command", "")},
+                        "result": str(item.get("aggregated_output") or "")[:20000],
+                        "exit_code": item.get("exit_code"),
+                    }
+                )
+
+            async def _drain_events() -> None:
                 assert proc.stdout is not None
-                while True:
-                    line = await proc.stdout.readline()
-                    if not line:
-                        break
-                    decoded = line.decode("utf-8", errors="replace")
-                    events_fp.write(decoded)
-                    events_fp.flush()
-                    with contextlib.suppress(json.JSONDecodeError):
-                        ev = json.loads(decoded)
-                        if isinstance(ev, dict) and ev.get("type") == "item.completed":
-                            item = ev.get("item") or {}
-                            if isinstance(item, dict) and item.get("type") == "command_execution":
-                                command_exec_count += 1
-                                self.event(
-                                    {
-                                        "t": "tool",
-                                        "turn": self.call_count,
-                                        "name": "bash",
-                                        "args": {"command": item.get("command", "")},
-                                        "result": str(item.get("aggregated_output") or "")[:20000],
-                                        "exit_code": item.get("exit_code"),
-                                    }
-                                )
+                while line := await _read_event_line(proc.stdout):
+                    try:
+                        _record_event(line)
+                    except Exception:
+                        # A recorder failure must not leave the child blocked on stdout.
+                        while await proc.stdout.read(64 * 1024):
+                            pass
+                        raise
 
             drain_task = asyncio.create_task(_drain_events())
             loop, parent = asyncio.get_running_loop(), asyncio.current_task()
@@ -664,11 +733,12 @@ class CodexBridge:
                         with contextlib.suppress(ProcessLookupError, PermissionError):
                             os.killpg(proc.pid, signal.SIGKILL)
                         await proc.wait()
-                with contextlib.suppress(Exception):
+                try:
                     await asyncio.wait_for(drain_task, 2)
-                with contextlib.suppress(NotImplementedError, RuntimeError):
-                    loop.remove_signal_handler(signal.SIGTERM)
-                    signal.signal(signal.SIGTERM, old_sig)
+                finally:
+                    with contextlib.suppress(NotImplementedError, RuntimeError):
+                        loop.remove_signal_handler(signal.SIGTERM)
+                        signal.signal(signal.SIGTERM, old_sig)
 
         return {
             "status": "timeout" if timed_out else ("completed" if proc.returncode == 0 else "codex_error"),

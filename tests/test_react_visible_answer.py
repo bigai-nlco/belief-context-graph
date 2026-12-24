@@ -11,7 +11,7 @@ from frontier_agent.core.llm import LLMResponse
 from frontier_agent.core.runtime import registry
 from frontier_agent.core.runtime.resources.manager import ResourceManager
 from frontier_agent.core.tool import tool
-from tests.test_bcg_recent_steps import TaskGraph
+from tests.test_react_bcg import FakeGraph as TaskGraph
 from workflows.stateful_react_agent.bcg import runtime
 from workflows.stateful_react_agent.nodes import main_agent
 from workflows.stateful_react_agent.observers import NO_VISIBLE_ANSWER, VisibleAnswerGuard
@@ -86,8 +86,8 @@ async def test_terminal_turn_never_promotes_previous_tool_commentary(
     if retry == "tool":
         assert hint not in requests[3]
     if mode == "bcg_compaction":
-        assert requests[1][-1]["role"] == "user"
-        assert requests[1][-1]["content"].startswith("<belief_graph>")
+        # The latest step is still raw until the prefix advances.
+        assert requests[1][-1]["role"] == "tool"
     for stored in [result["session_messages"], graph.pushes]:
         assert hint["content"] not in str(stored) and "A search that was never executed." not in str(stored)
     events = [json.loads(line) for line in (trial / "agent/trajectories/react_agent.jsonl").read_text().splitlines()]

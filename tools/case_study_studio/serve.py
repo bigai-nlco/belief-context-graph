@@ -142,6 +142,33 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(control.register(body.get("name")), 201)
             if method == "GET":
                 return self._json({"user": self._user(control)})
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ["api", "runs"]
+                and parts[2].isdigit() and parts[3] == "case-bundle"):
+            from tools.case_study_studio.case_download import download
+            # Native browser downloads cannot set Authorization. Accept a same-origin
+            # POST body (never put the user's credential in a URL, cache or log).
+            if self.headers.get_content_type() == "application/x-www-form-urlencoded":
+                host = self.headers.get("Host", "")
+                if self.headers.get("Origin") not in {f"http://{host}", f"https://{host}"}:
+                    raise APIError(403, "只接受同源下载")
+                size = self.headers.get("Content-Length", "")
+                if not size.isdecimal() or not 0 < int(size) <= 1024:
+                    raise APIError(400, "下载参数不正确")
+                try:
+                    fields = parse_qs(self.rfile.read(int(size)).decode("ascii"), max_num_fields=1)
+                except ValueError:
+                    raise APIError(400, "下载参数不正确") from None
+                control.authenticate((fields.get("token") or [""])[0])
+            else:
+                self._user(control)
+            with download(control, int(parts[2])) as (stream, size_bytes):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(size_bytes))
+                self.send_header("Content-Disposition", f'attachment; filename="{control.label(int(parts[2]))}-cases.zip"')
+                self.end_headers()
+                self.copyfile(stream, self.wfile)
+            return
         user = self._user(control)
         if parts == ["api", "runs"]:
             if method == "GET":

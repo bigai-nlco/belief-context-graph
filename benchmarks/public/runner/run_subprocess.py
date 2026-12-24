@@ -443,9 +443,6 @@ async def run_eval(
         encoding="utf-8",
     )
     (out_dir / "summary.txt").write_text(summary, encoding="utf-8")
-    from workflows._shared.case_study import try_export_batch
-
-    await asyncio.to_thread(try_export_batch, out_dir, task_ids=[q.id for q in questions])
     if external_scoring:
         logger.info(
             "Run finished — %d/%d answers collected; external scoring pending",

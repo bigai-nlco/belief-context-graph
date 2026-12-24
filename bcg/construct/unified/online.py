@@ -4,7 +4,7 @@ online.py  (construct_beliefs v3)
 Streaming / online driver for the same pipeline used by ``run.py``.
 
 The batch CLI (``run.py``) and the HTTP/online service both ultimately drive
-``StreamingBeliefBuilder`` in ``stream.py``. This module keeps the online path
+``BeliefGraphBuilder`` in ``graph_builder.py``. This module keeps the online path
 aligned with the batch path by:
 
   * using the same config wiring as ``pipeline.run_input``;
@@ -55,6 +55,7 @@ online_server.py, which no longer needs a single global lock because of this.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import sys
 import threading
 from pathlib import Path
@@ -76,7 +77,8 @@ from .llm import (
     make_embedder,
     resolve_reasoning_effort,
 )
-from .stream import StreamingBeliefBuilder, StreamOptions
+from .graph_builder import BeliefGraphBuilder
+from .options import GraphBuildSettings
 
 
 class SessionManager:
@@ -94,7 +96,7 @@ class SessionManager:
         model_key: str | None = None,
         embedding_key: str = "embedding",
         output_root: Any = "outputs_stream",
-        options: StreamOptions | None = None,
+        options: GraphBuildSettings | None = None,
         # pre-built injection (e.g. offline tests / custom wiring); when given,
         # config_path is NOT read.
         client: Any = "__from_config__",
@@ -105,7 +107,7 @@ class SessionManager:
         self.output_root_template = Path(output_root)
         self.output_root = resolve_dated_output_root(self.output_root_template)
         self.output_root.mkdir(parents=True, exist_ok=True)
-        self.options = options or StreamOptions()
+        self.options = options or GraphBuildSettings()
         self.pricing = pricing
         self.max_tokens: int | None = None
         self._sessions: dict[str, StreamingTrajectorySession] = {}
@@ -156,12 +158,6 @@ class SessionManager:
             f"  reasoning_effort={effective_reasoning}"
             + (f"  max_tokens={self.max_tokens}" if self.max_tokens else "")
         )
-        classification = self.options.classification
-        if classification.get("mode") == "decision_model":
-            print(f"[online] classifier={classification['model']} (Decisions); candidate text/entities model={self.model}")
-        else:
-            print(f"[online] stance/entities model={self.model}  metadata_source=graph_model")
-
         emb_cfg = load_embedding_config(config_path, embedding_key=embedding_key)
         self.embedder = None
         if emb_cfg is not None:
@@ -206,8 +202,8 @@ class SessionManager:
                     max_tokens=self.max_tokens,
                     item_meta=item_meta,
                     extra_meta=extra_meta,
-                    builder_cls=StreamingBeliefBuilder,
-                    options_cls=StreamOptions,
+                    builder_cls=BeliefGraphBuilder,
+                    options_cls=GraphBuildSettings,
                 )
                 self._sessions[pid] = sess
         return sess
@@ -361,7 +357,8 @@ class SessionManager:
         sess = self.get_session(problem_id, create=False)
         if sess is None:
             raise KeyError(f"no active trajectory for problem_id {problem_id!r}")
-        return sess.finalize()
+        with sess.exclusive():
+            return copy.deepcopy(sess.finalize())
 
     def release(self, problem_id: str) -> dict[str, Any]:
         """Drop one completed producer session while preserving its disk artifacts."""
@@ -372,30 +369,10 @@ class SessionManager:
 
     def get_graph(self, problem_id: str) -> dict[str, Any] | None:
         sess = self.get_session(problem_id, create=False)
-        return None if sess is None else sess._snapshot(stage="query")
-
-    def select_context(
-        self,
-        problem_id: str,
-        query: str,
-        *,
-        strategy: str = "connected",
-        focus_query: str | None = None,
-        question: str | None = None,
-        node_char_budget: int = 6_600,
-        max_depth: int = 4,
-    ) -> dict[str, Any]:
-        sess = self.get_session(problem_id, create=False)
         if sess is None:
-            raise KeyError(f"no active trajectory for problem_id {problem_id!r}")
-        return sess.select_context(
-            query,
-            strategy=strategy,
-            focus_query=focus_query,
-            question=question,
-            node_char_budget=node_char_budget,
-            max_depth=max_depth,
-        )
+            return None
+        with sess.exclusive():
+            return copy.deepcopy(sess._snapshot(stage="query"))
 
     def active_problem_ids(self) -> list[str]:
         return [pid for pid, s in self._sessions.items() if s.active]

@@ -123,11 +123,14 @@ def _sum_usage(items: list[dict[str, int | None]]) -> dict[str, int | None]:
 
 
 def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
+    from bcg.core.billing import response_cost
+
     # Only JSONL llm events, never the duplicate JSON trajectory envelope.
     agent_calls: list[dict[str, int | None]] = []
     summary_calls: list[dict[str, int | None]] = []
     quest_calls: list[dict[str, int | None]] = []
     quest_updates = 0
+    charges = []
     fallback_count = 0
     for path in (trial / "agent").rglob("*.jsonl"):
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -135,6 +138,10 @@ def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue  # abrupt worker termination can leave a partial last line
+            if event.get("t") in {"llm", "benchmark_summary", "quest_condenser"}:
+                charge = response_cost(None, event.get("usage"))
+                if charge is not None:
+                    charges.append(charge)
             if event.get("t") == "llm":
                 agent_calls.append(_token_usage(event.get("usage") or {}))
             elif event.get("t") == "benchmark_summary":
@@ -184,6 +191,9 @@ def collect_usage(trial: Path, *, mode: str = "bcg") -> dict[str, Any]:
                          research_agent_usage=_sum_usage(agent_calls))
     return {
         "agent_model_calls": len(agent_calls),
+        "agent_cost": {"currency": "USD", "reported_usd": sum(charges) if charges else None,
+                       "reported_calls": len(charges),
+                       "unpriced_calls": len(agent_calls) + len(summary_calls) + len(quest_calls) - len(charges)},
         **auxiliary,
         "agent": agent_usage,
         "graph": graph_usage,
@@ -267,8 +277,6 @@ async def execute_task(
     if state.get("stopped_by") == "no_visible_answer":
         # Never export or grade a tool preamble recovered from an earlier turn.
         status, error, report = "empty_report", "no_visible_answer", ""
-    elif not report and status == "completed":
-        status = "empty_report"
     elif state.get("llm_error") or state.get("stopped_by") in {
         "llm_error",
         "user_rejected",
@@ -278,6 +286,8 @@ async def execute_task(
         # The workflow returns provider failures in state instead of raising.
         # Keep that cause even when finalization salvaged a partial report.
         error = str(state.get("llm_error") or state.get("llm_error_reason") or state.get("stopped_by"))
+    elif not report and status == "completed":
+        status = "empty_report"
     (trial / "report.md").write_text(report, encoding="utf-8")
     metrics, scoring_errors = score_report_task(
         task,
@@ -311,7 +321,7 @@ async def execute_task(
         "answer_status": state.get("answer_status"),
         "report": "report.md",
         "tool_trace": "tools.jsonl",
-        "graph_records": "agent/" if config.get("mode", "bcg") in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
+        "graph_records": "agent/" if config.get("mode", "bcg") in {"bcg", "bcg_compaction"} else None,
         **({"clm_records": "clm/"} if config["pipeline"] == "clm" else {}),
     }
     write_json(trial / "result.json", result)
@@ -648,6 +658,15 @@ async def _judge_saved(args: argparse.Namespace, output: Path, client_factory: A
 
     export_judge_results(output, config)
     summary = summarize(output, task_ids)
+    if args.task_ids:
+        # Publish the complete manifest's summary on disk. The CLI exit code
+        # for a targeted judge pass only concerns the requested reports.
+        records = {}
+        for task_id in selected:
+            path = output / "trials" / task_id / "result.json"
+            if path.is_file():
+                records[task_id] = json.loads(path.read_text(encoding="utf-8"))
+        summary["judge_selection"] = rubric_summary(records, selected) or {"complete": False}
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
 
@@ -817,7 +836,7 @@ async def run_worker(
 
 
 def build_config(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> dict[str, Any]:
-    from workflows.stateful_react_agent.bcg.recent import (
+    from workflows.stateful_react_agent.bcg.settings import (
         parse_bool_flag,
         parse_compaction_task_state_hops,
         parse_compaction_turns,
@@ -894,7 +913,7 @@ def build_config(args: argparse.Namespace, tasks: list[BenchmarkTask]) -> dict[s
         "graph_url": settings.url if settings else None,
         "recent_turns": settings.recent_turns if settings else None,
         "graph_selection": settings.retrieval if settings else None,
-        "graph_recent_turns": settings.graph_recent_turns if settings and settings.retrieval == "recent_steps" else None,
+        "graph_recent_turns": None,  # Kept for existing result readers.
         "task_state_enabled": settings.task_state_enabled if settings else False,
         "task_state_chars": settings.task_state_budget if settings and settings.task_state_enabled else None,
         "graph_chars": settings.graph_budget if settings else 0,
@@ -968,14 +987,13 @@ async def run(args: argparse.Namespace, tasks: list[BenchmarkTask], *, manifest_
     elif output.exists() and any(output.iterdir()):
         raise ValueError("Output directory is nonempty and has no matching run.json.")
     if all((output / "trials" / task.task_id / "result.json").exists() for task in tasks):
-        from workflows._shared.case_study import try_export_batch, try_export_case
+        from workflows._shared.case_study import try_export_case
 
         for task in tasks:
             await asyncio.to_thread(
                 try_export_case, output / "trials" / task.task_id,
                 metadata={"question": task.question},
             )
-        await asyncio.to_thread(try_export_batch, output, task_ids=config["task_ids"])
         print(json.dumps(summarize(output, config["task_ids"]), ensure_ascii=False, indent=2))
         return
     if config["mode"] in GRAPH_MODES:
@@ -1002,9 +1020,6 @@ async def run(args: argparse.Namespace, tasks: list[BenchmarkTask], *, manifest_
         write_json(cases / f"{task.task_id}.json", asdict(task))
     sem = asyncio.Semaphore(args.workers)
     await asyncio.gather(*(run_worker(task.task_id, config, output, sem) for task in tasks))
-    from workflows._shared.case_study import try_export_batch
-
-    await asyncio.to_thread(try_export_batch, output, task_ids=config["task_ids"])
     print(json.dumps(summarize(output, config["task_ids"]), ensure_ascii=False, indent=2))
 
 
@@ -1110,7 +1125,7 @@ def parser() -> argparse.ArgumentParser:
                 "--judge", action="store_true",
                 help="Grade each DRB2 report as it finishes, without blocking report generation.",
             )
-            child.add_argument("--judge-workers", type=int, default=10, help="Concurrent report evaluations with --judge.")
+            child.add_argument("--judge-workers", type=int, default=drb2_judge.DEFAULT_MAX_WORKERS, help="Concurrent report evaluations with --judge.")
     grader = commands.add_parser(
         "judge",
         help="Grade a finished DRB2 run with the official rubric protocol; no Agent calls.",
@@ -1119,7 +1134,7 @@ def parser() -> argparse.ArgumentParser:
     grader.add_argument("--data-root", type=Path, default=default_root)
     grader.add_argument("--data-file", type=Path, help="DRB2 JSONL file used by the run.")
     grader.add_argument("--task-ids", help="Grade only these tasks of the run.")
-    grader.add_argument("--workers", type=int, default=10, help="Concurrent reports.")
+    grader.add_argument("--workers", type=int, default=drb2_judge.DEFAULT_MAX_WORKERS, help="Concurrent reports.")
     grader.add_argument(
         "--follow-pid", type=int, metavar="REPORT_PID",
         help="Watch this producer's output and grade each terminal report as soon as it is published.",
@@ -1151,7 +1166,8 @@ def main() -> None:
                 raise ValueError("--workers must be positive.")
             logging.basicConfig(level=logging.WARNING, format="%(message)s")
             summary = asyncio.run(judge_run(args))
-            if not args.dry_run and not (summary or {}).get("rubric", {}).get("complete"):
+            scope = "judge_selection" if args.task_ids else "rubric"
+            if not args.dry_run and not (summary or {}).get(scope, {}).get("complete"):
                 raise RuntimeError("LLM Judge did not finish all selected reports; inspect judge/judge.log and retry `judge`.")
             return
         if args.command == "prepare":

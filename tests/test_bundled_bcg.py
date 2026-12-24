@@ -17,7 +17,7 @@ def test_bcg_resolves_inside_agent_checkout():
         assert (ROOT / "bcg" / relative).is_file()
 
 
-def test_studio_graph_configuration_is_unchanged(tmp_path):
+def test_studio_graph_uses_prefix_settings(tmp_path):
     settings, _ = load_settings(
         explicit=str(ROOT / "tools/case_study_studio/profiles/graph.yaml"),
         home=tmp_path,
@@ -27,10 +27,12 @@ def test_studio_graph_configuration_is_unchanged(tmp_path):
     assert graph.model == "gpt-6-luna"
     assert graph.reasoning_effort == "none"
     assert graph.api_key_env == "LITELLM_OPENAI_API_KEY"
-    assert settings.runner.context_chars == 12000
-    assert settings.runner.verify_merge is False
-    assert settings.pipeline.runtime.extraction_history_turns == 2
-    assert settings.pipeline.edge_generation.max_previous_windows == 3
+    assert settings.pipeline.engine == "belief_v2"
+    assert settings.pipeline.task_state.enabled
+    organizer = settings.pipeline.task_state.organizer
+    assert organizer.enabled and organizer.memory_control
+    assert organizer.wakeup_mode == "budget_zone"
+    assert organizer.catchup_debt_steps == 6
 
 
 def test_graph_entrypoint_works_outside_the_checkout(tmp_path):
@@ -40,4 +42,4 @@ def test_graph_entrypoint_works_outside_the_checkout(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "unified" in result.stdout
-    assert "hybrid" in result.stdout
+    assert "hybrid" not in result.stdout

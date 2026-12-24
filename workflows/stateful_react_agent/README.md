@@ -15,8 +15,8 @@ flowchart LR
     W --> L[ReAct loop]
     L --> H[Full transcript and checkpoints]
     H -->|older completed steps| G[BCG construction service]
-    G -->|selected beliefs and relations| C[System memory + user inputs + recent 2 steps]
-    H -->|user inputs and recent steps| C
+    G -->|acknowledged prefix| C[Frozen graph and task state]
+    H -->|human requests and open tail| C
     C --> L
     L -->|tool call| T[Web, shell, and file tools]
     T --> L
@@ -63,89 +63,21 @@ agent:
 
 ## BCG memory
 
-The behavior below applies only to `context_mode: bcg`. Agent Team uses the same
-projection foundation with [independent per-job graphs and cross-graph links](../agent_team/README.md#bcg-multi-agent-memory).
-Agent Team's context behavior is unchanged; the Default switch is single-agent only.
+The single-agent workflow and [Agent Team](../agent_team/README.md#bcg-multi-agent-memory) use the same monotonic prefix projection.
 
-Before each model request:
-
-1. Keep the original system instructions and **every user message**.
-2. Keep the **two latest complete steps**, including original provider reasoning
-   blocks, tool calls and their results. A step is one assistant response plus
-   **all** its parallel tool results, not two individual messages. An unfinished
-   tool batch is always retained.
-3. Seed the graph with the initial user request once. When an older step leaves
-   the window, send its visible reasoning/text and structured tool calls as an
-   assistant graph turn, followed by **one batched tool-result graph turn**.
-   Original tool names and call IDs are preserved. Ciphertext and reasoning
-   signatures are never treated as text for graph extraction.
-4. After the service acknowledges the write, select graph context using
-   `BCG_RETRIEVAL`: `query_pcst` (default, remote embeddings with local PCST),
-   `confidence_pcst`, or the server's legacy `focused` selector. Insert the selected original beliefs,
-   confidence values and directed relations in the first **system** message,
-   within `<context_blocks_guide>` and `<belief_graph>` blocks. No synthetic
-   dialogue or model-specific chat template is used. Confidence is not
-   recalculated by FrontierAgent.
-5. The model can call `bcg_recover(belief_id=123)` to read a selected belief's
-   recorded source turn, including full captured tool output. Long sources are
-   paginated. This is read-only, session-scoped historical evidence, not a new
-   verification of the current workspace.
-
-The full transcript stays in the local checkpoint. Only the model request is
-projected; recent native reasoning/tool-call structures are not rewritten.
-Existing tool approvals, sandboxing, duplicate-query rollback, task boards and
-`recover_result` continue to operate. BCG preparation normally runs before the
-model's first-token watchdog, with graph requests bounded by their own timeout.
-
-Graph failure, an invalid/empty selection, or unsupported multimodal history
-causes a **full-context fallback**, recorded in the audit log. History is never
-dropped before acknowledgement. A lost write acknowledgement, a rolled-back
-history or a missing graph after server restart creates a fresh graph and
-replays the eligible prefix. It never blindly retries an uncertain append to
-the same graph. Provider context-length guards still apply during fallback.
+1. The observer records user messages and original tool results. The graph service ingests completed steps with the following assistant turn as lookahead.
+2. The runtime projects the acknowledged steps up to the folded boundary into a belief graph and task state. It keeps later steps as raw messages. The organizer can also update the folded region when safety-valve folds have accumulated.
+3. The request window prices messages, tools and continuation content. Under pressure it advances the boundary one acknowledged step at a time. Provider overflow retries use the same prefix.
+4. A recovery call fetches the raw evidence around a belief's source coordinates. The saved state retains the frozen mapping for session recovery.
 
 ### Setup
 
-For default query-PCST retrieval, including embedding service configuration,
-prize formulas, connectivity, strict budgets and saved-graph replay, see the [PCST guide](../../docs/bcg-pcst-retrieval.md).
-PCST needs `POST /turns`, `GET /graph` and acknowledged snapshots; only the
-legacy `focused` strategy also needs `POST /context-selection`.
-
-Run a BCG construction service separately, using its existing model config and
-credentials. FrontierAgent does not start a second Agent, change the graph
-model, or read keys from a sibling BCG repository. The required service API is
-`POST /turns` and `GET /graph`, with snapshots containing `n_turns_ingested`.
-The default retrieval additionally calls the embedding service configured by
-`BCG_RETRIEVAL_EMBEDDING_URL` (default `http://10.1.100.76:8016/v1/embeddings`).
-
-Start the bundled construction service from this checkout (use your existing config path):
-
-```bash
-uv run --extra graph python -m bcg.construct server unified --config ~/.bcg/config.yaml \
-  --host 127.0.0.1 --port 8850 --output-dir ~/.bcg/graphs
-```
-
-Set these in FrontierAgent's `.env` alongside the existing `OPENAI_*` Agent
-settings and, for web search, `SERPER_API_KEY`:
+Use the [graph server instructions](../../README.md#3-start-the-bcg-graph-server). Configure the endpoint and optional HTTP gateway key in the agent environment.
 
 ```dotenv
 BCG_GRAPH_URL=http://127.0.0.1:8850
-BCG_RECENT_TURNS=2
-BCG_GRAPH_CHARS=6600
 BCG_GRAPH_TIMEOUT=120
 BCG_GRAPH_API_KEY=
-```
-
-`BCG_GRAPH_API_KEY` is an optional **HTTP gateway bearer token**, not the graph
-model's API key. Leave it empty for the standard local BCG server. Graph model
-credentials remain in the BCG service configuration. The character budget is
-for the rendered graph, excluding the fixed guidance. Complete nodes and
-incident relations are removed to fit; beliefs are not cut mid-sentence.
-
-Then start the existing ReAct interface:
-
-```bash
-uv run frontier-agent --mode react
 ```
 
 Inside Docker, `127.0.0.1` refers to the container. Set `BCG_GRAPH_URL` to an
@@ -161,21 +93,7 @@ State includes the graph ID, acknowledged turns, snapshot and captured source
 results, with owner-only file permissions. Graph server outputs still live in
 the server's configured output directory, under that graph ID.
 
-`requests.jsonl` records selected node/relation IDs, retained transcript indices,
-the actual injected memory block, fallback reasons, graph preparation time and
-the current graph's cumulative token usage. The standard trajectory stores the
-full transcript; it should not be mistaken for the projected wire request.
-
-A completed one-shot task also flushes the remaining tail and final answer to
-the graph **after** answering. Its extra graph usage is recorded separately as
-`final_graph_flush`, with `online_graph_usage` and `final_graph_usage`. A terminal
-session keeps its tail ungraphed until eviction because the user may continue.
-
-Run the offline integration checks without model credentials:
-
-```bash
-uv run pytest -q tests/test_react_bcg.py tests/test_stateful_workflow.py
-```
+Request logs record the projected input, fold boundary, budget telemetry and fallback reasons. The full transcript remains available for replay.
 
 ## Loop guardrails
 
@@ -215,7 +133,7 @@ the token cap when tuning.
 
 | Profile | Context | Model configuration |
 |---|---|---|
-| `simple` | BCG + two complete recent steps + all user inputs | `OPENAI_*` |
+| `simple` | BCG prefix + open tail + all user inputs | `OPENAI_*` |
 | `benchmark` | Same BCG context, benchmark budgets/tools | `OPENAI_*` |
 | `tui` | Same BCG context, resumable full transcript | `OPENAI_*`, aligned web tools, task board |
 

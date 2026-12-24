@@ -65,22 +65,7 @@ def _root(
 
     del version_requested
     if ctx.invoked_subcommand is None:
-        from bcg.apps.agent_runtime import main as agent_runtime_main
-
-        raise typer.Exit(agent_runtime_main([]))
-
-
-@app.command(
-    "agent",
-    help="Open the interactive BCG terminal agent.",
-    context_settings=_FORWARD_CONTEXT,
-    add_help_option=False,
-)
-def _agent(ctx: typer.Context) -> None:
-    arguments = list(ctx.args)
-    from bcg.apps.agent_runtime import main as agent_runtime_main
-
-    raise typer.Exit(agent_runtime_main(arguments))
+        typer.echo(ctx.get_help())
 
 
 @app.command(
@@ -93,18 +78,6 @@ def _construct(ctx: typer.Context) -> None:
     from bcg.construct.cli import main as construct_main
 
     construct_main(list(ctx.args))
-
-
-@app.command(
-    "benchmark",
-    help="Evaluate the Agent across full, bounded, retrieved, summary, and BCG context modes.",
-    context_settings=_FORWARD_CONTEXT,
-    add_help_option=False,
-)
-def _benchmark(ctx: typer.Context) -> None:
-    from bcg.apps.benchmark.cli import main as benchmark_main
-
-    benchmark_main(list(ctx.args))
 
 
 @app.command(

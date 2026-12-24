@@ -34,12 +34,10 @@ and dispatched **job** owns an independent graph. Reusing a specialist session
 does not combine its different jobs into one graph. The existing Graph server
 can serve all graphs, but this workflow keeps a separate cross-graph index.
 
-Before each model call, preserve the actual human inputs/current assignment and
-two recent **complete assistant/tool steps**, including all parallel results.
-Older steps are omitted only after successful graph acknowledgement. Retained
-provider reasoning blocks are not rewritten. Only readable reasoning is sent
-to construction, never encrypted reasoning/signatures. On graph failure, the
-full original context is used and the next two distinct requests skip retries.
+Each job retains its assignment, user inputs and uncollapsed tail. The shared
+[prefix runtime](../stateful_react_agent/README.md#bcg-memory) folds acknowledged
+steps into the job's frozen belief graph and task state. Parallel tool results
+stay associated with their original step.
 
 Automatic reports carry trusted host-origin metadata. They can age into graph
 memory after the agent has had an opportunity to read them. Text resembling a
@@ -95,17 +93,14 @@ stays in that service. The Agent's `OPENAI_*` settings remain separate.
 
 ```bash
 export BCG_GRAPH_URL=http://127.0.0.1:8850
-export BCG_RECENT_TURNS=2
 export BCG_GRAPH_CHARS=6600
 export BCG_TEAM_CROSS_GRAPH_CHARS=2000
 export BCG_GRAPH_TIMEOUT=120
 uv run frontier-agent --mode agent_team
 ```
 
-The 6,600-character graph budget is **shared**, not doubled: by default 4,600
-characters for the selected local graph and 2,000 for linked remote beliefs.
-Original system instructions, guidance, task-board/runtime state and verbatim
-recent messages are outside this graph-content budget. The runtime overview
+The local graph uses the job's prefix budget. Cross-graph references use the
+team's separate character allowance. The runtime overview
 shows up to 20 jobs; the status tool exposes the full paginated index. The model
 and graph service do not have to use the same provider. `BCG_GRAPH_API_KEY`, if
 set, authenticates the graph HTTP endpoint, not the graph model.

@@ -944,16 +944,24 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
 
     event_store = registry.get_optional(EventStore)
     model_name = extract_model_name(llm)
+    trajectory = TrajectoryFileObserver
+    trace_kwargs = {}
+    if str((profile or {}).get("llm", {}).get("protocol", "")).strip().lower() == "responses":
+        from workflows.stateful_react_agent.billing import ChargedTrajectory, MainTurnCharge
+
+        request_llm = MainTurnCharge(request_llm)
+        trajectory, trace_kwargs = ChargedTrajectory, {"charge": request_llm}
     observers: list[Any] = [
         LeakedToolCallRetryObserver(tool_names=tool_names),
         RichConsoleObserver(),
-        TrajectoryFileObserver(
+        trajectory(
             _resolve_trajectory_dir(state, ctx.task_id),
             filename="react_agent",
             tools=tools,
             model_name=model_name,
             system_prompt=system_prompt,
             user_message=question,
+            **trace_kwargs,
         ),
         ReactStepTracker(),
     ]
@@ -974,7 +982,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
             "keep_recent": 15,
         }
     else:
-        answer_guard = VisibleAnswerGuard(graph_compaction=context_mode == "bcg_compaction")
+        answer_guard = VisibleAnswerGuard(graph_compaction=context_mode in GRAPH_MODES)
         observers.insert(0, answer_guard)
         retention = PreserveTranscriptPolicy()
         context_options = {
@@ -1040,7 +1048,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     # largest call immediately before it.
     if not reporter_enabled:
         observers.append(FinalAnswerSalvageObserver(
-            llm=llm,
+            llm=request_llm if (memory is not None and memory.uses_compaction_window) else llm,
             timeout=finalization_timeout_s,
             phase_deadline_monotonic=hard_deadline_monotonic,
             language=answer_language,
@@ -1049,6 +1057,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
                 model_profile.thinking_format if model_profile is not None else "tag"
             ),
             salvage_infra_errors=salvage_infra_errors,
+            context_max_tokens=max_input_tokens or None,
         ))
 
     # Reporter output stream (serve stdout): re-emit the final answer as
@@ -1079,7 +1088,7 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
             ((profile or {}).get("llm") or {}).get("extra_body") or {}
         ).get("chat_template_kwargs") or {}
         observers.append(ReportSynthesisObserver(
-            llm=llm,
+            llm=request_llm if (memory is not None and memory.uses_compaction_window) else llm,
             # Finite timeout per fallback leg; deliberately no whole-reporter
             # phase wall, so the chain can advance after research has stopped.
             timeout=reporter_timeout_s,
@@ -1103,6 +1112,10 @@ async def react_agent_node(state: dict[str, Any], ctx: NodeContext) -> dict[str,
     extra_observers = metadata.get("sdk_extra_observers") or []
     if extra_observers:
         observers.extend(list(extra_observers))
+    if memory is not None and memory.is_prefix_graph_route:
+        from workflows.stateful_react_agent.bcg.runtime import BCGCommitBarrierObserver
+
+        observers.append(BCGCommitBarrierObserver(memory))
 
     if context_mode == "quest":
         from workflows.stateful_react_agent.quest import QuestCondenser

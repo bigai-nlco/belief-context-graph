@@ -14,7 +14,6 @@ import pytest
 
 from bcg.apps.online_server import serve
 from bcg.construct._shared.session import (
-    StreamingTrajectorySession,
     TrajectoryClosedError,
 )
 from bcg.construct._shared.writers import ArtifactWriter
@@ -96,33 +95,6 @@ class FakeManager:
             "released": self.graphs.pop(problem_id, None) is not None,
         }
 
-    def select_context(
-        self,
-        problem_id: str,
-        query: str,
-        *,
-        strategy: str = "connected",
-        focus_query: str | None = None,
-        question: str | None = None,
-        node_char_budget: int,
-        max_depth: int,
-    ) -> dict[str, Any]:
-        if problem_id not in self.graphs:
-            raise KeyError(problem_id)
-        return {
-            "problem_id": problem_id,
-            "retrieval": "embedding",
-            "node_ids": [2, 1],
-            "relation_ids": [3],
-            "node_chars": node_char_budget,
-            "max_depth": max_depth,
-            "query": query,
-            "focus_query": focus_query,
-            "question": question,
-            "strategy": strategy,
-        }
-
-
 @pytest.fixture
 def http_service() -> Any:
     manager = FakeManager()
@@ -180,42 +152,6 @@ def test_http_happy_path_and_query_mapping(http_service: Any) -> None:
     status, fetched = request(address, "GET", "/graph?problem_id=p1")
     assert status == 200
     assert fetched == graph
-
-    status, selection = request(
-        address,
-        "POST",
-        "/context-selection",
-        payload={
-            "problem_id": "p1",
-            "query": "which evidence supports the answer?",
-            "node_char_budget": 2048,
-            "max_depth": 3,
-        },
-    )
-    assert status == 200
-    assert selection["node_ids"] == [2, 1]
-    assert selection["node_chars"] == 2048
-    assert selection["max_depth"] == 3
-
-    status, focused = request(
-        address,
-        "POST",
-        "/context-selection",
-        payload={
-            "problem_id": "p1",
-            "query": "question plus raw result",
-            "focus_query": "question plus reasoning intent",
-            "question": "question",
-            "strategy": "focused",
-            "node_char_budget": 2048,
-            "max_depth": 3,
-        },
-    )
-    assert status == 200
-    assert focused["strategy"] == "focused"
-    assert focused["query"] == "question plus raw result"
-    assert focused["focus_query"] == "question plus reasoning intent"
-    assert focused["question"] == "question"
 
     status, result = request(
         address,
@@ -359,31 +295,17 @@ def test_threading_http_server_processes_different_ids_concurrently() -> None:
         server.server_close()
 
 
-@pytest.mark.parametrize("backend", ["unified", "hybrid"])
 def test_session_manager_creates_one_session_under_same_id_race(
-    backend: str,
     tmp_path: Path,
 ) -> None:
-    if backend == "unified":
-        from bcg.construct.unified.online import SessionManager
+    from bcg.construct.unified.online import SessionManager
 
-        manager = SessionManager(
-            client=None,
-            model="fake",
-            embedder=None,
-            output_root=tmp_path / backend,
-        )
-    else:
-        from bcg.construct.hybrid.online import SessionManager
-        from bcg.construct.hybrid.stream import StreamOptions
-
-        manager = SessionManager(
-            client=None,
-            model="fake",
-            embedder=None,
-            options=StreamOptions(),
-            output_root=tmp_path / backend,
-        )
+    manager = SessionManager(
+        client=None,
+        model="fake",
+        embedder=None,
+        output_root=tmp_path / "unified",
+    )
 
     barrier = threading.Barrier(16)
 
@@ -398,14 +320,8 @@ def test_session_manager_creates_one_session_under_same_id_race(
     assert manager.all_problem_ids() == ["shared"]
 
 
-@pytest.mark.parametrize("backend", ["unified", "hybrid"])
-def test_push_many_parallelizes_ids_and_preserves_per_id_order(
-    backend: str,
-) -> None:
-    if backend == "unified":
-        from bcg.construct.unified.online import SessionManager
-    else:
-        from bcg.construct.hybrid.online import SessionManager
+def test_push_many_parallelizes_ids_and_preserves_per_id_order() -> None:
+    from bcg.construct.unified.online import SessionManager
 
     barrier = threading.Barrier(2)
 
@@ -450,126 +366,6 @@ def test_push_many_parallelizes_ids_and_preserves_per_id_order(
     assert result["finalized"] == ["a"]
     assert manager.sessions["a"].received == [0, 1]
     assert manager.sessions["b"].received == [0, 1]
-
-
-def test_streaming_session_batches_only_consecutive_complete_tool_results(
-    tmp_path: Path,
-) -> None:
-    class DummyGraph:
-        def snapshot(self, *, extra: dict[str, Any]) -> dict[str, Any]:
-            return {**extra, "nodes": [], "relations": [], "merges": []}
-
-    class DummyBuilder:
-        def __init__(self, **kwargs: Any) -> None:
-            del kwargs
-            self.graph = DummyGraph()
-            self.ingested: list[tuple[str, str]] = []
-            self.prepared: list[list[str]] = []
-
-        def ingest_turn(
-            self,
-            role: str,
-            content: str,
-            **kwargs: Any,
-        ) -> None:
-            del kwargs
-            self.ingested.append((role, content))
-
-        def prepare_tool_result_batch(self, contents: list[str]) -> int:
-            self.prepared.append(list(contents))
-            return len(contents)
-
-    session = StreamingTrajectorySession(
-        "batch-case",
-        client=object(),
-        model="unused",
-        output_root=tmp_path,
-        builder_cls=DummyBuilder,
-    )
-    session.push_many(
-        [
-            {"problem_id": "batch-case", "role": "assistant", "content": "calls"},
-            {"problem_id": "batch-case", "role": "tool", "content": "result-1"},
-            {"problem_id": "batch-case", "role": "tool", "content": "result-2"},
-        ]
-    )
-
-    builder = session._builder
-    assert isinstance(builder, DummyBuilder)
-    assert builder.prepared == [["result-1", "result-2"]]
-    assert builder.ingested == [
-        ("assistant", "calls"),
-        ("tool", "result-1"),
-        ("tool", "result-2"),
-    ]
-
-
-def test_streaming_session_batches_assistant_with_following_tool_results(
-    tmp_path: Path,
-) -> None:
-    class DummyGraph:
-        def snapshot(self, *, extra: dict[str, Any]) -> dict[str, Any]:
-            return {**extra, "nodes": [], "relations": [], "merges": []}
-
-    class DummyBuilder:
-        def __init__(self, **kwargs: Any) -> None:
-            del kwargs
-            self.graph = DummyGraph()
-            self.ingested: list[tuple[str, str]] = []
-            self.prepared: list[tuple[str, list[str]]] = []
-
-        def ingest_turn(
-            self,
-            role: str,
-            content: str,
-            **kwargs: Any,
-        ) -> None:
-            del kwargs
-            self.ingested.append((role, content))
-
-        def prepare_assistant_tool_result_batch(
-            self,
-            assistant_content: str,
-            tool_contents: list[str],
-        ) -> int:
-            self.prepared.append((assistant_content, list(tool_contents)))
-            return 1 + len(tool_contents)
-
-    session = StreamingTrajectorySession(
-        "assistant-tool-batch",
-        client=object(),
-        model="unused",
-        output_root=tmp_path,
-        builder_cls=DummyBuilder,
-    )
-    session.push_many(
-        [
-            {
-                "problem_id": "assistant-tool-batch",
-                "role": "assistant",
-                "content": "thinking and calls",
-            },
-            {
-                "problem_id": "assistant-tool-batch",
-                "role": "tool",
-                "content": "result-1",
-            },
-            {
-                "problem_id": "assistant-tool-batch",
-                "role": "tool",
-                "content": "result-2",
-            },
-        ]
-    )
-
-    builder = session._builder
-    assert isinstance(builder, DummyBuilder)
-    assert builder.prepared == [("thinking and calls", ["result-1", "result-2"])]
-    assert builder.ingested == [
-        ("assistant", "thinking and calls"),
-        ("tool", "result-1"),
-        ("tool", "result-2"),
-    ]
 
 
 def test_artifact_writer_preserves_target_and_cleans_temp_on_replace_failure(

@@ -250,6 +250,13 @@ class SourceStore:
                 hits.append(f"Alternatively continue phrase lookup at start_line={selected[-1][0] + 1}, offset=0.")
         if not selected:
             hits.append("No matching text in this page of cached-source matches. This does not establish absence of the topic.")
+            if match_mode in {"any", "all"} and isinstance(query, list) and any(
+                any(ch.isspace() for ch in term) for term in terms
+            ):
+                hits.append(
+                    "List items are matched as literal phrases without splitting on spaces; pass individual "
+                    "keywords as separate list items (or one space-separated string) for keyword matching."
+                )
             if match_mode == "phrase":
                 hits.append("This was exact phrase matching, not keyword search. Try match_mode=any with separate keywords.")
         return (source.header() + f"\nSearch mode: {match_mode}; {len(matches)} matching lines; "

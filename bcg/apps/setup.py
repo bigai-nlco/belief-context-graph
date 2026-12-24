@@ -19,7 +19,6 @@ from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
-from bcg.apps.agent_runtime import _normalize_openai_base_url
 
 CONFIG_VERSION = 1
 GRAPH_MODEL_KEY = "graph-model"
@@ -29,12 +28,20 @@ DEFAULT_AGENT_MODEL = "gpt-4.1-mini"
 DEFAULT_SUMMARY_MAX_TOKENS = 2048
 DEFAULT_SUMMARY_TIMEOUT_MS = 300_000
 DEFAULT_GRAPH_URL = "http://127.0.0.1:8848"
-DEFAULT_VLLM_URL = "http://127.0.0.1:8001/v1"
-DEFAULT_VLLM_MODEL = "Qwen3.5-4B"
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-DEFAULT_STANCE_MODEL = "MoritzLaurer/deberta-v3-large-zeroshot-v2.0"
-_LEGACY_GRAPH_BACKENDS = {"api_based": "unified", "light": "hybrid"}
+_LEGACY_GRAPH_BACKENDS = {"api_based": "unified", "light": "unified", "hybrid": "unified"}
 _CONSOLE = Console()
+
+
+def _normalize_openai_base_url(value: str) -> str:
+    """Accept either an SDK base URL or a full Chat/Responses endpoint."""
+
+    normalized = value.strip().rstrip("/")
+    lowered = normalized.casefold()
+    for suffix in ("/chat/completions", "/responses"):
+        if lowered.endswith(suffix):
+            return normalized[: -len(suffix)].rstrip("/")
+    return normalized
 
 
 class SetupError(RuntimeError):
@@ -125,7 +132,7 @@ def _write_user_yaml_config(graph_model_config: dict[str, Any]) -> None:
 
     settings_dict: dict[str, Any] = {
         "schema_version": 1,
-        "backend": ("hybrid" if "belief_graph" in graph_model_config else "unified"),
+        "backend": "unified",
         # keep the default model/embedding keys aligned with what we write
         "model_key": GRAPH_MODEL_KEY,
         "embedding_key": EMBEDDING_KEY,
@@ -439,62 +446,6 @@ def build_api_graph_config(
     return config
 
 
-def _load_hybrid_template() -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[1] / "model_config.example.json"
-    template = _read_json(path)
-    if not template:
-        raise SetupError(f"Packaged hybrid-backend template is missing: {path}")
-    return template
-
-
-def build_hybrid_graph_config(
-    *,
-    base_url: str,
-    model: str,
-    api_key_env: str,
-    embedding_model: str,
-    stance_model: str,
-) -> dict[str, Any]:
-    template = _load_hybrid_template()
-    chat_entry = copy.deepcopy(template.get("gpt-5.5"))
-    belief_graph = copy.deepcopy(template.get("belief_graph"))
-    if not isinstance(chat_entry, dict) or not isinstance(belief_graph, dict):
-        raise SetupError("The packaged hybrid-backend template is invalid.")
-
-    chat_entry.update(
-        {
-            "base_url": base_url,
-            "api_key_env": api_key_env,
-            "model": model,
-        }
-    )
-    extractor = belief_graph["extractor"]
-    extractor.update(
-        {
-            "base_url": base_url,
-            "api_key_env": api_key_env,
-            "model": model,
-        }
-    )
-    edge_generation = belief_graph["edge_generation"]
-    edge_generation.update(
-        {
-            "base_url": base_url,
-            "api_key_env": api_key_env,
-            "model": model,
-        }
-    )
-    stance = belief_graph["stance"]
-    stance["model_path"] = stance_model
-    stance["local_files_only"] = Path(stance_model).expanduser().exists()
-
-    return {
-        GRAPH_MODEL_KEY: chat_entry,
-        EMBEDDING_KEY: _embedding_entry(embedding_model),
-        "belief_graph": belief_graph,
-    }
-
-
 def load_user_configuration() -> dict[str, Any]:
     config = _read_json(config_path())
     graph = config.get("graph")
@@ -550,7 +501,7 @@ def apply_user_configuration(
         "OPENAI_MODEL": str(agent.get("model") or ""),
         "OPENAI_BASE_URL": str(agent.get("baseUrl") or ""),
         "BELIEF_GRAPH_URL": str(graph.get("url") or DEFAULT_GRAPH_URL),
-        "BCG_GRAPH_BACKEND": str(graph.get("backend") or "hybrid"),
+        "BCG_GRAPH_BACKEND": str(graph.get("backend") or "unified"),
         "BCG_GRAPH_AUTOSTART": (
             "false" if graph.get("serverMode") == "existing" else "true"
         ),
@@ -874,21 +825,7 @@ def run_setup(
             print(
                 f"\nBCG will start the local Graph server automatically at {graph_url}."
             )
-        graph_backend = _choose(
-            "Choose the local Graph Construction backend",
-            [
-                (
-                    "unified",
-                    "Unified: one OpenAI-compatible model builds the graph",
-                ),
-                (
-                    "hybrid",
-                    "Hybrid: OpenAI-compatible generator plus local embedding/stance models",
-                ),
-            ],
-            default=_current_default(current, "graph", "backend", "hybrid"),
-            input_fn=input_fn,
-        )
+        graph_backend = "unified"
 
     if graph_server_mode == "managed" and graph_backend == "unified":
         reuse_agent = auth_method == "api_key" and _confirm(
@@ -932,39 +869,6 @@ def run_setup(
             model=graph_model,
             api_key_env=graph_key_env,
             embedding_model=embedding_model,
-        )
-    elif graph_server_mode == "managed":
-        graph_base_url = _ask(
-            "Hybrid generator OpenAI-compatible base URL (local vLLM or remote API)",
-            default=DEFAULT_VLLM_URL,
-            input_fn=input_fn,
-        )
-        graph_model = _ask(
-            "Hybrid extraction/relation model",
-            default=DEFAULT_VLLM_MODEL,
-            input_fn=input_fn,
-        )
-        credentials["BCG_GRAPH_API_KEY"] = _ask_secret(
-            "Hybrid generator API key (use EMPTY when authentication is disabled)",
-            existing=credentials.get("BCG_GRAPH_API_KEY") or "EMPTY",
-            secret_fn=secret_fn,
-        )
-        embedding_model = _ask(
-            "Local embedding model or path",
-            default=DEFAULT_EMBEDDING_MODEL,
-            input_fn=input_fn,
-        )
-        stance_model = _ask(
-            "Local/Hugging Face stance model or path",
-            default=DEFAULT_STANCE_MODEL,
-            input_fn=input_fn,
-        )
-        graph_model_config = build_hybrid_graph_config(
-            base_url=graph_base_url,
-            model=graph_model,
-            api_key_env="BCG_GRAPH_API_KEY",
-            embedding_model=embedding_model,
-            stance_model=stance_model,
         )
 
     result = {
@@ -1054,11 +958,6 @@ def run_setup(
             print(f"  Graph config: {graph_config_path()}")
         else:
             print(f"  Graph server: {graph_url} (existing)")
-    if graph_backend == "hybrid":
-        print(
-            "\nBefore using BCG mode, make sure the configured generator endpoint "
-            f"is serving {graph_model} at {graph_base_url}."
-        )
     if pending_login:
         print(
             f"\nThe Agent will now open the login flow for {login_provider}. "
@@ -1099,7 +998,6 @@ __all__ = [
     "SetupError",
     "apply_user_configuration",
     "build_api_graph_config",
-    "build_hybrid_graph_config",
     "config_path",
     "credentials_path",
     "ensure_user_setup",

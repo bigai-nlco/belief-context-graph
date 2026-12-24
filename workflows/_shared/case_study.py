@@ -1,7 +1,7 @@
 """Portable Case Study Studio evidence bundles. No model calls or remote uploads.
 
-Each task owns its bundle; the batch runner combines them only after its workers
-finish. Evidence files are allowlisted, hash-checked, and stored as UTF-8 text in
+Each task owns its bundle; batch downloads are created only on request.
+Evidence files are allowlisted, hash-checked, and stored as UTF-8 text in
 gzip-compressed JSON. Configuration, environments and arbitrary outputs are not
 included. Run this module to package existing runs without rerunning the Agent.
 """
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES
+from workflows._shared import snapshot_files as snapshots
 
 logger = logging.getLogger(__name__)
 FORMAT = "bcg-case-bundle"
@@ -123,12 +124,14 @@ def export_case(
     warnings: list[str] = []
 
     def add(path: Path, base: Path, prefix: str = "") -> None:
-        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
+        if not snapshots.available(path) or path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
+            return
+        if not path.exists() and (snapshots.packed(path).is_symlink() or snapshots.receipt(path).is_symlink()):
             return
         name = prefix + path.relative_to(base).as_posix()
         if name in paths:
             return
-        if path.stat().st_size > MAX_FILE_BYTES:
+        if snapshots.original_size(path) > MAX_FILE_BYTES:
             warnings.append(f"文件超过 200 MiB，未打包：{name}")
             return
         paths[name] = path
@@ -153,7 +156,8 @@ def export_case(
         for memory in (agent_root / "bcg", agent_root / "bcg_team", trajectory / "bcg_team"):
             if memory.is_dir() and not memory.is_symlink():
                 for pattern in ("state.json", "requests.jsonl", "graph_snapshots.jsonl", "index.json"):
-                    for path in sorted(memory.rglob(pattern)):
+                    for path in (snapshots.originals(memory, pattern) if pattern in snapshots.NAMES
+                                 else sorted(memory.rglob(pattern))):
                         add(path, root)
 
     # Older local runs can supply their service-side history without API calls.
@@ -197,7 +201,14 @@ def export_case(
     files = []
     total_bytes = 0
     for name, path in [("case.json", None), *sorted(paths.items())]:
-        original = _json(info) if path is None else path.read_text(encoding="utf-8")
+        if path is None:
+            original = _json(info)
+        else:
+            with snapshots.open_bytes(path) as stream:
+                raw = stream.read(MAX_FILE_BYTES + 1)
+                if len(raw) > MAX_FILE_BYTES:
+                    raise ValueError(f"Evidence exceeds decompressed file limit: {name}")
+            original = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
         # Structured sanitization, not a regex over arbitrary evidence prose.
         if name.endswith(".jsonl"):
             lines = []

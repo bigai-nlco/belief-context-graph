@@ -1194,7 +1194,6 @@ dependencies = [
     { name = "numpy" },
     { name = "openai" },
     { name = "openpyxl" },
-    { name = "pcst-fast" },
     { name = "pillow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
@@ -1296,7 +1295,6 @@ requires-dist = [
     { name = "openpyxl", marker = "extra == 'sandbox'", specifier = ">=3.1" },
     { name = "pandas", marker = "extra == 'eval'", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'sandbox'", specifier = ">=2.0" },
-    { name = "pcst-fast", specifier = ">=1.0.10,<2" },
     { name = "pillow", specifier = ">=12.3.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic", marker = "extra == 'graph'", specifier = ">=2.13.4" },
@@ -1332,7 +1330,7 @@ requires-dist = [
     { name = "types-openpyxl", marker = "extra == 'dev'" },
     { name = "types-pyyaml", marker = "extra == 'dev'" },
 ]
-provides-extras = ["graph", "bcg-pcst", "bcg-embeddings", "document-readers", "plugins", "sandbox", "eval", "dev", "hf-space"]
+provides-extras = ["graph", "bcg-embeddings", "document-readers", "plugins", "sandbox", "eval", "dev", "hf-space"]
 
 [[package]]
 name = "frozenlist"
@@ -2909,22 +2907,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/5a/82/42f767fc1c1143d6fd36efb827202a2d997a375e160a71eb2888a925aac1/pathspec-1.1.1.tar.gz", hash = "sha256:17db5ecd524104a120e173814c90367a96a98d07c45b2e10c2f3919fff91bf5a", size = 135180, upload-time = "2026-04-27T01:46:08.907Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl", hash = "sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189", size = 57328, upload-time = "2026-04-27T01:46:07.06Z" },
-]
-
-[[package]]
-name = "pcst-fast"
-version = "1.0.10"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pybind11" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/fd/64b51c867bad63e6622ff97cad6230b94b19b5a61e30424cd69c8353091c/pcst_fast-1.0.10.tar.gz", hash = "sha256:3b5694110ce2e004471f383267d5e4ab7fe1ba9828954e8c42560ac1e42b25e6", size = 1717415, upload-time = "2024-01-29T22:14:29.769Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/a7/d6d72f4dff7d46a7338e9dd638817938e0e208d131d9c508a85c4f9fabd3/pcst_fast-1.0.10-cp312-cp312-macosx_10_9_x86_64.whl", hash = "sha256:375990478236bde3b40925a3dcc279a9dc8bb061db01e79b23c47c5578a32df3", size = 96522, upload-time = "2024-01-29T22:13:51.022Z" },
-    { url = "https://files.pythonhosted.org/packages/6c/d0/c8bd86957614dfe16dee5a843013bf7903ba369928b9684f2582fc18a75b/pcst_fast-1.0.10-cp312-cp312-manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:6b3aa1cc8a544e9390584cd0453280ce5da3b93cedbc1b7623b439c40838ddb6", size = 1230119, upload-time = "2024-01-29T22:13:52.029Z" },
-    { url = "https://files.pythonhosted.org/packages/1a/f7/f20c09bbea70c17c1f50273e82347ab8a5d7a2b3aed2288083bee078ea47/pcst_fast-1.0.10-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a051b58d66eeee139a4f4b274467fb737074447cabeb5d4360d31be3b7c6530a", size = 1260476, upload-time = "2024-01-29T22:13:53.481Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/75/68dffc0c863a3fd18e975db44072d0c2e19d6b867d8e32ade54ee0ba313e/pcst_fast-1.0.10-cp312-cp312-musllinux_1_1_i686.whl", hash = "sha256:837be0ca99f3417b35c873046a0b22d94de309960f3106eb8fb1453b705ad85d", size = 1766196, upload-time = "2024-01-29T22:13:54.698Z" },
-    { url = "https://files.pythonhosted.org/packages/86/2b/eab1a1d752a94980dd0055f55bcee731ac893e169b527e84f0a6393a037e/pcst_fast-1.0.10-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:da194e710fa847aa7707ef9fed391b9a08fafa0b6d681a8846a9cc77d26bffca", size = 1746127, upload-time = "2024-01-29T22:13:56.534Z" },
 ]
 
 [[package]]

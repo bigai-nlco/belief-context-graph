@@ -1,26 +1,4 @@
-"""
-llm.py
-======
-OpenAI-compatible client wrappers used by every stage.
-
-Two clients live here:
-
-  * chat completions  — `load_config` / `make_client` / `call_model`
-    (Qwen honors the model-configured temperature despite legacy callers'
-    zero defaults; other models keep their existing temperature policy).
-
-  * embeddings        — `load_embedding_config` / `EmbeddingClient`
-    Used by the split module (global sentence clustering) and the merge
-    module (duplicate-belief candidate generation). Supports OpenAI-compatible
-    embeddings and local sentence-transformers.
-    Every embedding call is appended to a JSONL log file (full input texts +
-    cache hits), so the whole embedding-assisted process is auditable, and
-    its token usage is recorded into USAGE as well.
-
-`model_config.json` supports a reserved top-level key ``"embedding"`` that
-holds the embedding endpoint.  That key is never picked as the default chat
-model.
-"""
+"""Model configuration, client setup and embedding support for graph construction."""
 
 from __future__ import annotations
 
@@ -48,6 +26,7 @@ from .._shared.llm import (  # noqa: F401 - compat re-exports for legacy imports
     _get_usage,
     _log_prompt,
     _record_usage,
+    create_chat_with_charge,
     _UsageProxy,
     bind_embedding_log_path,
     bind_prompt_log_path,
@@ -331,8 +310,8 @@ def call_model(
         )
     for attempt in range(retries):
         try:
-            resp = client.chat.completions.create(**kwargs)
-            _record_usage(resp, model=model, prompt=prompt, label=usage_label)
+            resp, charge = create_chat_with_charge(client, kwargs)
+            _record_usage(resp, model=model, prompt=prompt, label=usage_label, charge=charge)
             return resp.choices[0].message.content or ""
         except Exception as e:
             last_err = e

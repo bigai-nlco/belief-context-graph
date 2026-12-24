@@ -120,20 +120,21 @@ def coerce_int_list(v: Any) -> list[int]:
 
 
 def load_graph_file(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
+    from workflows._shared.snapshot_files import open_text
+    if path.name.endswith(".jsonl.zst"):
+        path = path.with_suffix("")
     if path.suffix.lower() == ".jsonl":
         last: dict[str, Any] | None = None
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            if isinstance(obj, dict):
-                last = obj
+        with open_text(path) as stream:
+            for line in stream:
+                if line.strip():
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        last = obj
         if last is None:
             raise ValueError(f"no JSON object found in {path}")
         return last
-    obj = json.loads(text)
+    obj = json.loads(path.read_bytes())
     if not isinstance(obj, dict):
         raise ValueError(f"{path} must contain a JSON object")
     return obj
@@ -1108,7 +1109,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     in_path = Path(args.input)
-    if not in_path.exists():
+    from workflows._shared.snapshot_files import available
+    if not available(in_path):
         print(f"[error] file not found: {in_path}", file=sys.stderr)
         sys.exit(1)
 

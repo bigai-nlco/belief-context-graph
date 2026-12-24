@@ -37,7 +37,8 @@ async def test_react_wire_and_clm_payload(
     async def handle(req: httpx.Request) -> httpx.Response:
         requests.append((req.url.path, json.loads(req.content)))
         if not policy.template_switch:
-            return httpx.Response(200, json={
+            return httpx.Response(200, headers={"x-litellm-response-cost":"0.000009",
+                                                "x-litellm-response-cost-reasoning":"0.0000045"}, json={
                 "id": "resp_fixture",
                 "object": "response",
                 "status": "completed",
@@ -72,6 +73,7 @@ async def test_react_wire_and_clm_payload(
         assert model_profile.protocol == "responses"
         assert model_profile.thinking_format == "content_block"
         assert response.content == [{"type": "text", "text": "ok"}]
+        assert response.usage["cost"] == 0.000009
         assert path == "/v1/responses"
         assert react_payload["model"] == expected_model
         assert react_payload["input"] == messages

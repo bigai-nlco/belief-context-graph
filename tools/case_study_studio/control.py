@@ -17,9 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from benchmarks.public.reports.clm.worker import reasoning_count
-from tools.case_study_studio import task_slots
+from benchmarks.public.reports.drb2_judge import LEADERBOARD_EXCLUDED_IDX
+from tools.case_study_studio import run_cost, task_slots
 from tools.case_study_studio.agent_effort import AGENT_EFFORTS, LITELLM_GPT_PROFILES
 from tools.case_study_studio.context_window import resolve_window, window_options, with_window
+from tools.case_study_studio.judge_profiles import DEFAULT_MODEL as DEFAULT_JUDGE_MODEL, JUDGE_EFFORTS, judge_preset
 from tools.case_study_studio.run_version import public_version
 from workflows._shared.context_modes import GRAPH_FREE_REACT_MODES, GRAPH_MODES, REPORT_MODES
 
@@ -31,7 +33,7 @@ DEFAULT_IDS = {"drb2": [
     "76", "77", "81", "87", "88", "93", "96", "98", "100", "101", "103", "105", "108",
     "110", "119", "120", "121", "128",
 ]}
-MAX_TASKS = 32
+MAX_TASKS = 132 - len(LEADERBOARD_EXCLUDED_IDX)
 TERMINAL = {"completed", "timeout", "agent_error", "worker_error", "empty_report",
             "score_error", "graph_fallback", "interrupted", "cancelled"}
 
@@ -231,6 +233,8 @@ class Control:
             profiles.append(public)
         return {"shared": True, "global_task_limit": task_slots.TOTAL, "task_pool_limits": task_slots.LIMITS,
             "judge_uses_local_vllm": self.local_judge(), "profiles": profiles,
+            "default_judge_profile": DEFAULT_JUDGE_MODEL,
+            "judge_profiles": [{"id": key, **judge_preset(key)} for key in JUDGE_EFFORTS],
             "default_tasks": DEFAULT_IDS, "context_modes": list(REPORT_MODES),
             "default_context_mode": "bcg_compaction",
             "default_compaction_turns": 5,
@@ -243,7 +247,7 @@ class Control:
             "graph_model": "gpt-6-luna", "graph_effort": "none",
             "default_graph_profile": "gpt6-luna",
             "default_tsg_profile": "gpt6-luna",
-            "graph_classifications": ["graph_model", "decision_model"],
+            "graph_classifications": ["graph_model"],
             "graph_profiles": [{"id": key, **{k: v for k, v in value.items()
                                 if k not in {"base_url", "api_key_env"}}}
                                for key, value in self.graph_profiles().items()],
@@ -318,7 +322,7 @@ class Control:
                 if cached and cached["stamp"] == stamp:
                     return cached["catalog"]
                 tasks = drb2.load_tasks(data_root, data_file=source)
-                catalog = {"available": True, "tasks": [
+                catalog = {"available": True, "leaderboard_excluded_ids": [str(i) for i in sorted(LEADERBOARD_EXCLUDED_IDX)], "tasks": [
                     {"id": task.task_id, "preview": " ".join(task.question.split())[:180],
                      "language": task.metadata.get("language", ""), "theme": task.metadata.get("theme", "")}
                     for task in sorted(tasks, key=lambda task: int(task.task_id))]}
@@ -361,14 +365,14 @@ class Control:
     def directory(self, row: dict) -> Path:
         return safe_child(self.results, row["source"])
 
-    def _read_progress(self, path: Path, kind: str) -> dict:
+    def _read_progress(self, path: Path, kind: str, model="", tsg="", classifier="") -> dict:
         """Incremental JSONL counters; incomplete final lines are read next poll."""
         with self.lock:
             try:
                 handle = path.open("rb")
             except OSError:
                 return {}
-            key = str(path)
+            key = str(path) + (f":{model}:{tsg}:{classifier}" if model or tsg or classifier else "")
             with handle:
                 stat = os.fstat(handle.fileno())  # same file even if a retry publishes during this poll
                 item = self.file_cache.get(key)
@@ -377,6 +381,7 @@ class Control:
                             "input": 0, "output": 0, "reasoning": 0, "reasoning_calls": 0,
                             "searches": 0, "fetches": 0, "blocked": 0}
                 handle.seek(item["offset"])
+                latest_graph = None
                 while True:
                     line = handle.readline()
                     if not line or not line.endswith(b"\n"):
@@ -386,6 +391,10 @@ class Control:
                         event = json.loads(line)
                     except (ValueError, UnicodeError):
                         continue
+                    if ((kind == "trace" and event.get("t") == "llm")
+                        or (kind in {"benchmark_summary", "quest_condenser"} and event.get("t") == kind)):
+                        item["cost"] = run_cost.combine((item.get("cost"),
+                            run_cost.usage_cost(event.get("usage") or {}, model)))
                     if kind == "trace" and event.get("t") == "llm":
                         item["calls"] += 1
                         item["turn"] = event.get("turn", 0)
@@ -409,12 +418,16 @@ class Control:
                         item["fetches"] += event.get("tool") == "web_fetch"
                         item["blocked"] += str(event.get("result", "")).startswith("[BLOCKED]")
                     elif kind == "graph":
-                        item["graph_usage"] = (event.get("graph_usage_cumulative") or {}).get("llm_totals", {})
+                        if event.get("graph_usage_cumulative"):
+                            latest_graph = event["graph_usage_cumulative"]
+                            item["graph_usage"] = latest_graph.get("llm_totals", {})
                         item["graph_chars"] = event.get("graph_chars", 0)
+                if latest_graph is not None:
+                    item["cost"] = run_cost.graph_cost(latest_graph, model, tsg, classifier)
             self.file_cache[key] = item
             return dict(item)
 
-    def detail(self, run_id: int, user: dict | None = None) -> dict:
+    def detail(self, run_id: int, user: dict | None = None, *, include_cost: bool = True) -> dict:
         from tools.case_study_studio import run_retry
 
         row = self.row(run_id)
@@ -442,6 +455,10 @@ class Control:
         if retry and not deletion_reason:
             deletion_reason = "正在清理重跑文件，请稍候"
         tasks = []
+        agent_model = batch["agent"].get("model") or config.get("agent_model", "")
+        graph_model = batch["graph"].get("model") or config.get("graph_model", "")
+        tsg_model = batch["tsg"].get("model") or config.get("tsg_model", "")
+        classifier = batch["graph"].get("classifier_model") or ""
         for benchmark in DEFAULT_IDS:
             run = read_json(root / benchmark / "run.json")
             if not row["managed"]:
@@ -458,17 +475,17 @@ class Control:
                 trial = safe_child(work if pending and work else root, benchmark, "trials", task_id)
                 result = read_json(trial / "result.json")
                 score_path = trial / "judge/drb2_rubric.json"
-                trace = self._read_progress(trial / "agent/trajectories/react_agent.jsonl", "trace")
+                trace = self._read_progress(trial / "agent/trajectories/react_agent.jsonl", "trace", agent_model)
                 tool = self._read_progress(trial / "tools.jsonl", "tools")
-                graph = self._read_progress(trial / "agent/bcg/requests.jsonl", "graph")
+                graph = self._read_progress(trial / "agent/bcg/requests.jsonl", "graph", graph_model, tsg_model, classifier)
                 task_status = result.get("status") or ("running" if trace else "queued")
                 if not result and status not in {"running", "starting", "queued"}:
                     task_status = "interrupted" if trace or (trial / "agent.log").is_file() else "not_run"
                 usage = result.get("usage") or {}
-                aux = (self._read_progress(trial / "agent/trajectories/benchmark_summary.jsonl", "benchmark_summary")
-                       if mode == "benchmark_default" and not usage else {})
-                if mode == "quest" and not usage:
-                    aux = self._read_progress(trial / "agent/trajectories/quest_condenser.jsonl", "quest_condenser")
+                aux = (self._read_progress(trial / "agent/trajectories/benchmark_summary.jsonl", "benchmark_summary", agent_model)
+                       if mode == "benchmark_default" else {})
+                if mode == "quest":
+                    aux = self._read_progress(trial / "agent/trajectories/quest_condenser.jsonl", "quest_condenser", agent_model)
                 inputs = trace.get("input", 0) + aux.get("input", 0)
                 outputs = trace.get("output", 0) + aux.get("output", 0)
                 agent_usage = usage.get("agent") or {
@@ -476,6 +493,26 @@ class Control:
                 graph_usage = usage.get("graph") or graph.get("graph_usage", {})
                 if mode in (*GRAPH_FREE_REACT_MODES, "clm") and not graph_usage:
                     graph_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+                task_cost = {}
+                if include_cost:
+                    agent_cost = run_cost.combine((trace.get("cost"), aux.get("cost")))
+                    expected = (usage.get("agent_model_calls") or 0) + (usage.get("quest_condenser_calls") or 0) + (usage.get("compaction_summary_calls") or 0)
+                    observed = agent_cost["priced_calls"] + agent_cost["unpriced_calls"]
+                    final_cost = usage.get("agent_cost") or {}
+                    if (not observed and final_cost.get("reported_usd") is not None
+                            and final_cost.get("currency") == "USD"):
+                        agent_cost = run_cost.amount(reported=final_cost["reported_usd"], priced=final_cost["reported_calls"],
+                                                     missing=final_cost["unpriced_calls"])
+                    elif not observed and (expected or agent_usage.get("total_tokens")):
+                        agent_cost = run_cost.usage_cost(agent_usage, agent_model, expected or 1)
+                    elif expected > observed:
+                        agent_cost["unpriced_calls"] += expected - observed
+                    snapshots = [g["usage"] for g in usage.get("graphs", []) if g.get("usage")]
+                    graph_cost = (run_cost.combine(run_cost.graph_cost(g, graph_model, tsg_model, classifier) for g in snapshots)
+                                  if snapshots else graph.get("cost") or run_cost.amount())
+                    if not (graph_cost["priced_calls"] or graph_cost["unpriced_calls"]) and graph_usage.get("total_tokens"):
+                        graph_cost = run_cost.amount(missing=graph_usage.get("n_calls") or 1)
+                    task_cost = {"cost": {"agent": agent_cost, "graph": graph_cost}}
                 task_reviews = [{"name": x["name"], "user_id": x["user_id"],
                     "status": json.loads(x["annotation"]).get("status", "draft"),
                     "mine": bool(user and x["user_id"] == user["id"]), "updated_at": x["updated_at"]}
@@ -484,7 +521,7 @@ class Control:
                     has_report = (trial / "report.md").is_file() and (trial / "report.md").stat().st_size > 0
                 except FileNotFoundError:  # directory moved between checks during publication
                     has_report = False
-                tasks.append({"benchmark": benchmark, "id": task_id, "status": task_status,
+                tasks.append({"benchmark": benchmark, "id": task_id, "status": task_status, **task_cost,
                     "clm_recording": f"{self.label(run_id)}-task-{task_id}" if not pending and mode == "clm" and (trial / "clm/summary.json").is_file() else None,
                     "calls": trace.get("calls", usage.get("agent_model_calls", 0)),
                     "turn": trace.get("turn", 0), "updated": trace.get("updated"),
@@ -511,7 +548,7 @@ class Control:
         ts_filter = bool(recorded.get("compaction_task_state_filter")) if mode == "bcg_compaction" else None
         yaml_org: dict = {}
         graph_yaml_path = root / "graph.yaml"
-        if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} and graph_yaml_path.is_file():
+        if mode in {"bcg", "bcg_compaction"} and graph_yaml_path.is_file():
             try:
                 stat = graph_yaml_path.stat()
                 cache_key = f"graph-yaml:{graph_yaml_path}"
@@ -536,9 +573,10 @@ class Control:
                     recorded.setdefault("task_state", bool(cached_yaml["task_state"]))
             except OSError:
                 yaml_org = {}
+        prefix_graph = recorded.get("compaction_route") == "prefix_graph"
         tsg_enabled = (
-            bool(recorded.get("task_state_organizer") or batch["tsg"].get("model") or yaml_org.get("enabled"))
-            and mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}
+            bool(prefix_graph or recorded.get("task_state_organizer") or batch["tsg"].get("model") or yaml_org.get("enabled"))
+            and mode in {"bcg", "bcg_compaction"}
         )
         tsg_model = (
             batch["tsg"].get("model")
@@ -555,14 +593,15 @@ class Control:
             agent_effort = "on" if batch["agent"]["thinking"] else "off"
         return {"id": run_id, "number": self.label(run_id), "title": row["title"], "status": status,
             "mode": mode,
+            "compaction_route": recorded.get("compaction_route"),
             "compaction_turns": recorded.get("compaction_turns", 5) if mode == "bcg_compaction" else None,
             "compaction_task_state_filter": ts_filter,
             "compaction_task_state_hops": recorded.get("compaction_task_state_hops", 2) if ts_filter else None,
             "task_state": bool(recorded.get("task_state", False)),
             "task_state_organizer": tsg_enabled,
-            "tsg_interval_turns": int(yaml_org.get("interval_turns") or 4) if tsg_enabled else None,
+            "tsg_interval_turns": int(yaml_org.get("interval_turns") or 4) if tsg_enabled and not prefix_graph else None,
             "graph_classification": (batch["graph"].get("classification") or config.get("graph_classification", "graph_model"))
-                                    if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
+                                    if mode in {"bcg", "bcg_compaction"} else None,
             "classifier_model": batch["graph"].get("classifier_model"),
             "code_version": public_version(batch.get("code_version")),
             "managed": bool(row["managed"]), "created_at": row["created_at"],
@@ -572,7 +611,7 @@ class Control:
             "agent_reasoning_effort": agent_effort,
             "context_window": batch["agent"].get("context_window") or recorded.get("context_window"),
             "graph": (batch["graph"].get("model") or config.get("graph_model")
-                      or "gpt-6-luna") if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"} else None,
+                      or "gpt-6-luna") if mode in {"bcg", "bcg_compaction"} else None,
             "tsg": tsg_model,
             "workers": batch.get("workers") or config.get("workers"),
             "generation_pool": config.get("generation_pool") or batch.get("generation_pool"),
@@ -586,9 +625,12 @@ class Control:
             "active_seconds": run_retry.active_seconds(batch, current_batch) if work else batch.get("active_seconds"),
             "retry_task_ids": retry_ids, "can_retry_failed": can_retry, "retrying_ids": retry["ids"] if pending_ids else [],
             "last_retry": batch.get("last_retry"),
-            "judge": batch.get("judge", {"enabled": bool(config.get("judge_reports"))}),
+            "judge": batch.get("judge", {"enabled": bool(config.get("judge_reports")),
+                                         **(judge_preset(config["judge_profile"]) if config.get("judge_profile") in JUDGE_EFFORTS else {})}),
             "owner": row["owner"], "error": row["error"], "cancel_requested": bool(row["cancel"]),
             "can_delete": not deletion_reason, "delete_blocked_reason": deletion_reason,
+            **({"cost": {name: run_cost.combine(t["cost"][name] for t in tasks)
+                         for name in ("agent", "graph")}} if include_cost else {}),
             "tasks": tasks, "total": len(tasks), "ended": ended,
             "reports": sum(t["report"] for t in tasks),
             "failed": sum(t["status"] in TERMINAL and t["status"] != "completed" for t in tasks),
@@ -603,7 +645,7 @@ class Control:
         runs = []
         for run_id in ids:
             try:
-                item = self.detail(run_id, user)
+                item = self.detail(run_id, user, include_cost=False)
             except APIError as exc:
                 if exc.status == 404:  # Deleted by another viewer during polling.
                     continue
@@ -767,6 +809,10 @@ class Control:
         return {"revision": revision + 1, "updated_at": stamp}
 
     def create_run(self, data: dict, user: dict) -> dict:
+        try:
+            judge = judge_preset(data.get("judge_profile", DEFAULT_JUDGE_MODEL))
+        except ValueError as exc:
+            raise APIError(400, str(exc)) from exc
         mode = data.get("mode", "bcg")
         if mode not in REPORT_MODES:
             raise APIError(400, "请选择 BCG、BCG Compaction、Default、Simple Default、FrontierAgent (Single Agent)、QUEST 或 CLM 模式")
@@ -796,11 +842,9 @@ class Control:
         graph_profile_id = data.get("graph_profile", "gpt6-luna")
         graph_profile = None
         classification = data.get("graph_classification", "graph_model")
-        if classification not in ("graph_model", "decision_model"):
-            raise APIError(400, "未知的建图分类方案")
-        if mode not in GRAPH_MODES and classification != "graph_model":
-            raise APIError(400, "只有建图模式能启用 Decision Model 分类")
-        if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
+        if classification != "graph_model":
+            raise APIError(400, "BCG 仅支持图模型直接建图")
+        if mode in {"bcg", "bcg_compaction"}:
             graph_profile = self.graph_profiles().get(graph_profile_id) if isinstance(graph_profile_id, str) else None
             if not graph_profile:
                 raise APIError(400, "请选择服务器已配置的 BCG 建图模型")
@@ -809,8 +853,6 @@ class Control:
             raise APIError(400, "TSG 编排开关必须是布尔值")
         if task_state_organizer and (mode not in GRAPH_MODES or not task_state):
             raise APIError(400, "TSG 模型编排仅适用于开启全局任务状态的 BCG 模式")
-        if task_state_organizer and classification == "decision_model":
-            raise APIError(400, "Decision Model 对照组不启用 TSG 模型编排")
         tsg_profile_id = data.get("tsg_profile", "gpt6-luna")
         tsg_profile = None
         if task_state_organizer:
@@ -845,7 +887,8 @@ class Control:
         config = {"profile": data["profile"], "agent_model": profile["agent"],
                   "agent_reasoning_effort": agent_effort, "context_window": window, "generation_pool": pool,
                   "mode": mode, "task_state": task_state, "tasks": tasks, "workers": workers,
-                  "pipeline": "clm" if mode == "clm" else "stateful-react-agent", "judge_reports": True}
+                  "pipeline": "clm" if mode == "clm" else "stateful-react-agent", "judge_reports": True,
+                  "judge_profile": judge["model"]}
         ts_filter = data.get("compaction_task_state_filter", False)
         if type(ts_filter) is not bool:
             raise APIError(400, "按 Task State 筛选压缩节点开关必须是布尔值")
@@ -863,7 +906,7 @@ class Control:
             if ts_filter or "compaction_task_state_hops" in data:
                 config["compaction_task_state_hops"] = ts_hops
         if graph_profile:
-            config.update(graph_profile=graph_profile_id, graph_model=graph_profile["model"], graph_classification=classification)
+            config.update(compaction_route="prefix_graph", graph_profile=graph_profile_id, graph_model=graph_profile["model"], graph_classification=classification)
         if tsg_profile:
             config.update(task_state_organizer=True, tsg_profile=tsg_profile_id, tsg_model=tsg_profile["model"])
         for key, default, minimum, maximum in (("timeout", 3600, 60, 14400),

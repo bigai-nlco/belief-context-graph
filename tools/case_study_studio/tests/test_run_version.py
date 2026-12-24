@@ -25,7 +25,7 @@ def checkout(tmp_path: Path) -> Path:
     write(tmp_path, ".gitignore", ".env\nresults/\n__pycache__/\n")
     write(tmp_path, "workflows/stateful_react_agent/agent.py", "# agent v1\n")
     write(tmp_path, "workflows/stateful_react_agent/prompts/system.md", "Prompt v1\n")
-    write(tmp_path, "bcg/construct/unified/stream.py", "# graph v1\n")
+    write(tmp_path, "bcg/construct/unified/graph_builder.py", "# graph v1\n")
     write(tmp_path, "uv.lock", "version = 1\n")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-m", "test: initial version")
@@ -66,7 +66,7 @@ def test_untracked_graph_and_lock_changes_are_distinguishable(checkout: Path) ->
     default, files = run_version.capture_version(checkout, "default")
     assert default["graph_sha256"] is None
     assert not any(name.startswith("bcg/") for name in files)
-    full, files = run_version.capture_version(checkout, "bcg_no_retrieval")
+    full, files = run_version.capture_version(checkout, "bcg_compaction")
     assert full["graph_sha256"] == locked["graph_sha256"]
     assert "bcg/new_module.py" in files
 

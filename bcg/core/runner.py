@@ -1,4 +1,4 @@
-"""Public SDK orchestration backed by :mod:`bcg.construct` (unified or hybrid)."""
+"""Public SDK orchestration backed by :mod:`bcg.construct`."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ _resolve_backend = resolve_backend
 
 @dataclass(slots=True)
 class BCGRunner:
-    """Own a belief run while delegating all construction to either backend."""
+    """Own a belief run while delegating all construction to the prefix graph builder."""
 
     memory: BCGMemory
     llm: Any
@@ -43,8 +43,6 @@ class BCGRunner:
     max_tokens: int | None = field(default=None, init=False, repr=False)
     scenario: str = field(default="research", init=False)
     item_id: str = field(default="trajectory", init=False)
-    # Either a BeliefGraphOptions (unified) or a hybrid StreamOptions,
-    # depending on which backend built this run.
     options: Any = field(default=None, init=False, repr=False)
     embedder: Any | None = field(default=None, init=False, repr=False)
     metadata: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
@@ -130,10 +128,6 @@ class BCGRunner:
         context_chars: int = 100000,
         io_context_chars: int = 6000,
         min_content_len: int = 0,
-        # --- hybrid-only knob: the `belief_graph` section of model_config.json
-        # (see bcg/model_config.example.json), applied via StreamOptions
-        # .apply_belief_graph_config(). Omit it to fall back to that
-        # StreamOptions' own built-in defaults.
         belief_graph_config: dict[str, Any] | None = None,
         embedder: Any | None = None,
         metadata: dict[str, Any] | None = None,

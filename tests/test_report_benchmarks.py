@@ -718,11 +718,10 @@ async def test_default_report_mode_needs_no_graph_and_records_zero_graph_usage(d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("mode", "window"), [("bcg_no_retrieval", None), ("bcg_compaction", 3),
+@pytest.mark.parametrize(("mode", "window"), [("bcg_compaction", 3),
                                               ("bcg_compaction", "all")])
 async def test_full_graph_report_mode_keeps_health_usage_and_export(datasets, tmp_path, monkeypatch, mode, window):
-    profile = _write(tmp_path / "full-graph.yaml", "llm:\n  model: offline-fixture\nagent:\n  context_mode: bcg_no_retrieval\n  bcg:\n    url: http://graph.test\n    retrieval: query_pcst\n    graph_chars: 6600\n")
-    profile.write_text(profile.read_text().replace("bcg_no_retrieval", mode))
+    profile = _write(tmp_path / "full-graph.yaml", "llm:\n  model: offline-fixture\nagent:\n  context_mode: bcg_compaction\n  bcg:\n    url: http://graph.test\n    retrieval: compaction\n    graph_chars: 6600\n")
     args = run_reports.parser().parse_args([
         "run", "drb2", "--data-root", str(datasets), "--pipeline", "stateful-react-agent",
         "--profile", str(profile), "--out", str(tmp_path / "full-graph-out"),
@@ -970,7 +969,7 @@ async def test_report_reaches_real_bcg_nodes_and_team_specialists(
                 "download_file",
             }
             assert "read_file" in names and "glob_search" in names
-            assert "Report benchmark contract" in messages[0]["content"]
+            assert "Report benchmark contract" in str(messages[:3])
             assert "SECRET ANSWER" not in str(messages)
             role = (
                 "main"
@@ -1046,9 +1045,7 @@ async def test_report_reaches_real_bcg_nodes_and_team_specialists(
     profile = {
         "llm": {"max_tokens": 2048},
         "agent": {
-            # This fixture mocks server-side selection, not remote embeddings.
-            # Query-PCST model-boundary coverage lives in test_bcg_embeddings.
-            "bcg": {"retrieval": "focused"},
+            "bcg": {"retrieval": "compaction"},
             "planning_mode": False,
             "reporter": False,
             "main_max_turns": 20,
@@ -1177,15 +1174,6 @@ def test_cli_subprocess_end_to_end_without_paid_apis(datasets, tmp_path):
                 pid = body[0]["problem_id"]
                 snapshot = asyncio.run(graph.push(pid, body))
                 self.reply({"pushed": len(body), "latest": {pid: snapshot}})
-            elif self.path == "/context-selection":
-                pid = body["problem_id"]
-                self.reply(
-                    {
-                        "problem_id": pid,
-                        "node_ids": [n["id"] for n in graph.snapshot(pid)["nodes"]],
-                        "relation_ids": [],
-                    }
-                )
             else:
                 self.reply({"error": "not found"}, 404)
 
@@ -1210,7 +1198,7 @@ agent:
   reasoning_only_max_tokens: 0
   logical_call_timeout_s: 0
   bcg:
-    retrieval: focused
+    retrieval: compaction
     url: {base}
     timeout: 5
     recent_turns: 2
@@ -1248,8 +1236,8 @@ agent:
         completed = subprocess.run(command, env=env, text=True, capture_output=True, timeout=45)
         assert completed.returncode == 0, completed.stdout + completed.stderr
         config = json.loads((output / "run.json").read_text())
-        assert config["graph_selection"] == "recent_steps" and config["graph_recent_turns"] == 3
-        assert config["task_state_enabled"] is True and config["recent_turns"] == 2
+        assert config["graph_selection"] == "compaction" and config["graph_recent_turns"] is None
+        assert config["task_state_enabled"] is True and config["recent_turns"] == 0
         record = json.loads((output / "trials/DR0001/result.json").read_text())
         log = (output / "trials/DR0001/agent.log").read_text()
         assert record["status"] == "completed", log
@@ -1257,6 +1245,8 @@ agent:
         assert record["usage"]["agent"]["total_tokens"] == 600
         assert record["usage"]["graph"]["total_tokens"] > 0
         assert "250" in (output / "trials/DR0001/report.md").read_text()
+        assert (output / "trials/DR0001/case-study.json.gz").is_file()
+        assert not list(output.glob("case-studies*.json.gz"))
         assert graph.turns
         assert any("<belief_graph>" in str(body["messages"]) for body in calls)
         before = len(calls)
@@ -1355,7 +1345,7 @@ def test_drb2_judge_follows_official_batching_retries_and_aggregation():
     failed = asyncio.run(
         drb2_judge.judge_report(content, "r", ScriptedJudge(failures=["x", "y"]), exhausted, sleep=sleep)
     )
-    assert failed["error"] == "batch 1 failed after 2 retries"
+    assert failed["error"] == "batch 1 failed after 2 attempts"
     assert failed["usage_summary"]["total_tokens"] == 24
 
 
@@ -1365,8 +1355,10 @@ def test_drb2_judge_config_records_the_model_actually_used(monkeypatch):
     for name in ("JUDGE_MODEL", "DRB2_JUDGE_REASONING_EFFORT"):
         monkeypatch.delenv(name, raising=False)
     default = drb2_judge.JudgeConfig.from_env().public()
-    assert default["model"] == "gpt-6-luna" and not default["model_overridden"]
-    assert default["reasoning_effort"] == "high" and default["upstream_model"] == "gpt-5.5"
+    assert default["model"] == default["upstream_model"] == "gpt-5.5" and not default["model_overridden"]
+    assert default["reasoning_effort"] == "medium"
+    assert (default["max_output_tokens"], default["timeout"], default["chunk_size"],
+            default["max_retries"], default["max_paper_chars"]) == (32768, 600, 50, 5, 150000)
     monkeypatch.setenv("JUDGE_MODEL", "other-judge")
     monkeypatch.setenv("DRB2_JUDGE_REASONING_EFFORT", "low")
     monkeypatch.setenv("JUDGE_BASE_URL", "https://judge.example/v1/chat/completions")
@@ -1430,6 +1422,24 @@ def test_judge_cli_does_not_exit_success_on_incomplete_scoring(monkeypatch, tmp_
         assert "LLM Judge did not finish" in capsys.readouterr().err
 
 
+def test_subset_judge_exit_uses_selected_ids_only(datasets, tmp_path, monkeypatch, capsys):
+    output = _finished_drb2_run(datasets, tmp_path)
+    (output / "trials/2/result.json").unlink()
+    monkeypatch.setattr(run_reports.drb2_judge, "OpenAIChatClient", ScriptedJudge)
+    argv = ["run_reports", "judge", "--data-root", str(datasets), "--out", str(output), "--task-ids"]
+    monkeypatch.setattr(sys, "argv", [*argv, "drb2:1"])
+    run_reports.main()
+    saved = json.loads((output / "summary.json").read_text())
+    assert not saved["rubric"]["complete"]
+    assert saved["rubric"]["counts"]["awaiting_run"] == 1
+    assert "judge_selection" not in saved
+    monkeypatch.setattr(sys, "argv", [*argv, "drb2:2"])
+    with pytest.raises(SystemExit) as exc:
+        run_reports.main()
+    assert exc.value.code == 2
+    assert "LLM Judge did not finish" in capsys.readouterr().err
+
+
 def test_judge_grades_a_finished_run_offline(datasets, tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("JUDGE_MODEL", raising=False)
     monkeypatch.delenv("DRB2_JUDGE_REASONING_EFFORT", raising=False)
@@ -1450,8 +1460,8 @@ def test_judge_grades_a_finished_run_offline(datasets, tmp_path, monkeypatch, ca
     record = json.loads((output / "trials/1/result.json").read_text())
     assert record["status"] == "completed" and record["scoring_status"] == "official_protocol_scored"
     assert record["official_score"] == 0.5 and record["rubric_scores"]["blocked_rate"] == 0.25
-    assert record["judge"]["model"] == "gpt-6-luna" and record["judge"]["upstream_model"] == "gpt-5.5"
-    assert record["judge"]["reasoning_effort"] == "high"
+    assert record["judge"]["model"] == record["judge"]["upstream_model"] == "gpt-5.5"
+    assert record["judge"]["reasoning_effort"] == "medium"
     detail = json.loads((output / "trials/1/judge/drb2_rubric.json").read_text())
     assert detail["result"]["scores"]["analysis"]["c"] == {"score": 1, "reason": "r", "evidence": "e"}
     assert "api_key" not in json.dumps(detail)
@@ -1459,6 +1469,7 @@ def test_judge_grades_a_finished_run_offline(datasets, tmp_path, monkeypatch, ca
     attempts = [json.loads(line) for line in attempts_path.read_text().splitlines()]
     assert len(attempts) == 1 and attempts[0]["status"] == "valid"
     assert attempts[0]["batch"] == 1 and attempts[0]["attempt"] == 1
+    assert attempts[0]["judge_model"] == "gpt-5.5"
     assert attempts[0]["response"].startswith("```json")
     assert attempts_path.stat().st_mode & 0o777 == 0o600
     failed = json.loads((output / "trials/2/result.json").read_text())
@@ -1466,7 +1477,7 @@ def test_judge_grades_a_finished_run_offline(datasets, tmp_path, monkeypatch, ca
     exported = [json.loads(line) for line in (output / "judge/drb2_result.jsonl").read_text().splitlines()]
     assert exported == [{"model": "bcg-stateful-react-agent", "idx": 1, "result": detail["result"]}]
     rubric = summary["rubric"]
-    assert rubric["complete"] and rubric["judge_models"] == ["gpt-6-luna"]
+    assert rubric["complete"] and rubric["judge_models"] == ["gpt-5.5"]
     assert rubric["valid_only"]["total"] == 0.5 and rubric["valid_only"]["tasks"] == 1
     assert rubric["zero_filled"]["total"] == 0.25 and rubric["zero_filled"]["tasks"] == 2
     assert summary["official_score"] == 0.5
@@ -1739,3 +1750,28 @@ def test_rubric_summary_leaderboard_views_drop_upstream_exclusions():
     assert summary["zero_filled_leaderboard"]["total"] == pytest.approx(0.3)
     assert summary["counts"]["awaiting_run"] == 1 and not summary["complete"]
     assert run_reports.rubric_summary({"5": {"scoring_status": "official_pending"}}, ["5"]) is None
+
+
+@pytest.mark.parametrize(("query", "mode", "hint"), [
+    (["red apple"], "any", True),
+    (["red", "green apple"], "all", True),
+    (["green\tpear"], "any", True),
+    (["blue", "green"], "any", False),
+    ("green apple", "all", False),
+    ("green apple", "phrase", False),
+    (["red fruit"], "any", False),
+])
+def test_find_in_source_literal_list_hint(tmp_path, query, mode, hint):
+    from benchmarks.public.reports.sources import SourceStore
+
+    store = SourceStore(tmp_path)
+    sid = store.add("https://example.org/fruit", "red fruit\napple").source_id
+    result = store.find(sid, query, match_mode=mode)
+    message = ("List items are matched as literal phrases without splitting on spaces; pass individual "
+               "keywords as separate list items (or one space-separated string) for keyword matching.")
+    assert (message in result) is hint
+    if hint:
+        assert result.splitlines()[-2].startswith("No matching text in this page of cached-source matches.")
+        assert result.splitlines()[-1] == message
+    if mode == "phrase":
+        assert "This was exact phrase matching" in result

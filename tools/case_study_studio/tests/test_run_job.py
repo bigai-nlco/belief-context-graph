@@ -18,15 +18,15 @@ from tools.case_study_studio.tests.test_control import build_fixture, request_co
 
 
 @pytest.mark.parametrize("mode", ["success", "bad_preflight", "cancel", "missing_key", "legacy_benchmark",
-                                 "judge_error", "judge_partial", "judge_cancel", "legacy_no_judge", "default", "simple_default", "benchmark_default", "quest", "bcg_no_retrieval", "task_state",
+                                 "judge_error", "judge_partial", "judge_cancel", "legacy_no_judge", "default", "simple_default", "benchmark_default", "quest", "task_state",
                                  "qwen_graph", "both_qwen", "qwen_agent_remote_graph_two", "qwen_default_two", "qwen_unavailable", "qwen_old_context",
                                  "legacy_graph_profile", "legacy_qwen_workers", "clm", "bcg_compaction", "compaction_all",
-                                 "compaction_ts_filter", "compaction_all_ts_filter", "decision_graph"])
+                                 "compaction_ts_filter", "compaction_all_ts_filter"])
 def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     root = tmp_path / "agent"
     control = build_fixture(root)
     user = control.register("operator")["user"]
-    context_mode = mode if mode in ("default", "simple_default", "benchmark_default", "quest", "bcg_no_retrieval", "bcg_compaction", "clm") else "bcg"
+    context_mode = mode if mode in ("default", "simple_default", "benchmark_default", "quest", "bcg_compaction", "clm") else "bcg"
     if mode == "qwen_default_two":
         context_mode = "default"
     if mode in {"compaction_all", "compaction_ts_filter", "compaction_all_ts_filter"}:
@@ -39,7 +39,7 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         monkeypatch.delenv("AGENT_COMPACTION_TRIGGER_RATIO", raising=False)
         monkeypatch.setattr(clm, "installation", lambda: {"available": True, "reason": ""})
         monkeypatch.setattr(clm, "provenance", lambda: {"commit": "b" * 40, "harness_sha256": "c" * 64})
-    local_graph = mode in {"qwen_graph", "both_qwen", "qwen_unavailable", "qwen_old_context", "legacy_qwen_workers", "decision_graph"}
+    local_graph = mode in {"qwen_graph", "both_qwen", "qwen_unavailable", "qwen_old_context", "legacy_qwen_workers"}
     local_agent = mode in {"both_qwen", "qwen_agent_remote_graph_two", "qwen_default_two"}
     workers = 2 if mode in {"qwen_agent_remote_graph_two", "qwen_default_two"} else 1
     if mode in {"benchmark_default", "bcg_compaction"}:
@@ -47,19 +47,22 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     task_ids = ["2", "5", "8", "9", "23", "27"][:workers]
     effort = {"benchmark_default": "high", "bcg_compaction": "medium", "clm": "none", "both_qwen": "off"}.get(mode)
     expected_effort = effort or ("on" if local_agent else "low")
+    custom_judge = mode == "qwen_default_two"
+    judge_model, judge_effort = ("gpt-6-luna", "high") if custom_judge else ("gpt-5.5", "medium")
     run = control.create_run(request_config(profile="qwen35-9b" if local_agent else "gpt6-luna",
+        **({"judge_profile": judge_model} if custom_judge else {}),
         **({"agent_reasoning_effort": effort} if effort else {}),
         **({"context_window": 65536} if mode in {"clm", "quest", "benchmark_default", "compaction_all"} else {}),
         workers=workers, tasks={"drb2": task_ids},
         graph_profile="qwen35-9b" if local_graph or context_mode == "default" else "gpt6-luna",
         mode=context_mode, task_state=mode == "task_state", compaction_turns=compaction_turns,
         **({"compaction_task_state_filter": True, "compaction_task_state_hops": 3} if compaction_ts_filter else {}),
-        graph_classification="decision_model" if mode == "decision_graph" else "graph_model"), user)
+        graph_classification="graph_model"), user)
     if context_mode in {"default", "simple_default", "benchmark_default", "quest", "clm"}:
         # Default must work without the construction profile or Graph dependencies.
         (root / "tools/case_study_studio/profiles/graph.yaml").unlink()
     else:
-        write(root, "bcg/construct/unified/stream.py", "# offline Graph source fixture\n")
+        write(root, "bcg/construct/unified/graph_builder.py", "# offline Graph source fixture\n")
     directory = control.directory(control.row(run["id"]))
     directory.mkdir(parents=True)
     monkeypatch.setattr(sys, "argv", ["run_job.py", "--root", str(root), "--state", str(control.state), "--run-id", str(run["id"])])
@@ -109,6 +112,9 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
                 assert not children[0][1].stopped  # Generation hasn't handed off its graph yet.
             assert cmd[cmd.index("--out") + 1] == str(directory / "drb2")
             assert "--force" not in cmd
+            assert cmd[cmd.index("--workers") + 1] == "10"
+            assert kwargs["env"]["JUDGE_MODEL"] == judge_model
+            assert kwargs["env"]["DRB2_JUDGE_REASONING_EFFORT"] == judge_effort
             assert os.environ["JUDGE_API_KEY"] == "test-key-not-real"
             assert os.environ["JUDGE_BASE_URL"] == "https://litellm.mybigai.ac.cn/"
             if mode == "judge_error":
@@ -178,8 +184,9 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         window = batch["config"]["context_window"]
         saved = yaml.safe_load((directory / "agent.yaml").read_text())
         assert control.detail(run["id"])["context_window"] == batch["agent"]["context_window"] == saved["agent"]["max_len"] == window
-        assert batch["agent"]["max_input_tokens"] == saved["agent"]["max_input_tokens"] == window * 7 // 8
-        assert batch["agent"]["max_output_tokens"] == saved["llm"]["max_tokens"] == window // 8
+        expected_output = 12288 if window == 65536 and not local_agent else window // 8
+        assert batch["agent"]["max_input_tokens"] == saved["agent"]["max_input_tokens"] == window - expected_output
+        assert batch["agent"]["max_output_tokens"] == saved["llm"]["max_tokens"] == expected_output
         if local_agent:
             assert batch["agent"]["thinking"] is (expected_effort == "on")
         else:
@@ -189,7 +196,7 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert len(children) == 2 and len(preflights) == 1
         assert not any("bcg.apps.online_server" in cmd for cmd, _ in children), "no Graph subprocess"
         assert batch["graph"] == {"enabled": False}
-        assert batch["judge"]["model"] == "gpt-6-luna" and batch["judge"]["reasoning_effort"] == "high"
+        assert batch["judge"]["model"] == judge_model and batch["judge"]["reasoning_effort"] == judge_effort
         assert not (directory / "graph.yaml").exists() and not (directory / "graph-server.log").exists()
         agent = yaml.safe_load((directory / "agent.yaml").read_text())
         assert agent["agent"]["context_mode"] == context_mode and "bcg" not in agent["agent"]
@@ -202,29 +209,26 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             assert agent["llm"]["protocol"] == "responses" and agent["llm"]["effort"] == expected_effort
         if mode == "clm":
             assert batch["clm"]["runtime"]["commit"] == "b" * 40
-            assert batch["clm"]["settings"]["context_budget_tokens"] == agent["agent"]["max_input_tokens"] == 57344
-            assert agent["agent"]["clm"] == {"context_budget_tokens": 57344,
+            assert batch["clm"]["settings"]["context_budget_tokens"] == agent["agent"]["max_input_tokens"] == 53248
+            assert agent["agent"]["clm"] == {"context_budget_tokens": 53248,
                                              "context_budget_reserve_tokens": 2048}
             assert batch["config"]["pipeline"] == "clm" and not batch["config"]["task_state"]
-    elif mode in {"success", "legacy_no_judge", "bcg_no_retrieval", "bcg_compaction", "compaction_all",
+    elif mode in {"success", "legacy_no_judge", "bcg_compaction", "compaction_all",
                   "compaction_ts_filter", "compaction_all_ts_filter", "task_state", "qwen_graph",
-                  "both_qwen", "qwen_agent_remote_graph_two", "legacy_graph_profile", "legacy_qwen_workers", "decision_graph"}:
+                  "both_qwen", "qwen_agent_remote_graph_two", "legacy_graph_profile", "legacy_qwen_workers"}:
         assert row["status"] == "finished"
         assert len(preflights) == 1
         assert len(children) == (2 if mode == "legacy_no_judge" else 3)
         assert all(child.stopped or child.returncode is not None for _, child in children)
         if mode != "legacy_no_judge":
             assert batch["judge"]["finished_at"] and batch["exit_codes"]["drb2_judge"] == 0
-            assert batch["judge"]["model"] == "gpt-6-luna"
-            assert batch["judge"]["reasoning_effort"] == "high"
+            assert batch["judge"]["model"] == "gpt-5.5"
+            assert batch["judge"]["reasoning_effort"] == "medium"
         graph = yaml.safe_load((directory / "graph.yaml").read_text())
         agent = yaml.safe_load((directory / "agent.yaml").read_text())
-        arm = "decision_model" if mode == "decision_graph" else "graph_model"
-        assert graph["pipeline"]["classification"]["mode"] == batch["graph"]["classification"] == arm
-        assert control.detail(run["id"])["graph_classification"] == arm
-        if mode == "decision_graph":
-            assert batch["graph"]["classifier_model"] == "gpt-6-luna-decision"
-            assert graph["pipeline"]["classification"]["api_key_env"] == "LITELLM_OPENAI_API_KEY"
+        assert graph["pipeline"]["engine"] == "belief_v2"
+        assert "classification" not in graph["pipeline"]
+        assert control.detail(run["id"])["graph_classification"] == "graph_model"
         assert graph["models"]["graph"]["reasoning_effort"] == ("low" if local_graph else "none")
         assert batch["graph"]["thinking"] is local_graph
         assert batch["graph"]["provider"] == ("vllm" if local_graph else "litellm")
@@ -249,28 +253,21 @@ def test_worker_launch_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         assert bool((graph.get("pipeline", {}).get("task_state") or {}).get("enabled")) == (context_mode in {"bcg", "bcg_compaction"})
         assert agent["agent"]["bcg"].get("task_state_enabled", False) == (context_mode in {"bcg", "bcg_compaction"})
         assert agent["agent"]["context_mode"] == context_mode and batch["mode"] == context_mode
-        if mode == "bcg_no_retrieval":
-            assert agent["agent"]["bcg"]["retrieval"] == "all"
-            assert batch["code_version"]["graph_sha256"]
-        elif context_mode == "bcg_compaction":
-            assert agent["agent"]["bcg"]["retrieval"] == "compaction"
+        assert agent["agent"]["bcg"]["retrieval"] == "compaction"
+        assert agent["agent"]["bcg"]["compaction_route"] == "prefix_graph"
+        if context_mode == "bcg_compaction":
             assert agent["agent"]["bcg"]["compaction_turns"] == batch["config"]["compaction_turns"] == compaction_turns
-            assert agent["agent"]["bcg"]["compaction_task_state_filter"] is compaction_ts_filter
-            assert agent["agent"]["bcg"]["compaction_task_state_hops"] == (3 if compaction_ts_filter else 2)
             assert control.detail(run["id"])["compaction_turns"] == compaction_turns
             assert control.detail(run["id"])["compaction_task_state_filter"] is compaction_ts_filter
             assert control.detail(run["id"])["compaction_task_state_hops"] == (3 if compaction_ts_filter else None)
             assert batch["config"]["task_state"] is True
         else:
-            assert agent["agent"]["bcg"]["retrieval"] == "recent_steps"
-            assert agent["agent"]["bcg"]["graph_recent_turns"] == 3
             assert batch["config"]["task_state"] is True
         assert agent["agent"]["bcg"]["recent_turns"] == 2
         if context_mode == "bcg_compaction":
-            # Compaction keeps the last two complete steps raw; the shared key is unused there.
             assert agent["agent"]["bcg"]["compaction_recent_turns"] == 2
         assert graph["models"]["graph"]["api_key_env"] == ("BCG_LOCAL_GRAPH_API_KEY" if local_graph else "LITELLM_OPENAI_API_KEY")
-        assert "bcg/construct/unified/stream.py" in batch["source_sha256"]
+        assert "bcg/construct/unified/graph_builder.py" in batch["source_sha256"]
         if mode == "qwen_agent_remote_graph_two":
             assert batch["workers"] == batch["config"]["workers"] == 2
             assert "requested_workers" not in batch
@@ -335,10 +332,22 @@ def test_judge_configuration_does_not_inherit_local_agent_endpoint(monkeypatch: 
     public = run_job.configure_judge({"LITELLM_OPENAI_API_KEY": "private-judge-key"})
     assert os.environ["JUDGE_API_KEY"] == "private-judge-key"
     assert os.environ["JUDGE_BASE_URL"] == "https://litellm.mybigai.ac.cn/"
-    assert public["model"] == "gpt-6-luna" and public["reasoning_effort"] == "high"
+    assert public["model"] == "gpt-5.5" and public["reasoning_effort"] == "medium"
     assert "private-judge-key" not in json.dumps(public)
     public = run_job.configure_judge({"JUDGE_API_KEY": "explicit-key", "JUDGE_BASE_URL": "https://judge.example/v1",
         "JUDGE_MODEL": "custom-judge", "DRB2_JUDGE_REASONING_EFFORT": "low"})
     assert os.environ["JUDGE_API_KEY"] == "explicit-key"
     assert os.environ["JUDGE_BASE_URL"] == "https://judge.example/v1"
     assert public["model"] == "custom-judge" and public["reasoning_effort"] == "low"
+
+
+def test_published_judge_wins_on_retry_and_over_environment(tmp_path, monkeypatch):
+    from tools.case_study_studio.judge_profiles import worker_selection
+
+    monkeypatch.setattr(os, "environ", {"JUDGE_MODEL": "from-environment", "DRB2_JUDGE_REASONING_EFFORT": "none"})
+    config = {"judge_profile": "gpt-6-luna"}
+    recorded = {"model": "gpt-5.5", "reasoning_effort": "medium", "workers": 10}
+    assert worker_selection(config) == {"model": "gpt-6-luna", "reasoning_effort": "high"}
+    assert worker_selection({}) == {}
+    selected = run_job.studio_judge(tmp_path, {}, selection=worker_selection(config, recorded))
+    assert (selected["model"], selected["reasoning_effort"]) == ("gpt-5.5", "medium")

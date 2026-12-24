@@ -53,8 +53,11 @@ def configure_judge(values: Mapping[str, str | None]) -> dict:
     return JudgeConfig.from_env().public()
 
 
-def studio_judge(root: Path, home_values: Mapping[str, str | None]) -> dict:
-    return configure_judge(_judge_values(root, home_values))
+def studio_judge(root: Path, home_values: Mapping[str, str | None], *, selection: dict | None = None) -> dict:
+    values = _judge_values(root, home_values)
+    if selection:
+        values.update(JUDGE_MODEL=selection["model"], DRB2_JUDGE_REASONING_EFFORT=selection["reasoning_effort"])
+    return configure_judge(values)
 
 
 def local_graph_port() -> int:
@@ -120,6 +123,7 @@ def attach_legacy_judge(control: Control, run_id: int) -> None:
 
     from tools.case_study_studio import run_retry
     from tools.case_study_studio.control import alive, read_json
+    from tools.case_study_studio.judge_profiles import worker_selection
 
     row = control.row(run_id)
     owner = row["pid"]
@@ -142,7 +146,8 @@ def attach_legacy_judge(control: Control, run_id: int) -> None:
     if (b"benchmarks.public.runner.run_reports" not in argv or b"run" not in argv or b"--out" not in argv
             or argv[argv.index(b"--out") + 1] != os.fsencode(out)):
         raise RuntimeError("报告进程与本次运行的输出目录不匹配")
-    configured = studio_judge(control.root, dotenv_values(Path.home() / ".bcg/.env"))
+    configured = studio_judge(control.root, dotenv_values(Path.home() / ".bcg/.env"),
+                              selection=worker_selection(json.loads(row["config"]), judge))
     if (not judge_off_report_service(os.environ["JUDGE_BASE_URL"])
             or any(configured[k] != judge.get(k) for k in ("model", "reasoning_effort"))):
         raise RuntimeError("当前 Judge 的模型、思考强度或服务与本次运行不匹配")
@@ -187,9 +192,11 @@ def main() -> None:
     import yaml
     from dotenv import dotenv_values
 
+    from benchmarks.public.reports.drb2_judge import DEFAULT_MAX_WORKERS as JUDGE_WORKERS
     from tools.case_study_studio import run_retry, task_slots
     from tools.case_study_studio.agent_effort import AGENT_EFFORTS
     from tools.case_study_studio.context_window import with_window
+    from tools.case_study_studio.judge_profiles import worker_selection
     from tools.case_study_studio.control import Control, now, read_json, task_worker_limit
     from tools.case_study_studio.run_version import capture_version
     from workflows._shared.context_modes import REPORT_MODES
@@ -209,6 +216,7 @@ def main() -> None:
     if not retry and mode in {"bcg", "bcg_compaction"}:
         # Queued runs may have been submitted before the new context policy.
         config["task_state"] = True
+        config["compaction_route"] = "prefix_graph"
     original_root = control.directory(row)
     root = run_retry.stage(original_root, retry["token"]) if retry else original_root
     if retry:
@@ -218,7 +226,7 @@ def main() -> None:
     metadata = {"started_at": now(), "status": "starting", "workers": config["workers"], "mode": mode,
                 "studio_run_number": control.label(args.run_id), "requested_ids": config["tasks"],
                 "agent": {"model": config["agent_model"]},
-                "graph": {"enabled": mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}},
+                "graph": {"enabled": mode in {"bcg", "bcg_compaction"}},
                 "exit_codes": {}, "notes": "Report generation status is not an official quality score."}
 
     def save() -> None:
@@ -245,7 +253,7 @@ def main() -> None:
             raise RuntimeError("不支持的 Agent context mode")
         graph_spec = None
         tsg_spec = None
-        if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
+        if mode in {"bcg", "bcg_compaction"}:
             graph_id = config.get("graph_profile", "gpt6-luna")
             graph_spec = control.graph_profiles().get(graph_id) if isinstance(graph_id, str) else None
             if graph_spec is None:
@@ -271,7 +279,9 @@ def main() -> None:
         if not values.get("SERPER_API_KEY"):
             raise RuntimeError("缺少服务端 SERPER_API_KEY")
         if config.get("judge_reports"):
-            metadata["judge"] = {**studio_judge(args.root, values), "enabled": True}
+            prior = read_json(original_root / "batch.json").get("judge") if retry else None
+            selected_judge = worker_selection(config, prior)
+            metadata["judge"] = {**studio_judge(args.root, values, selection=selected_judge), "enabled": True}
             metadata["judge"]["uses_report_service"] = not judge_off_report_service(os.environ["JUDGE_BASE_URL"])
         actual_pool = control.generation_pool(config, bool(metadata.get("judge", {}).get("uses_report_service")))
         pool = config.get("generation_pool", task_slots.LOCAL)
@@ -284,7 +294,7 @@ def main() -> None:
             metadata["requested_workers"] = config["workers"]
             config["workers"] = metadata["workers"] = worker_limit
         if "judge" in metadata:
-            metadata["judge"]["workers"] = config["workers"]
+            metadata["judge"]["workers"] = JUDGE_WORKERS
         local = config["profile"] == "qwen35-9b"
         os.environ.update(
             OPENAI_API_KEY="EMPTY" if local else key,
@@ -326,20 +336,14 @@ def main() -> None:
         profile["agent"]["context_mode"] = mode
         graph_endpoint: tuple[str, int] | None = None
         # Profile files contain references to env keys, never resolved credentials.
-        if mode in {"bcg", "bcg_no_retrieval", "bcg_compaction"}:
-            if not retry and mode == "bcg_no_retrieval":
-                profile["agent"]["bcg"]["retrieval"] = "all"
-            elif not retry and mode == "bcg_compaction":
+        if mode in {"bcg", "bcg_compaction"}:
+            if not retry:
                 profile["agent"]["bcg"].update(
                     retrieval="compaction",
+                    compaction_route="prefix_graph",
                     compaction_recent_turns=int(config.get("compaction_recent_turns", 2)),
                     compaction_turns=config.get("compaction_turns", 5),
-                    compaction_task_state_filter=bool(config.get("compaction_task_state_filter", False)),
-                    compaction_task_state_hops=config.get("compaction_task_state_hops", 2),
                 )
-            elif not retry:
-                profile["agent"]["bcg"]["retrieval"] = "recent_steps"
-                profile["agent"]["bcg"].setdefault("graph_recent_turns", 3)
             graph_file = (original_root / "graph.yaml" if retry else args.root / "tools/case_study_studio/profiles/graph.yaml")
             graph_profile = yaml.safe_load(graph_file.read_text())
             assert graph_spec is not None
@@ -359,9 +363,11 @@ def main() -> None:
             task_state = bool(config.get("task_state"))
             if not retry:
                 profile["agent"]["bcg"]["task_state_enabled"] = task_state
-                ts_yaml: dict = {"enabled": task_state}
+                ts_yaml = graph_profile.setdefault("pipeline", {}).setdefault("task_state", {})
+                ts_yaml["enabled"] = task_state
                 if task_state and tsg_spec is not None:
                     ts_yaml["organizer"] = {
+                        **ts_yaml.get("organizer", {}),
                         "enabled": True,
                         "min_turns": 4,
                         "interval_turns": 4,
@@ -373,7 +379,6 @@ def main() -> None:
                         "max_tokens": tsg_spec["max_tokens"],
                         "temperature": 1,
                     }
-                graph_profile.setdefault("pipeline", {})["task_state"] = ts_yaml
             elif isinstance((graph_profile.get("pipeline", {}).get("task_state") or {}).get("organizer"), dict):
                 org_saved = graph_profile["pipeline"]["task_state"]["organizer"]
                 if org_saved.get("enabled"):
@@ -381,11 +386,8 @@ def main() -> None:
                         k: v for k, v in org_saved.items()
                         if k in {"model", "base_url", "reasoning_effort", "max_tokens"}
                     })
-            classification = config.get("graph_classification", "graph_model")
-            if classification not in ("graph_model", "decision_model"):
-                raise RuntimeError("未知的建图分类方案")
-            if not retry:
-                graph_profile["pipeline"]["classification"]["mode"] = classification
+            graph_profile["pipeline"]["engine"] = "belief_v2"
+            graph_profile["pipeline"].pop("classification", None)
             if pool == task_slots.REMOTE:
                 # Use the resolved model endpoints (especially on retry), not the
                 # local Graph HTTP server or its CPU embedding model.
@@ -394,14 +396,9 @@ def main() -> None:
                 organizer = (pipeline_cfg.get("task_state") or {}).get("organizer") or {}
                 if organizer.get("enabled") and organizer.get("base_url"):
                     model_urls.append(organizer["base_url"])
-                classifier = pipeline_cfg.get("classification") or {}
-                if classifier.get("mode") == "decision_model" and classifier.get("base_url"):
-                    model_urls.append(classifier["base_url"])
                 if any(not judge_off_report_service(url or "") for url in model_urls):
                     raise RuntimeError("Graph / TSG 实际端点不属于远程任务池，未启动测试")
-            metadata["graph"]["classification"] = classification
-            if classification == "decision_model":
-                metadata["graph"]["classifier_model"] = graph_profile["pipeline"]["classification"]["model"]
+            metadata["graph"]["classification"] = "graph_model"
             embedding = values.get("BCG_EMBEDDING_MODEL") or str(Path.home() / "PLM/all-MiniLM-L6-v2")
             if not retry and Path(embedding).is_dir():
                 graph_profile["models"]["embedding"]["model"] = embedding
@@ -497,7 +494,7 @@ def main() -> None:
             if config.get("judge_reports"):
                 metadata["judge"].update(schedule="per_report", started_at=now())
                 try:
-                    grader = launch_report_judge(args.root, root / benchmark, config["workers"], runner.pid,
+                    grader = launch_report_judge(args.root, root / benchmark, metadata["judge"]["workers"], runner.pid,
                                                  slot_env if metadata["judge"]["uses_report_service"] else None)
                     metadata["judge"]["pid"] = grader.pid
                 except OSError:

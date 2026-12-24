@@ -7,7 +7,7 @@ export const storedToken = () => {try {return localStorage.getItem(TOKEN_KEY) ||
 export function storeToken(token) {localStorage.setItem(TOKEN_KEY, token);}
 export function logout() {localStorage.removeItem(TOKEN_KEY);}
 export const benchmarkLabel = id => id === 'drb2' ? 'DeepResearch Bench II' : id;
-export const modelLabel = name => RUN_AGENT_OPTIONS.find(option=>option.value===name)?.label ?? name;
+export const modelLabel = name => name === 'gpt-5.5' ? 'GPT-5.5' : RUN_AGENT_OPTIONS.find(option=>option.value===name)?.label ?? name;
 export function contextModeLabel(mode) {
   return {bcg:'BCG',bcg_no_retrieval:'BCG w/o Retrieval',bcg_compaction:'BCG Compaction',default:'Default',simple_default:'Simple Default',benchmark_default:'FrontierAgent (Single Agent)',quest:'QUEST',clm:'CLM'}[mode] || mode || 'BCG';
 }
@@ -347,4 +347,32 @@ export async function saveSharedCase(c) {
   c.remote.dirty=JSON.stringify(c.annotation)!==before;
   c.remote.conflict=false;
   return result;
+}
+const endedTaskStatuses = new Set(['completed','timeout','agent_error','worker_error','empty_report',
+  'score_error','graph_fallback','interrupted','cancelled']);
+
+export function meanTokensPerTask(tasks) {
+  let sum=0, count=0;
+  for(const {status,agent_tokens,graph_tokens} of tasks) {
+    if(!endedTaskStatuses.has(status) || !Number.isFinite(agent_tokens) || !Number.isFinite(graph_tokens)) continue;
+    sum+=agent_tokens+graph_tokens;
+    count++;
+  }
+  return {mean:count ? sum/count : null, count};
+}
+
+// Model API charges for recorded calls; a missing price is not a zero charge.
+export function runCostView(cost) {
+  const stages = [['Agent', cost?.agent], ['Graph', cost?.graph]];
+  const usd = n => n > 0 && n < 0.0001 ? '<$0.0001' : '$' + n.toLocaleString('en-US', {
+    minimumFractionDigits:2, maximumFractionDigits:n < 1 ? 4 : 2});
+  const value = s => (s.reported_usd || 0) + (s.estimated_usd || 0);
+  const known = stages.some(([,s]) => s?.priced_calls > 0);
+  const missing = stages.reduce((n,[,s]) => n + (s?.unpriced_calls || 0), 0);
+  const estimated = stages.some(([,s]) => s?.estimated_calls > 0);
+  return {
+    total:known ? (estimated ? '≈ ' : '') + usd(stages.reduce((n,[,s]) => n + (s ? value(s) : 0),0)) : '—',
+    coverage:missing ? '部分未计价' : known ? (estimated ? '含估算' : '已记录') : '暂无费用记录',
+    breakdown:stages.map(([name,s]) => name+' '+(s?.priced_calls ? usd(value(s)) : '—')).join(' · '),
+  };
 }

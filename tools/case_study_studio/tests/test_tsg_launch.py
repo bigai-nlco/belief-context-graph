@@ -27,9 +27,10 @@ def test_tsg_model_selection_and_concurrency_limits(tmp_path: Path) -> None:
     assert [p["id"] for p in settings["tsg_profiles"]] == ["gpt6-luna", "gpt6-sol", "qwen35-9b"]
     assert all("api_key_env" not in p and "base_url" not in p for p in settings["tsg_profiles"])
 
-    # Default run has TSG organizer disabled.
+    # Prefix runs share the graph model unless a dedicated organizer is selected.
     base = control.create_run(request_config(profile="gpt6-luna", graph_profile="gpt6-luna", workers=2), user)
-    assert base["task_state_organizer"] is False and base["tsg"] is None
+    assert base["compaction_route"] == "prefix_graph"
+    assert base["task_state_organizer"] is True and base["tsg"] == base["graph"]
     assert base["tsg_interval_turns"] is None
     assert base["max_turns"] == 200 and base["timeout"] == 3600
 
@@ -109,7 +110,7 @@ def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     root = tmp_path / "agent"
     control = build_fixture(root)
     user = control.register("tsg-worker")["user"]
-    write(root, "bcg/construct/unified/stream.py", "# offline Graph source fixture\n")
+    write(root, "bcg/construct/unified/graph_builder.py", "# offline Graph source fixture\n")
     agent_profile = "gpt6-sol" if tsg_profile == "gpt6-sol" else "gpt6-luna"
     run = control.create_run(
         request_config(
@@ -176,7 +177,7 @@ def test_run_job_writes_tsg_organizer_config_and_probes_vllm_when_local_tsg(
     assert agent_llm["model"] == graph_yaml["models"]["graph"]["model"] == agent_model
     assert agent_llm["protocol"] == "responses" and agent_llm["effort"] == "low"
     assert graph_yaml["models"]["graph"]["reasoning_effort"] == "none"
-    assert control.detail(run["id"])["judge"]["model"] == "gpt-6-luna"
+    assert control.detail(run["id"])["judge"]["model"] == "gpt-5.5"
     assert org["model"] == expected_model
     assert control.detail(run["id"])["tsg"] == expected_model
     assert control.detail(run["id"])["task_state_organizer"] is True

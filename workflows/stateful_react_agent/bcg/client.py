@@ -15,15 +15,9 @@ class GraphError(RuntimeError):
     """A graph operation was not acknowledged or its result was invalid."""
 
 
-class DecisionGraphError(GraphError):
-    """A classification experiment cannot silently continue as a full-context run."""
-
 class GraphBackend(Protocol):
-    async def push(self, problem_id: str, turns: list[dict[str, str]]) -> dict[str, Any]: ...
+    async def push(self, problem_id: str, turns: list[dict[str, Any]]) -> dict[str, Any]: ...
     async def get(self, problem_id: str) -> dict[str, Any] | None: ...
-    async def select(
-        self, problem_id: str, query: str, question: str, budget: int
-    ) -> dict[str, Any]: ...
     async def close(self) -> None: ...
 
 
@@ -56,10 +50,6 @@ class HttpGraphBackend:
             )
             if method == "GET" and response.status_code == 404:
                 return None
-            if response.status_code == 502:
-                body = response.json()
-                if isinstance(body, dict) and body.get("code") == "decision_classification_failed":
-                    raise DecisionGraphError("decision_classification_failed")
             response.raise_for_status()
             value = response.json()
             if not isinstance(value, dict):
@@ -69,7 +59,7 @@ class HttpGraphBackend:
             # Do not include key-bearing URLs, response bodies, or headers.
             raise GraphError("graph_request_failed") from exc
 
-    async def push(self, problem_id: str, turns: list[dict[str, str]]) -> dict[str, Any]:
+    async def push(self, problem_id: str, turns: list[dict[str, Any]]) -> dict[str, Any]:
         payload = [
             {**turn, "problem_id": problem_id, "is_message_end": True, "is_trajectory_end": False}
             for turn in turns
@@ -91,26 +81,6 @@ class HttpGraphBackend:
         result = await self._request("GET", "/graph", params={"problem_id": problem_id})
         if result is not None and result.get("problem_id") != problem_id:
             raise GraphError("wrong_graph_session")
-        return result
-
-    async def select(
-        self, problem_id: str, query: str, question: str, budget: int
-    ) -> dict[str, Any]:
-        result = await self._request(
-            "POST",
-            "/context-selection",
-            json={
-                "problem_id": problem_id,
-                "strategy": "focused",
-                "query": query,
-                "focus_query": query,
-                "question": question,
-                "node_char_budget": budget,
-                "max_depth": 4,
-            },
-        )
-        if result is None or result.get("problem_id") != problem_id:
-            raise GraphError("wrong_selection_session")
         return result
 
     async def close(self) -> None:

@@ -19,45 +19,15 @@ server:
 # reserved; any other key is a chat model. Secrets never live here.
 models: {}
 
-# Graph construction pipeline settings (the former model_config.json
-# "belief_graph" section). Both backends share stance, entity, confidence,
-# Tool Result, and edge-window settings; hybrid additionally consumes runtime,
-# merge, extractor, chunking, and edge-model routing fields.
 pipeline:
-  classification:
-    mode: graph_model
-    model: gpt-6-luna-decision
-    base_url: https://litellm.mybigai.ac.cn/v1
-    api_key_env: LITELLM_OPENAI_API_KEY
-  runtime:
-    evidence_mode: chunk
-    context_chars: 12000
-    # Node-extraction history window. 0 keeps every recent node that fits
-    # context_chars; positive values keep only nodes from the latest N
-    # non-empty Graph turns before applying the character budget.
-    extraction_history_turns: 2
-    min_content_len: 0
-  tool_results:
-    max_search_results: 10
-    max_snippet_chars: 240
-    semantic_extraction: true
-    max_facts: 5
-    max_semantic_calls: 250
-    # Reading-tool bodies (web_fetch/read_source/find_in_source; see body_tools)
-    # use a separate quota; 0 keeps them on deterministic rule nodes.
-    max_body_calls: 0
-    body_chars: 20000
-    body_max_facts: 10
-  incremental_merge:
+  engine: belief_v2
+  task_state:
     enabled: true
-    threshold: 0.76
-    keep_newest_text: false
-  chunking:
-    enabled: true
-    breakpoint_percentile_threshold: 95.0
-    buffer_size: 1
-    min_chunk_sentences: 1
-    isolate_tool_calls: true
+    organizer:
+      enabled: true
+      memory_control: true
+      wakeup_mode: budget_zone
+      catchup_debt_steps: 6
   confidence:
     initial_method: weighted_average
     evidence_method: product

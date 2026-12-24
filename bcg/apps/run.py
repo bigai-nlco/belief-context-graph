@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""
-bcg/apps/run.py
-==========
-Single command-line driver for BOTH belief-context-graph construction
-backends. Pick one with the first positional argument:
-
-  python bcg/apps/run.py hybrid      --input data.json [...]
-  python bcg/apps/run.py unified  --input data.json [...]
-
-Each subcommand mirrors the CLI of its original standalone project exactly
-(same flags, same defaults) — only the dispatch is new. Run with
-``hybrid -h`` / ``unified -h`` to see each backend's full option list.
-
-Examples
---------
-  # hybrid backend: local embeddings + small generative model
-  python bcg/apps/run.py hybrid --input data.json --model-key gpt-5.5 --embedding-key embedding
-
-  # unified backend: one general-purpose graph LLM does extraction + relations
-  python bcg/apps/run.py unified --input data.json \\
-      --evidence-mode sentence --incremental-merge --incremental-merge-threshold 0.8
-"""
+"""Build a prefix belief graph from a trajectory."""
 
 from __future__ import annotations
 
@@ -29,7 +8,6 @@ import sys
 from pathlib import Path
 
 from bcg.apps.cli_help import RichArgumentParser
-from bcg.apps.cli_options import add_run_options
 from bcg.config.runtime import RuntimeConfig, resolve_runtime_config
 from bcg.construct.dispatch import DEFAULT_BACKEND, split_backend_args
 
@@ -85,32 +63,9 @@ def _add_common_args(p: argparse.ArgumentParser, runtime: RuntimeConfig) -> None
     )
 
 
-def _run_hybrid(argv: list[str]) -> None:
-    from bcg.construct.hybrid.pipeline import run_input
-
-    runtime = resolve_runtime_config(argv)
-    p = argparse.ArgumentParser(
-        prog="bcg/apps/run.py hybrid",
-        description="construct_beliefs v3 streaming pipeline driver (hybrid backend: "
-        "local embeddings + small generative model).",
-    )
-    _add_common_args(p, runtime)
-    args = p.parse_args(argv)
-
-    run_input(
-        args.input,
-        args.config,
-        Path(args.output_dir),
-        model_key=args.model_key,
-        embedding_key=args.embedding_key,
-        item_selector=args.item,
-        keep_order=args.keep_order,
-    )
-
-
 def _run_unified(argv: list[str]) -> None:
     from bcg.construct.unified.pipeline import run_input
-    from bcg.construct.unified.stream import StreamOptions
+    from bcg.construct.unified.options import GraphBuildSettings
 
     runtime = resolve_runtime_config(argv)
     p = argparse.ArgumentParser(
@@ -120,18 +75,10 @@ def _run_unified(argv: list[str]) -> None:
     )
     _add_common_args(p, runtime)
 
-    add_run_options(p, runtime.settings.runner)
 
     args = p.parse_args(argv)
 
-    options = StreamOptions(
-        evidence_mode=args.evidence_mode,
-        incremental_merge=args.incremental_merge,
-        incremental_merge_threshold=args.incremental_merge_threshold,
-        verify_merge=args.verify_merge,
-        context_chars=args.context_chars,
-        min_content_len=args.min_content_len,
-    )
+    options = GraphBuildSettings()
 
     run_input(
         args.input,
@@ -145,7 +92,7 @@ def _run_unified(argv: list[str]) -> None:
     )
 
 
-_BACKENDS = {"unified": _run_unified, "hybrid": _run_hybrid}
+_BACKENDS = {"unified": _run_unified}
 
 
 def main(argv: list[str] | None = None) -> None:

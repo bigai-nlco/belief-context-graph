@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections.abc import Iterator
 from html import unescape
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if __package__ in (None, ""):
+    sys.path.insert(0, str(HERE.parents[1]))
 RUN = "RUN-0054"
 ATTEMPTS = "### Blocked or failed attempts (do not repeat as-is)"
 ATTEMPT = re.compile(r'^- \[B(\d+)\](?: \(\+(\d+) similar\))? (web_(?:search|fetch)): "(.*)" → (blocked|failed)$')
@@ -49,7 +52,8 @@ EXAMPLES = {
 
 
 def rows(path: Path) -> Iterator[tuple[int, dict]]:
-    with path.open(encoding="utf-8") as src:
+    from workflows._shared.snapshot_files import open_text
+    with open_text(path) as src:
         for line, raw in enumerate(src, 1):
             if raw.strip():
                 yield line, json.loads(raw)

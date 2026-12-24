@@ -31,18 +31,35 @@ DEFAULTS_PATH = Path(__file__).parent / "defaults.yaml"
 # Deliberately avoid the generic ``config.yaml`` name: repositories commonly
 # use it for unrelated tools, and silently consuming one is unsafe.
 PROJECT_CONFIG_NAMES = ("bcg.yaml",)
-_LEGACY_BACKEND_NAMES = {"api_based": "unified", "light": "hybrid"}
+_LEGACY_BACKEND_NAMES = {"api_based": "unified", "light": "unified", "hybrid": "unified"}
 
 
 def _normalize_backend_name(config: dict[str, Any]) -> dict[str, Any]:
     """Translate persisted pre-rename backend values without exposing CLI aliases."""
 
     backend = config.get("backend")
-    replacement = _LEGACY_BACKEND_NAMES.get(backend)
-    if replacement is None:
-        return config
+    replacement = _LEGACY_BACKEND_NAMES.get(backend) if isinstance(backend, str) else None
     normalized = dict(config)
-    normalized["backend"] = replacement
+    if replacement is not None:
+        normalized["backend"] = replacement
+    # Read current settings from older profiles without reviving their retired stages.
+    if not isinstance(config.get("pipeline"), dict):
+        return normalized
+    pipeline = dict(config["pipeline"])
+    for key in ("runtime", "chunking", "incremental_merge", "classification", "extractor", "stance", "entities"):
+        pipeline.pop(key, None)
+    from .schema import EdgeGenerationSettings, ToolResultSettings
+
+    for key, model in (("edge_generation", EdgeGenerationSettings), ("tool_results", ToolResultSettings)):
+        block = pipeline.get(key)
+        if isinstance(block, dict):
+            pipeline[key] = {k: v for k, v in block.items() if k in model.model_fields}
+    state = pipeline.get("task_state")
+    if isinstance(state, dict) and isinstance(state.get("organizer"), dict):
+        organizer = dict(state["organizer"])
+        organizer.pop("trigger_mode", None)
+        pipeline["task_state"] = {**state, "organizer": organizer}
+    normalized["pipeline"] = pipeline
     return normalized
 
 

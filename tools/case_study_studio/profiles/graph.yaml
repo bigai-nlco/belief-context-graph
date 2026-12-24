@@ -16,26 +16,11 @@ models:
     device: cpu
     batch_size: 8
 pipeline:
-  classification:
-    mode: graph_model
-    model: gpt-6-luna-decision
-    base_url: https://litellm.mybigai.ac.cn/v1
-    api_key_env: LITELLM_OPENAI_API_KEY
+  engine: belief_v2
   task_state:
     enabled: true
-  runtime:
-    context_chars: 12000
-    extraction_history_turns: 2
-  edge_generation:
-    max_previous_windows: 3
-  tool_results:
-    semantic_extraction: true
-    max_semantic_calls: 80
-    max_facts: 3
-    max_body_calls: 80
-    body_chars: 12000
-    body_max_facts: 5
-runner:
-  context_chars: 12000
-  verify_merge: false
-  incremental_merge: true
+    organizer:
+      enabled: true
+      memory_control: true
+      wakeup_mode: budget_zone
+      catchup_debt_steps: 6

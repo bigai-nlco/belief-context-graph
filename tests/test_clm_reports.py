@@ -5,6 +5,8 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,6 +17,24 @@ from benchmarks.public.reports.models import BenchmarkTask
 from benchmarks.public.runner import run_reports
 from tools.case_study_studio.clm_records import CLMRecords
 from tools.case_study_studio.tests.test_control import build_fixture, request_config, write
+
+
+def test_clm_shell_timeout_returns_one_failed_observation(tmp_path):
+    bridge = Bridge(None, {}, tmp_path, tmp_path)
+    run = Mock(side_effect=[
+        TimeoutError("private details"),
+        SimpleNamespace(stdout="ok", stderr="", exit_code=0),
+        RuntimeError("sandbox unavailable"),
+    ])
+    bridge.sandbox = SimpleNamespace(commands=SimpleNamespace(run=run))
+    request = {"op": "exec", "command": "slow"}
+    result = asyncio.run(bridge.control_request(request))
+    run.assert_called_once_with("slow", timeout=120)
+    assert result == {"return_code": 124, "stdout": "", "stderr": "Command timed out after 120s"}
+    assert asyncio.run(bridge.control_request({**request, "timeout": 300}))["stdout"] == "ok"
+    run.assert_called_with("slow", timeout=180)
+    with pytest.raises(RuntimeError, match="sandbox unavailable"):
+        asyncio.run(bridge.control_request(request))
 
 
 def profile(base="http://127.0.0.1:1/v1", model="Qwen3.5-9B"):
@@ -309,7 +329,7 @@ def test_official_harness_with_fake_model(tmp_path: Path, monkeypatch, outcome):
                             "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
                                       "output_tokens_details": {"reasoning_tokens": 7}}}
             body = json.dumps(response).encode()
-            writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            writer.write(f"HTTP/1.1 200 OK\r\nx-litellm-response-cost: 0.000009\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
             await writer.drain()
             writer.close()
 
@@ -365,6 +385,8 @@ def test_official_harness_with_fake_model(tmp_path: Path, monkeypatch, outcome):
                     assert removed not in json.dumps(seen[2])
                 assert json.loads((trial / "clm/turns/0003/output.json").read_text())["object"] == "response"
             assert result["usage"]["combined"]["total_tokens"] == 360
+            assert result["usage"]["agent_cost"] == {"currency":"USD", "reported_calls":3,
+                "unpriced_calls":0, "reported_usd":pytest.approx(0.000027)}
             expected_reasoning = 21 if outcome == "responses" else 15
             usage = json.loads((trial / "clm/agent/usage.json").read_text())
             assert usage["reasoning_tokens"] == expected_reasoning and usage["completion_tokens"] == 60

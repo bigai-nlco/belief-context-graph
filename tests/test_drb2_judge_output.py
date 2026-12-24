@@ -26,6 +26,18 @@ def test_valid_json_is_not_rewritten(indent, fenced):
     assert judge.validate_batch_result(items, parsed)
 
 
+def test_literal_control_character_in_quoted_evidence_is_preserved():
+    evidence = "before\x05after"
+    row = result("a", evidence=evidence)
+    text = json.dumps({"results": [row]}).replace(r"\u0005", "\x05")
+    parsed, ok = judge.parse_model_text(text)
+    assert ok and parsed["results"] == [row]
+    assert judge.validate_batch_result(["a"], parsed)
+    assert not judge.validate_batch_result(["other"], parsed)
+    assert not judge.parse_model_text(text[:-2])[1]
+    assert not judge.parse_model_text('{"results":\x05[]}')[1]
+
+
 @pytest.mark.parametrize("value", [None, [], {"results": None}, {"results": [None]}])
 def test_bad_shapes_are_validation_errors_not_request_exceptions(value):
     assert judge.batch_validation_errors(["a"], value)
@@ -75,6 +87,57 @@ def test_retry_feedback_changes_request_and_keeps_original_scoring_prompt():
     assert "renamed a" in client.prompts[1]
     assert records[0]["response"] == bad and records[0]["status"] == "invalid_output"
     assert records[1]["status"] == "valid" and records[1]["validation_errors"] == []
+
+
+def test_retry_preserves_consecutive_apostrophes_without_relaxing_validation():
+    item = "The 'title''s text"
+    wrong = json.dumps({"results": [result("The 'title's text")]})
+    exact = json.dumps({"results": [result(item)]}).replace("''", r"\u0027\u0027")
+    client = FakeClient([wrong, exact])
+    records = []
+    results, _ = asyncio.run(judge.query_rubric_batch(
+        client, [item], "Task", {}, "Report", max_retries=2, record_attempt=records.append,
+    ))
+    assert [r["status"] for r in records] == ["invalid_output", "valid"]
+    assert "two consecutive ASCII apostrophes" not in client.prompts[0]
+    assert "two consecutive ASCII apostrophes" in client.prompts[1]
+    literal = client.prompts[1].split("results[0].rubric_item = ")[-1].splitlines()[0]
+    assert r"\u0027\u0027" in literal and json.loads(literal) == item
+    assert results == [result(item)]
+
+
+def test_math_escaping_hint_on_invalid_retry_keeps_evidence_literal():
+    row = result("a", evidence=r"Use \(x\) in the formula.")
+    good = json.dumps({"results": [row]}).replace("\\\\", r"\u005c")
+    bad = good.replace(r"\u005c", "\\")
+    client = FakeClient([bad, good])
+    attempts = []
+    rows, _ = asyncio.run(judge.query_rubric_batch(
+        client, ["a"], "Task", {}, "Report", max_retries=2, record_attempt=attempts.append,
+    ))
+    assert [r["status"] for r in attempts] == ["invalid_output", "valid"]
+    assert r"\u005c(" not in client.prompts[0] and r"\u005c(" in client.prompts[1]
+    assert rows == [row]
+
+
+def test_space_feedback_accumulates_while_exact_matching_is_required():
+    items = ["First: value", "Second:value"]
+    replies = [
+        json.dumps({"results": [result(s) for s in labels]})
+        for labels in (["First:value", items[1]], [items[0], "Second: value"], items)
+    ]
+    client = FakeClient(replies)
+    records = []
+    rows, _ = asyncio.run(judge.query_rubric_batch(
+        client, items, "Task", {}, "Report", max_retries=3, record_attempt=records.append,
+    ))
+    assert [r["status"] for r in records] == ["invalid_output", "invalid_output", "valid"]
+    assert r"\u0020" not in client.prompts[0]
+    assert r'First:\u0020value' in client.prompts[1]
+    for i, item in enumerate(items):
+        val = client.prompts[2].split(f"results[{i}].rubric_item = ")[1].splitlines()[0]
+        assert json.loads(val) == item
+    assert rows == [result(item) for item in items]
 
 
 def test_exhausted_retries_have_distinct_feedback_and_keep_usage():

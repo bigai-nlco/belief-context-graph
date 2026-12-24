@@ -9,9 +9,15 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from workflows._shared.snapshot_files import open_bytes
 
 SECRET_KEY = re.compile(r"(api[_-]?key|authorization|access[_-]?token|password|secret)", re.I)
 SNAPSHOT_FIELDS = ("generated_at", "problem_id", "stream_turn_index", "n_turns_ingested",
@@ -90,7 +96,8 @@ def main() -> None:
     ]
     files = []
     for path, derived in sources:
-        raw = (run / path).read_bytes()
+        with open_bytes(run / path) as stream:
+            raw = stream.read()
         if path.endswith(".jsonl"):
             rows = [json.loads(line) for line in raw.decode().splitlines() if line.strip()]
             if path.endswith("/belief_graph.jsonl"):

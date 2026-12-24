@@ -1,8 +1,10 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+  <!-- Preserve Origin for authenticated native downloads; send no referrer cross-site. -->
+  <meta name="referrer" content="same-origin">
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
   <title>BCG · 运行与标注</title><link rel="icon" href="./icon.svg">
   <link rel="stylesheet" href="./styles.css"><link rel="stylesheet" href="./runs.css">
   <script type="module" src="./runs.mjs"></script>
@@ -105,19 +107,17 @@
           <label class="field"><span>Agent 模型</span><select name="profile" id="launch-profile" aria-describedby="agent-model-hint"></select><small id="agent-model-hint">切换时同步选择 BCG 和 TSG 模型，之后可分别调整。</small></label>
           <label class="field"><span>Agent 思考强度</span><select name="agent_reasoning_effort" id="launch-agent-effort" required disabled></select></label>
           <label class="field"><span>Agent Context Window</span><select name="context_window" id="launch-context-window" aria-describedby="window-hint" required></select><small id="window-hint"></small></label>
-          <label class="field"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg_compaction" selected>BCG Compaction</option><option value="bcg">BCG</option><option value="default" disabled>Default</option><option value="simple_default" disabled>Simple Default</option><option value="benchmark_default" disabled>FrontierAgent (Single Agent)</option><option value="quest" disabled>QUEST</option><option value="clm" disabled>CLM</option></select></label>
+          <label class="field"><span>上下文模式</span><select name="mode" id="launch-mode"><option value="bcg_compaction" selected>BCG 单调前缀</option><option value="default" disabled>Default</option><option value="simple_default" disabled>Simple Default</option><option value="benchmark_default" disabled>FrontierAgent (Single Agent)</option><option value="quest" disabled>QUEST</option><option value="clm" disabled>CLM</option></select></label>
           <label class="field"><span>BCG 模型</span><select name="graph_profile" id="launch-graph-profile" disabled></select></label>
-          <label class="field" id="launch-compaction-field"><span>压缩历史保留策略</span><select id="launch-compaction-policy" name="compaction_policy"><option value="recent">最近 N 轮（默认 5 轮）</option><option value="all" disabled>全部轮次（超窗时移除最旧轮次）</option></select></label>
-          <label class="field" id="launch-compaction-count-field"><span>保留轮数</span><input name="compaction_turns" id="launch-compaction-turns" type="number" required min="1" max="300" value="5"></label>
-          <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">纯规则投影（不调 TSG 模型）</option><option value="on">TSG 模型周期编排（每 4 轮）</option></select></label>
+          <label class="field" id="launch-tsg-mode-field"><span>Task State 编排方案</span><select name="task_state_organizer" id="launch-tsg-mode"><option value="off">复用建图模型</option><option value="on">单独指定编排模型</option></select></label>
           <label class="field" id="launch-tsg-field"><span>TSG 模型</span><select name="tsg_profile" id="launch-tsg-profile" disabled></select></label>
+          <label class="field"><span>报告评分 Judge</span><select name="judge_profile" id="launch-judge-profile" required></select></label>
         </div>
-        <label class="field task-state-setting" id="launch-compaction-filter-field"><span><input type="checkbox" id="launch-compaction-task-state-filter" name="compaction_task_state_filter"> 按 Task State 筛选每轮节点</span><small>在所选轮次窗口内，仅保留与当前活跃 Task State 节点在 2 跳真实关系内连通的节点；自动补带对应工具调用并完整保留最近 1 轮，空轮跳过。</small></label>
-        <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">从全部历史 Graph 维护；纯规则投影，不额外调用 TSG 规划模型。</small></label>
-        <div class="graph-setting" id="launch-context-info">每次回复及其全部工具结果算一轮。每轮完成后建图，下一次请求按时间顺序放入最近 5 轮的压缩块；最近 2 轮完整保留原始交互（含工具原文）。<br>保留原始用户输入。压缩块使用 User 角色，按原始轮号排列；全局 Task State 位于压缩块之后、最近原始交互之前。只展示两端均在保留范围内的关系。<br>BCG 模型：GPT-6-Luna · LiteLLM · Thinking 关闭 · 报告生成后进行 LLM Judge 评分</div>
+        <label class="field task-state-setting"><span><input type="checkbox" id="launch-task-state" name="task_state" checked disabled> 维护全局任务状态</span><small id="launch-task-state-note">按预算与已折叠进度更新任务状态。</small></label>
+        <div class="graph-setting" id="launch-context-info">BCG 单调前缀</div>
         <section class="task-picker" id="launch-task-picker" aria-labelledby="task-picker-heading">
           <div class="task-picker-heading"><h3 id="task-picker-heading">DeepResearch Bench II 题目</h3><span id="task-selection-count" role="status" aria-live="polite"></span></div>
-          <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
+          <div class="task-picker-actions"><span id="task-selection-help">拖拽框选后批量移除；点击题号可单独移除</span><div><button type="button" class="button subtle" id="task-select-all" disabled>选择全集</button><button type="button" class="button subtle" id="task-restore">恢复默认</button><button type="button" class="button subtle" id="task-clear">清空</button></div></div>
           <input type="hidden" name="drb2">
           <div class="selected-tasks" id="selected-tasks" role="group" tabindex="0" aria-label="已选题号" aria-describedby="task-selection-help"></div>
           <div class="task-marquee-actions"><span id="task-marked-count" role="status" aria-live="polite">框选 0 题</span><button type="button" class="button subtle" id="task-unmark" disabled>取消框选</button><button type="button" class="button" id="task-remove-marked" disabled>移除选中</button></div>
